@@ -63,7 +63,7 @@ const isManager = (user) => normalizeRoleName(user?.role) === ACCESS_ROLES.MANAG
 const canManageEmployeeTasks = async (requester, assigneeId) => {
   if (!requester || !assigneeId) return false;
 
-  const assignee = await User.findById(assigneeId).select('_id managerId');
+  const assignee = await User.findById(assigneeId).select('_id reportingManager');
   if (!assignee) return false;
 
   const requesterId = requester._id.toString();
@@ -71,7 +71,7 @@ const canManageEmployeeTasks = async (requester, assigneeId) => {
   const role = normalizeRoleName(requester.role);
 
   if (role === ACCESS_ROLES.SUPER_ADMIN || role === ACCESS_ROLES.HR_ADMIN) return true;
-  if (role === ACCESS_ROLES.MANAGER && assignee.managerId?.toString() === requesterId) return true;
+  if (role === ACCESS_ROLES.MANAGER && assignee.reportingManager?.toString() === requesterId) return true;;
   if (requesterId === assigneeIdStr) return true;
 
   return false;
@@ -96,7 +96,7 @@ exports.getTasks = async (req, res) => {
     // Role-based scoping
     if (!isAdmin(req.user)) {
       const managedEmployees = isManager(req.user)
-        ? await User.find({ managerId: req.user._id }).select('_id').lean()
+        ? await User.find({ reportingManager: req.user._id }).select('_id').lean()
         : [];
 
       const allowedIds = [

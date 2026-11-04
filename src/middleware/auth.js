@@ -2,7 +2,14 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Token = require('../models/Token');
+const Session = require('../models/Session');
 const { ACCESS_ROLES, ROLE_RANK } = require('../constants/roles');
+
+// ── Session policy ──────────────────────────────────────────────
+// Default is SINGLE-device login. Set SESSION_MODE=multi to allow
+// multiple concurrent devices (up to MAX_SESSIONS).
+const SESSION_MODE = (process.env.SESSION_MODE || 'single').toLowerCase();
+const IS_SINGLE_DEVICE = SESSION_MODE === 'single';
 
 const normalizeRoleName = (role) => {
   const roleName = String(role || '').trim().toLowerCase();
@@ -13,12 +20,13 @@ const normalizeRoleName = (role) => {
     teamlead: ACCESS_ROLES.TEAM_LEAD,
     team_lead: ACCESS_ROLES.TEAM_LEAD,
   };
-
   return legacyAliases[roleName] || roleName;
 };
 
+const SLIDING_UPDATE_MS = 60 * 1000; // throttle lastActiveAt writes
+
 // ────────────────────────────────────────────────────────────────
-// PROTECT: verify JWT + verify active session (single-device policy)
+// PROTECT: verify JWT + verify active session + device binding
 // ────────────────────────────────────────────────────────────────
 exports.protect = async (req, res, next) => {
   let token;
@@ -36,10 +44,8 @@ exports.protect = async (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    console.log('🔵 PROTECT - decoded.sessionId:', decoded.sessionId);
-    const user = await User.findById(decoded.id).select('-password');
-    console.log('🔵 PROTECT - user.currentSessionId in DB:', user.currentSessionId);
 
+    const user = await User.findById(decoded.id).select('-password');
     if (!user) {
       return res.status(401).json({ success: false, message: 'User not found' });
     }
@@ -51,32 +57,94 @@ exports.protect = async (req, res, next) => {
       });
     }
 
-    // ── SINGLE-SESSION CHECK ────────────────────────────────────
-    // If this JWT carries a sessionId, it must match the user's
-    // currently active session. Mismatch = this device was kicked
-    // (either by a newer login or by an HR device reset).
-    // Legacy tokens (issued before this feature) have no sessionId
-    // and are allowed through for backward compatibility.
-    if (decoded.sessionId && user.currentSessionId !== decoded.sessionId) {
-      return res.status(401).json({
-        success: false,
-        code: 'SESSION_REPLACED',
-        message:
-          'You have been logged out because your account was accessed from another device or your device was reset by HR.',
+    // ── SESSION CHECK ─────────────────────────────────────────
+    if (decoded.sessionId) {
+      const session = await Session.findOne({
+        user: user._id,
+        sessionId: decoded.sessionId,
       });
+
+      if (!session || session.revokedAt || session.expiresAt <= new Date()) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REVOKED',
+          message:
+            'Your session has ended (logged out, password changed, or device reset). Please log in again.',
+        });
+      }
+
+      // ── DEVICE BINDING (single-device mode only) ────────────
+      // The incoming request must originate from the same device
+      // that created this session. Prevents JWT replay from another
+      // device even while the token is still technically valid.
+      if (IS_SINGLE_DEVICE) {
+        const incomingDeviceId =
+          req.headers['device-id'] || req.body?.deviceId || null;
+
+        if (
+          session.deviceId &&
+          session.deviceId !== 'unknown' &&
+          incomingDeviceId &&
+          session.deviceId !== incomingDeviceId
+        ) {
+          return res.status(401).json({
+            success: false,
+            code: 'DEVICE_MISMATCH',
+            message:
+              'This session is bound to a different device. Please contact HR to reset your device.',
+          });
+        }
+
+        // Also enforce user.currentSessionId === decoded.sessionId
+        if (
+          user.currentSessionId &&
+          user.currentSessionId !== decoded.sessionId
+        ) {
+          return res.status(401).json({
+            success: false,
+            code: 'SESSION_REPLACED',
+            message:
+              'You have been logged out because your account was accessed from another device.',
+          });
+        }
+      }
+
+      // Sliding activity — throttled.
+      if (Date.now() - new Date(session.lastActiveAt).getTime() > SLIDING_UPDATE_MS) {
+        session.lastActiveAt = new Date();
+        session.save().catch(() => {});
+      }
+
+      req.session = session;
+      req.sessionId = decoded.sessionId;
+    } else {
+      // Legacy token — no sessionId. In single-device mode we
+      // reject these outright so every client must re-login and
+      // receive a proper session-scoped token.
+      if (IS_SINGLE_DEVICE) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_REQUIRED',
+          message: 'Please log in again to continue.',
+        });
+      }
+      req.session = null;
+      req.sessionId = null;
     }
 
-    // Save/Update token
+    // Persist last seen token (existing behavior)
     const issuedAt = new Date(decoded.iat * 1000);
     const expiresAt = new Date(decoded.exp * 1000);
 
     let tokenType = 'employee';
-    if ([
-      ACCESS_ROLES.MANAGER,
-      ACCESS_ROLES.TEAM_LEAD,
-      ACCESS_ROLES.HR_ADMIN,
-      ACCESS_ROLES.SUPER_ADMIN,
-    ].includes(user.role)) {
+    if (
+      [
+        ACCESS_ROLES.MANAGER,
+        ACCESS_ROLES.TEAM_LEAD,
+        ACCESS_ROLES.HR_ADMIN,
+        ACCESS_ROLES.SUPER_ADMIN,
+      ].includes(user.role)
+    ) {
       tokenType = user.role;
     }
 
@@ -87,10 +155,8 @@ exports.protect = async (req, res, next) => {
     );
 
     req.user = user;
-    req.sessionId = decoded.sessionId || null;   // ← expose for logout
     next();
   } catch (error) {
-    // Give the client a distinct code for expired tokens
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({
         success: false,
@@ -98,7 +164,6 @@ exports.protect = async (req, res, next) => {
         message: 'Session expired. Please log in again.',
       });
     }
-
     console.error('❌ JWT verification failed:', error.message);
     return res.status(401).json({
       success: false,
@@ -110,10 +175,8 @@ exports.protect = async (req, res, next) => {
 // 🧩 Role Authorization
 exports.authorize = (...roles) => {
   const allowedRoles = roles.map(normalizeRoleName);
-
   return (req, res, next) => {
     const userRole = normalizeRoleName(req.user?.role);
-
     if (!allowedRoles.includes(userRole)) {
       return res.status(403).json({
         success: false,
@@ -124,19 +187,14 @@ exports.authorize = (...roles) => {
   };
 };
 
-// 🔐 Predefined Role Groups
 exports.superAdminOnly = exports.authorize(ACCESS_ROLES.SUPER_ADMIN);
 exports.hrAdminAndAbove = exports.authorize(ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN);
-
-// Backwards-compatible alias (old routes used `hrAndAbove`)
 exports.hrAndAbove = exports.hrAdminAndAbove;
-
 exports.managerAndAbove = exports.authorize(
   ACCESS_ROLES.SUPER_ADMIN,
   ACCESS_ROLES.HR_ADMIN,
   ACCESS_ROLES.MANAGER
 );
-
 exports.teamLeadAndAbove = exports.authorize(
   ACCESS_ROLES.SUPER_ADMIN,
   ACCESS_ROLES.HR_ADMIN,
@@ -144,7 +202,6 @@ exports.teamLeadAndAbove = exports.authorize(
   ACCESS_ROLES.TEAM_LEAD
 );
 
-// Rank-based guard — "at least this role"
 exports.minRole = (minRole) => (req, res, next) => {
   const userRank = ROLE_RANK[req.user.role] ?? 0;
   const requiredRank = ROLE_RANK[minRole] ?? 0;
@@ -154,8 +211,6 @@ exports.minRole = (minRole) => (req, res, next) => {
   next();
 };
 
-// Same-department guard for managers.
-// `getTargetDepartmentId` is an async function (req) => ObjectId | null
 exports.sameDepartmentOrAdmin = (getTargetDepartmentId) => async (req, res, next) => {
   if ([ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN].includes(req.user.role)) {
     return next();

@@ -6,6 +6,7 @@ const User = require('../models/User');
 const Department = require('../models/Department');
 const Shift = require('../models/Shift');
 const ProfileLog = require('../models/ProfileLog');
+const Session = require('../models/Session');
 const cloudinary = require('../config/cloudinary');
 const fs = require('fs');
 const emailService = require('../services/emailService');
@@ -22,12 +23,24 @@ const {
   recordSecurityEvent,
 } = require('../utils/securityNotifications');
 
-const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:7000';
+const frontendUrl = process.env.FRONTEND_URL;
 
-/**
- * Remember an FCM token for this user without dropping other devices.
- * Keeps the most recent tokens (bounded) and de-duplicates.
- */
+// ────────────────────────────────────────────────────────────────
+// Session policy constants
+// ────────────────────────────────────────────────────────────────
+const SESSION_MODE = (process.env.SESSION_MODE || 'single').toLowerCase();
+const IS_SINGLE_DEVICE = SESSION_MODE === 'single';
+
+const JWT_EXPIRE_MS = (() => {
+  const raw = (process.env.JWT_EXPIRE || '30d').trim();
+  const m = /^(\d+)([smhd])$/.exec(raw);
+  if (!m) return 30 * 24 * 60 * 60 * 1000;
+  const n = parseInt(m[1], 10);
+  const unit = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2]];
+  return n * unit;
+})();
+
+
 const rememberFcmToken = (user, token, { replaceOthers = false } = {}) => {
   if (!token) return;
   const existing = Array.isArray(user.fcmToken) ? user.fcmToken : [];
@@ -35,16 +48,36 @@ const rememberFcmToken = (user, token, { replaceOthers = false } = {}) => {
   user.fcmToken = [...new Set(next)].slice(-10);
 };
 
-/** Forget a token (e.g. on logout) so the device stops receiving push. */
 const forgetFcmToken = (user, token) => {
   if (!token) return;
   const existing = Array.isArray(user.fcmToken) ? user.fcmToken : [];
   user.fcmToken = existing.filter((t) => t !== token);
 };
 
-// ────────────────────────────────────────────────────────────────
-// JWT helper
-// ────────────────────────────────────────────────────────────────
+const detectPlatform = (reqBody, ua = '') => {
+  // 1. explicit top-level field
+  const explicit = String(reqBody?.platform || '').toLowerCase();
+  if (['android', 'ios', 'web'].includes(explicit)) return explicit;
+
+  // 2. nested deviceInfo.platform (your Flutter client sends this)
+  const nested = String(reqBody?.deviceInfo?.platform || '').toLowerCase();
+  if (['android', 'ios', 'web'].includes(nested)) return nested;
+
+  // 3. UA sniffing
+  const u = String(ua).toLowerCase();
+  if (u.includes('android')) return 'android';
+  if (u.includes('iphone') || u.includes('ipad') || u.includes('ios')) return 'ios';
+  if (u.includes('dart/') || u.includes('flutter')) return 'unknown';
+  return 'web';
+};
+
+const maskIp = (ip) => {
+  if (!ip) return null;
+  if (ip.includes(':')) return ip.split(':').slice(0, 4).join(':') + ':…';
+  const p = ip.split('.');
+  return p.length === 4 ? `${p[0]}.${p[1]}.${p[2]}.x` : ip;
+};
+
 const generateToken = (id, role, employeeId, sessionId = null) => {
   if (!process.env.JWT_SECRET) {
     throw new AppError('JWT_SECRET is not configured', 500, {
@@ -78,7 +111,6 @@ exports.register = asyncHandler(async (req, res) => {
     weekendType,
   } = req.body;
 
-  // ── 1. Required field validation ─────────────────────────────
   if (!employeeId || !email || !password || !firstName || !lastName
     || !department || !designation) {
     throw new AppError(
@@ -88,7 +120,6 @@ exports.register = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 2. Role permission check ─────────────────────────────────
   const creatorRole = req.user?.role;
   const assignedRole = requestedRole || ACCESS_ROLES.EMPLOYEE;
   const allowed = ROLE_CREATION_MATRIX[creatorRole] || [];
@@ -101,7 +132,6 @@ exports.register = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 3. Duplicate check ───────────────────────────────────────
   const existingUser = await User.findOne({ $or: [{ email }, { employeeId }] });
   if (existingUser) {
     throw new AppError(
@@ -111,7 +141,6 @@ exports.register = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 4. Resolve / auto-create Department ──────────────────────
   let deptDoc;
   if (mongoose.Types.ObjectId.isValid(department)) {
     deptDoc = await Department.findById(department);
@@ -137,7 +166,6 @@ exports.register = asyncHandler(async (req, res) => {
     });
   }
 
-  // ── 5. Managers may only hire into their own department ──────
   if (creatorRole === ACCESS_ROLES.MANAGER
     && String(deptDoc._id) !== String(req.user.department)) {
     throw new AppError(
@@ -147,7 +175,6 @@ exports.register = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 6. Reporting manager resolution ──────────────────────────
   let reportingManagerId = null;
   if (reportingManager && !['NA', ''].includes(String(reportingManager).trim())) {
     const trimmed = String(reportingManager).trim();
@@ -170,7 +197,6 @@ exports.register = asyncHandler(async (req, res) => {
     if (manager) reportingManagerId = manager._id;
   }
 
-  // ── 7. Resolve & validate Shift ──────────────────────────────
   let shiftId = null;
   if (shift && mongoose.Types.ObjectId.isValid(shift)) {
     const shiftDoc = await Shift.findOne({ _id: shift, isActive: true });
@@ -182,12 +208,10 @@ exports.register = asyncHandler(async (req, res) => {
     shiftId = shiftDoc._id;
   }
 
-  // ── 8. Probation window ──────────────────────────────────────
   const probationStart = dateOfJoining ? new Date(dateOfJoining) : new Date();
   const probationEnd = new Date(probationStart);
   probationEnd.setMonth(probationEnd.getMonth() + 6);
 
-  // ── 9. Build user payload ────────────────────────────────────
   const userData = {
     employeeId: employeeId.trim().toUpperCase(),
     email: email.toLowerCase().trim(),
@@ -233,7 +257,7 @@ exports.register = asyncHandler(async (req, res) => {
     probationStartDate: probationStart,
     probationEndDate: probationEnd,
     isProbationCompleted: false,
-    leaveBalance: { casual: 0, sick: 0, earned: 0, unpaid: 0 },
+    leaveBalance: { casual: 0, combo: 0 },
     shift: shiftId,
     shiftAssignedAt: shiftId ? new Date() : null,
     shiftAssignedBy: shiftId ? req.user._id : null,
@@ -242,36 +266,31 @@ exports.register = asyncHandler(async (req, res) => {
   const user = new User(userData);
   await user.save();
 
-  // ── 10. Welcome email (non-blocking) ────────────────────────
   try {
     if ([ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN].includes(creatorRole)) {
       await emailService.sendWelcomeEmail(user, password);
     }
   } catch (emailError) {
-    console.error('Failed to send welcome email:', emailError);
+    // swallow
   }
 
-  // ── 11. Salary calculation ──────────────────────────────────
   try {
     if (typeof user.calculateNetSalary === 'function') {
       user.calculateNetSalary();
       await user.save();
     }
   } catch (salaryError) {
-    console.error('Salary calculation error:', salaryError);
+    // swallow
   }
 
-  // ── 12. Generate token ──────────────────────────────────────
   const token = generateToken(user._id, user.role, user.employeeId);
 
-  // ── 13. Populate for response ───────────────────────────────
   const populatedUser = await User.findById(user._id)
     .populate('department', 'name')
     .populate('reportingManager', 'firstName lastName employeeId')
     .populate('shift', 'name code startTime endTime')
     .lean();
 
-  // ── 14. Send response ───────────────────────────────────────
   res.status(201).json({
     success: true,
     message: `${assignedRole} account created successfully`,
@@ -314,95 +333,65 @@ exports.register = asyncHandler(async (req, res) => {
 // @route   POST /api/auth/login
 // @access  Public
 // ────────────────────────────────────────────────────────────────
+// ────────────────────────────────────────────────────────────────
+// @desc    Login user
+// @route   POST /api/auth/login
+// @access  Public
+// ────────────────────────────────────────────────────────────────
 exports.login = asyncHandler(async (req, res) => {
   const { identifier, email, employeeId, password, deviceId, fcmToken } = req.body;
 
-  // Accept either `identifier`, `email`, or `employeeId` from the client
   const loginId = identifier || email || employeeId;
-  const loginMethod = identifier ? 'identifier' : (email ? 'email' : (employeeId ? 'employeeId' : 'none'));
 
-  console.log('═══════════════════════════════════════════════════════');
-  console.log(`🔐 [LOGIN] Attempt started`);
-  console.log(`   ├─ Login ID   : ${loginId || 'unknown'}`);
-  console.log(`   ├─ Method     : ${loginMethod}`);
-  console.log(`   ├─ IP         : ${req.ip}`);
-  console.log(`   ├─ User-Agent : ${req.headers['user-agent'] || 'unknown'}`);
-  console.log(`   ├─ Device ID  : ${deviceId || 'not provided'}`);
-  console.log(`   ├─ FCM Token  : ${fcmToken ? `${fcmToken.substring(0, 20)}...` : 'not provided'}`);
-  console.log(`   └─ Time       : ${new Date().toISOString()}`);
-
-  // ── 1. Credential presence check ──────────────────────────────
   if (!loginId || !password) {
-    console.log(`⚠️ [LOGIN] Failed - missing credentials`);
-    console.log(`   ├─ loginId present  : ${!!loginId}`);
-    console.log(`   └─ password present : ${!!password}`);
     throw new AppError('Please provide your email/employee ID and password', 400, {
       code: 'MISSING_CREDENTIALS',
     });
   }
 
-  // ── 2. User lookup ────────────────────────────────────────────
-  console.log(`🔎 [LOGIN] Looking up user...`);
-  const lookupStart = Date.now();
+  // Single-device mode REQUIRES a deviceId so we can bind the account.
+  if (IS_SINGLE_DEVICE && !deviceId) {
+    throw new AppError(
+      'deviceId is required to log in. Please update your app and try again.',
+      400,
+      { code: 'MISSING_DEVICE_ID' }
+    );
+  }
+
   const { user, error } = await User.findForLogin(loginId);
-  console.log(`🔎 [LOGIN] Lookup completed in ${Date.now() - lookupStart}ms`);
 
   if (error === 'ADMIN_MUST_USE_EMAIL') {
-    console.log(`🚫 [LOGIN] Admin tried to log in via employeeId: ${loginId}`);
     throw new AppError('Admins must log in using their email address.', 401, {
       code: 'ADMIN_MUST_USE_EMAIL',
     });
   }
 
   if (error === 'EMPLOYEE_MUST_USE_EMPLOYEE_ID') {
-    console.log(`🚫 [LOGIN] Employee tried to log in via email: ${loginId}`);
     throw new AppError('Employees must log in using their Employee ID.', 401, {
       code: 'EMPLOYEE_MUST_USE_EMPLOYEE_ID',
     });
   }
 
   if (!user) {
-    console.log(`❌ [LOGIN] User not found: ${loginId}`);
     throw new AppError('Invalid credentials', 401, {
       code: 'INVALID_CREDENTIALS',
     });
   }
 
-  console.log(`👤 [LOGIN] User record found`);
-  console.log(`   ├─ Employee ID : ${user.employeeId}`);
-  console.log(`   ├─ Name        : ${user.firstName} ${user.lastName}`);
-  console.log(`   ├─ Role        : ${user.role}`);
-  console.log(`   ├─ Active      : ${user.isActive}`);
-  console.log(`   ├─ Verified    : ${user.isVerified}`);
-  console.log(`   ├─ Bound Device: ${user.deviceId || 'none'}`);
-  console.log(`   └─ Last Login  : ${user.lastLogin ? user.lastLogin.toISOString() : 'never'}`);
-
-  // ── 3. Password check ─────────────────────────────────────────
-  console.log(`🔑 [LOGIN] Verifying password...`);
   const passwordMatch = await user.matchPassword(password);
   if (!passwordMatch) {
-    console.log(`❌ [LOGIN] Invalid password for: ${user.employeeId}`);
-    console.log(`   ├─ User       : ${user.employeeId} | ${user.role}`);
-    console.log(`   ├─ IP         : ${req.ip}`);
-    console.log(`   └─ Time       : ${new Date().toISOString()}`);
     throw new AppError('Invalid credentials', 401, {
       code: 'INVALID_CREDENTIALS',
     });
   }
-  console.log(`✅ [LOGIN] Password verified for: ${user.employeeId}`);
 
-  // ── 4. Account status checks ──────────────────────────────────
   if (!user.isActive) {
-    console.log(`🚫 [LOGIN] Blocked - inactive account: ${user.employeeId}`);
-    console.log(`   ├─ Status     : ${user.status}`);
-    console.log(`   └─ isActive   : ${user.isActive}`);
     throw new AppError('Account is deactivated. Please contact HR.', 403, {
       code: 'ACCOUNT_DEACTIVATED',
     });
   }
 
   if (!user.isVerified) {
-    console.log(`🚫 [LOGIN] Blocked - unverified account: ${user.employeeId}`);
     throw new AppError(
       'Account is not verified. Please verify your account before logging in.',
       403,
@@ -410,12 +399,41 @@ exports.login = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 5. Device binding check ───────────────────────────────────
-  if (user.deviceId && deviceId && user.deviceId !== deviceId) {
-    console.log(`📱 [LOGIN] Device mismatch for: ${user.employeeId}`);
-    console.log(`   ├─ Bound device    : ${user.deviceId}`);
-    console.log(`   ├─ Request device  : ${deviceId}`);
-    console.log(`   └─ IP              : ${req.ip}`);
+  // ── 2FA CHECK (per-user) ────────────────────────────────────────────
+  const NotificationPreference = require('../models/NotificationPreference');
+  const { issueOtp, consumeOtp, OTP_TTL_MS } = require('../services/otpService');
+
+  const twoFactorEnabled = await NotificationPreference.isTwoFactorEnabled(user._id);
+
+  if (twoFactorEnabled) {
+    // 5-min intermediate ticket — full session token NAHI
+    const ticket = jwt.sign(
+      { sub: String(user._id), scope: '2fa', deviceId: deviceId || null },
+      process.env.JWT_SECRET,
+      { expiresIn: '5m' }
+    );
+
+    const { maskedEmail } = await issueOtp({
+      user,
+      purpose: 'login',
+      ticketId: ticket.slice(-16),
+    });
+
+    return res.status(200).json({
+      success: true,
+      twoFactorRequired: true,       // ← frontend isse check kare
+      ticket,                        // ← verify ke waqt bhejna
+      method: 'email',
+      maskedEmail,
+      expiresInSeconds: OTP_TTL_MS / 1000,
+      message: 'Enter the 6-digit code sent to your email.',
+    });
+  }
+
+  // ── DEVICE BINDING (single-device mode) ───────────────────────
+  // If the account already has a bound device, ONLY that device
+  // may log in. HR must call resetDevice to clear the binding.
+  if (IS_SINGLE_DEVICE && user.deviceId && user.deviceId !== deviceId) {
     throw new AppError(
       'This account is bound to another device. Please contact HR to reset your device.',
       403,
@@ -423,48 +441,77 @@ exports.login = asyncHandler(async (req, res) => {
     );
   }
 
-  if (!user.deviceId && deviceId) {
-    console.log(`📱 [LOGIN] First-time device binding for: ${user.employeeId}`);
-    console.log(`   └─ New device : ${deviceId}`);
+  // ── Session management ────────────────────────────────────────
+  const sessionId = crypto.randomUUID();
+  const now = new Date();
+  const platform = detectPlatform(req.body, req.headers['user-agent'] || '');
+  const deviceLabel = (req.body.deviceLabel || '').toString().slice(0, 120) || null;
+
+  // In single-device mode there can only ever be one active session.
+  const MAX_SESSIONS = IS_SINGLE_DEVICE
+    ? 1
+    : Math.max(1, Number(process.env.MAX_SESSIONS || 5));
+
+  const activeSessions = await Session.find({
+    user: user._id,
+    revokedAt: null,
+    expiresAt: { $gt: now },
+  }).sort({ lastActiveAt: -1 });
+
+  // Revoke any surplus sessions so we stay within the limit.
+  if (activeSessions.length >= MAX_SESSIONS) {
+    const toRevoke = activeSessions.slice(MAX_SESSIONS - 1);
+    for (const s of toRevoke) {
+      s.revokedAt = now;
+      s.revokedReason = IS_SINGLE_DEVICE ? 'replaced' : 'replaced';
+      await s.save();
+
+      if (req.io) {
+        req.io.to(`session:${s.sessionId}`).emit('force-logout', {
+          reason: IS_SINGLE_DEVICE
+            ? 'Logged in from another device.'
+            : 'Too many active devices. Oldest session was signed out.',
+          code: IS_SINGLE_DEVICE ? 'SESSION_REPLACED' : 'SESSION_LIMIT_REACHED',
+        });
+      }
+    }
   }
 
-  // ── 6. Session management ─────────────────────────────────────
-  const sessionId = crypto.randomUUID();
   const previousSessionId = user.currentSessionId;
-  const isReplacingSession = !!(previousSessionId && previousSessionId !== sessionId);
-
-  console.log(`🔄 [LOGIN] Creating session`);
-  console.log(`   ├─ New session ID      : ${sessionId}`);
-  console.log(`   ├─ Previous session ID : ${previousSessionId || 'none'}`);
-  console.log(`   └─ Replacing session   : ${isReplacingSession ? 'YES' : 'NO'}`);
+  const isReplacingSession =
+    IS_SINGLE_DEVICE && !!previousSessionId && previousSessionId !== sessionId;
 
   user.currentSessionId = sessionId;
   user.currentSessionDeviceId = deviceId || null;
-  user.sessionStartedAt = new Date();
+  user.sessionStartedAt = now;
 
-  // Detect a genuinely new device before we overwrite the stored one.
   const isNewDevice = !!deviceId && !!user.deviceId && user.deviceId !== deviceId;
 
   if (deviceId) user.deviceId = deviceId;
   rememberFcmToken(user, fcmToken);
 
-  user.lastLogin = new Date();
+  user.lastLogin = now;
   user.lastLoginDevice = deviceId || null;
   user.lastLoginIp = req.ip;
   user.lastLoginUserAgent = req.headers['user-agent'] || null;
+  user.lastActive = now;
 
   await user.save({ validateBeforeSave: false });
 
-  console.log(`💾 [LOGIN] User record updated`);
-  console.log(`   ├─ Last login        : ${user.lastLogin.toISOString()}`);
-  console.log(`   ├─ Last login device : ${user.lastLoginDevice || 'unknown'}`);
-  console.log(`   └─ FCM token stored  : ${fcmToken ? 'YES' : 'NO'}`);
+  await Session.create({
+    user: user._id,
+    sessionId,
+    deviceId: deviceId || 'unknown',
+    fcmToken: fcmToken || null,
+    userAgent: (req.headers['user-agent'] || '').slice(0, 500),
+    ip: req.ip,
+    platform,
+    deviceLabel,
+    expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
+  });
 
-  // ── 7. Token generation ───────────────────────────────────────
   const token = generateToken(user._id, user.role, user.employeeId, sessionId);
-  console.log(`🎟️  [LOGIN] JWT generated (length: ${token.length} chars)`);
 
-  // ── 7b. Security notice for a new device (non-blocking) ───────
   if (isNewDevice) {
     notifySecurityEvent({
       userId: user._id,
@@ -479,32 +526,23 @@ exports.login = asyncHandler(async (req, res) => {
     });
   }
 
-  console.log(`✅ [LOGIN] SUCCESS`);
-  console.log(`   ├─ User       : ${user.employeeId} | ${user.role}`);
-  console.log(`   ├─ Full name  : ${user.fullName}`);
-  console.log(`   ├─ Session    : ${sessionId}`);
-  console.log(`   └─ Time       : ${new Date().toISOString()}`);
-
-  // ── 8. Real-time kick of previous session ─────────────────────
   if (req.io && isReplacingSession) {
-    console.log(`🔄 [LOGIN] Emitting force-logout to previous session`);
-    console.log(`   ├─ Room     : user:${user._id}`);
-    console.log(`   ├─ Old SID  : ${previousSessionId}`);
-    console.log(`   └─ New SID  : ${sessionId}`);
-    req.io.to(`user:${user._id}`).emit('force-logout', {
+    req.io.to(`session:${previousSessionId}`).emit('force-logout', {
       reason: 'Logged in from another device',
       code: 'SESSION_REPLACED',
     });
-  } else if (!req.io && isReplacingSession) {
-    console.log(`⚠️ [LOGIN] Session replaced but socket.io not available - no force-logout emitted`);
+    req.io.to(`user:${user._id}`).emit('force-logout', {
+      reason: 'Logged in from another device',
+      code: 'SESSION_REPLACED',
+      keepSessionId: sessionId,
+    });
   }
-
-  console.log('═══════════════════════════════════════════════════════');
 
   res.status(200).json({
     success: true,
     message: 'Login successful',
     token,
+    sessionId,
     user: {
       id: user._id,
       employeeId: user.employeeId,
@@ -536,6 +574,150 @@ exports.login = asyncHandler(async (req, res) => {
     },
   });
 });
+
+
+exports.verifyTwoFactorLogin = asyncHandler(async (req, res) => {
+  const { ticket, code } = req.body || {};
+  if (!ticket || !code) {
+    throw new AppError('ticket and code are required', 400, { code: 'MISSING_FIELDS' });
+  }
+
+  let payload;
+  try {
+    payload = jwt.verify(ticket, process.env.JWT_SECRET);
+  } catch {
+    throw new AppError('Login ticket expired. Sign in again.', 401, { code: 'TICKET_EXPIRED' });
+  }
+  if (payload.scope !== '2fa') {
+    throw new AppError('Invalid ticket.', 401, { code: 'INVALID_TICKET' });
+  }
+
+  const user = await User.findById(payload.sub);
+  if (!user || !user.isActive) {
+    throw new AppError('User not found or deactivated.', 401, { code: 'USER_INVALID' });
+  }
+
+  // user ne beech mein 2FA off kar diya ho?
+  const NotificationPreference = require('../models/NotificationPreference');
+  const stillEnabled = await NotificationPreference.isTwoFactorEnabled(user._id);
+  if (!stillEnabled) {
+    throw new AppError('2FA is no longer enabled. Login again.', 401, { code: 'TFA_DISABLED' });
+  }
+
+  const { consumeOtp } = require('../services/otpService');
+  const result = await consumeOtp({
+    userId: user._id,
+    code,
+    purpose: 'login',
+    ticketId: ticket.slice(-16),
+  });
+
+  if (result.error === 'invalid_code') {
+    throw new AppError(
+      `Incorrect code. ${result.attemptsLeft} attempt(s) left.`,
+      401,
+      { code: 'INVALID_OTP', details: { attemptsLeft: result.attemptsLeft } }
+    );
+  }
+  if (result.error === 'too_many_attempts') {
+    throw new AppError('Too many attempts. Request a new code.', 429, { code: 'OTP_LOCKED' });
+  }
+  if (result.error) {
+    throw new AppError('Code expired. Request a new one.', 401, { code: 'OTP_EXPIRED' });
+  }
+
+  // ✅ Ab asli session/token banao — aapke existing login flow ke hisaab se
+  await NotificationPreference.updateOne(
+    { user: user._id },
+    { $set: { 'security.twoFactorLastVerifiedAt': new Date() } }
+  );
+
+  // ── session create karo (aapke login jaisa) ──
+  const crypto = require('crypto');
+  const sessionId = crypto.randomUUID();
+  const now = new Date();
+  const deviceId = payload.deviceId || req.body.deviceId || null;
+  const fcmToken = req.body.fcmToken || null;
+  const platform = detectPlatform(req.body, req.headers['user-agent'] || '');
+
+  user.currentSessionId = sessionId;
+  user.currentSessionDeviceId = deviceId;
+  user.sessionStartedAt = now;
+  user.lastLogin = now;
+  user.lastLoginIp = req.ip;
+  user.lastActive = now;
+  rememberFcmToken(user, fcmToken);
+  await user.save({ validateBeforeSave: false });
+
+  await Session.create({
+    user: user._id,
+    sessionId,
+    deviceId: deviceId || 'unknown',
+    fcmToken: fcmToken || null,
+    userAgent: (req.headers['user-agent'] || '').slice(0, 500),
+    ip: req.ip,
+    platform,
+    expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
+  });
+
+  const token = generateToken(user._id, user.role, user.employeeId, sessionId);
+
+  res.status(200).json({
+    success: true,
+    message: 'Login successful',
+    token,
+    sessionId,
+    user: {
+      id: user._id,
+      employeeId: user.employeeId,
+      fullName: user.fullName,
+      email: user.email,
+      role: user.role,
+      profilePicture: user.profilePicture,
+      // ... jo aap login response mein bhejte ho
+    },
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Resend 2FA OTP during login
+// @route   POST /api/auth/2fa/resend
+// @access  Public
+// ────────────────────────────────────────────────────────────────
+exports.resendTwoFactorCode = asyncHandler(async (req, res) => {
+  const { ticket } = req.body || {};
+  if (!ticket) {
+    throw new AppError('ticket required', 400, { code: 'MISSING_TICKET' });
+  }
+
+  let payload;
+  try {
+    payload = jwt.verify(ticket, process.env.JWT_SECRET);
+  } catch {
+    throw new AppError('Ticket expired. Login again.', 401, { code: 'TICKET_EXPIRED' });
+  }
+  if (payload.scope !== '2fa') {
+    throw new AppError('Invalid ticket.', 401, { code: 'INVALID_TICKET' });
+  }
+
+  const user = await User.findById(payload.sub).select('email');
+  if (!user) throw new AppError('User not found.', 401, { code: 'USER_INVALID' });
+
+  const { issueOtp } = require('../services/otpService');
+  try {
+    const { maskedEmail } = await issueOtp({
+      user,
+      purpose: 'login',
+      ticketId: ticket.slice(-16),
+    });
+    res.status(200).json({ success: true, message: `New code sent to ${maskedEmail}.` });
+  } catch (err) {
+    if (err.status) throw new AppError(err.message, err.status, { code: 'OTP_RESEND_FAILED' });
+    throw err;
+  }
+});
+
+
 // ────────────────────────────────────────────────────────────────
 // @desc    Get current user
 // @route   GET /api/auth/me
@@ -563,66 +745,125 @@ exports.getMe = asyncHandler(async (req, res) => {
 // @route   PUT /api/auth/profile
 // @access  Private
 // ────────────────────────────────────────────────────────────────
-exports.updateProfile = asyncHandler(async (req, res) => {
-  const forbiddenFields = [
-    'role',
-    'isActive',
-    'isVerified',
-    'employeeId',
-    'email',
-    'createdBy',
-    'department',
-    'probationStartDate',
-    'probationEndDate',
-    'isProbationCompleted',
-    'leaveBalance',
-    'designation',
-    'weekendType',
-    'shift',
-    'shiftAssignedAt',
-    'shiftAssignedBy',
-  ];
+const PROFILE_EDITABLE = new Set([
+  'firstName', 'lastName', 'phone', 'gender', 'dateOfBirth',
+  'maritalStatus', 'marriageAnniversary', 'spouseDetails',
+  'bloodGroup', 'address', 'emergencyContact', 'profilePicture',
+]);
 
-  const updates = { ...req.body };
-  forbiddenFields.forEach((field) => delete updates[field]);
+const HR_EDITABLE = new Set([
+  'salary', 'bankDetails', 'panNumber', 'pfNumber', 'uanNumber',
+  'designation', 'department', 'weekendType', 'shift',
+]);
+
+const NESTED_KEYS = ['address', 'spouseDetails', 'emergencyContact'];
+
+const ALLOWED_BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const ALLOWED_GENDERS = ['male', 'female', 'other'];
+const ALLOWED_MARITAL = ['single', 'married', 'divorced', 'widowed'];
+
+const pickAllowed = (body, allowed) => {
+  const out = {};
+  for (const key of Object.keys(body || {})) {
+    if (allowed.has(key)) out[key] = body[key];
+  }
+  return out;
+};
+
+const validateProfileUpdates = (updates) => {
+  if (updates.phone !== undefined) {
+    const p = String(updates.phone).trim();
+    if (p && !/^\+?[0-9\s\-()]{7,15}$/.test(p)) {
+      throw new AppError('Invalid phone number', 400, { code: 'INVALID_PHONE' });
+    }
+    updates.phone = p;
+  }
+  if (updates.gender !== undefined && !ALLOWED_GENDERS.includes(updates.gender)) {
+    throw new AppError('Invalid gender', 400, { code: 'INVALID_GENDER' });
+  }
+  if (updates.maritalStatus !== undefined && !ALLOWED_MARITAL.includes(updates.maritalStatus)) {
+    throw new AppError('Invalid marital status', 400, { code: 'INVALID_MARITAL_STATUS' });
+  }
+  if (updates.bloodGroup !== undefined && updates.bloodGroup !== null
+    && !ALLOWED_BLOOD_GROUPS.includes(updates.bloodGroup)) {
+    throw new AppError('Invalid blood group', 400, { code: 'INVALID_BLOOD_GROUP' });
+  }
+  if (updates.dateOfBirth !== undefined && updates.dateOfBirth !== null) {
+    const dob = new Date(updates.dateOfBirth);
+    if (Number.isNaN(dob.getTime()) || dob > new Date()) {
+      throw new AppError('Invalid date of birth', 400, { code: 'INVALID_DOB' });
+    }
+  }
+  if (updates.marriageAnniversary !== undefined && updates.marriageAnniversary !== null) {
+    const d = new Date(updates.marriageAnniversary);
+    if (Number.isNaN(d.getTime()) || d > new Date()) {
+      throw new AppError('Invalid marriage anniversary', 400, { code: 'INVALID_ANNIVERSARY' });
+    }
+  }
+};
+
+const deepMergeInto = (target, source) => {
+  for (const key of NESTED_KEYS) {
+    if (source[key] === undefined) continue;
+    if (source[key] === null) { target[key] = undefined; continue; }
+    if (typeof source[key] !== 'object') {
+      throw new AppError(`${key} must be an object`, 400, { code: 'INVALID_NESTED' });
+    }
+    target[key] = { ...(target[key] || {}), ...source[key] };
+    delete source[key];
+  }
+  Object.assign(target, source);
+};
+
+exports.updateProfile = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user.id);
+  if (!user) throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
+
+  const isAdmin = ADMIN_ROLES.includes(req.user.role);
+
+  const allowed = new Set(PROFILE_EDITABLE);
+  if (isAdmin) HR_EDITABLE.forEach((k) => allowed.add(k));
+
+  const updates = pickAllowed(req.body, allowed);
+
+  if (Object.keys(updates).length === 0) {
+    throw new AppError('No updatable fields provided', 400, { code: 'NO_UPDATABLE_FIELDS' });
+  }
+
+  validateProfileUpdates(updates);
 
   if ('maritalStatus' in updates) {
     if (updates.maritalStatus === 'married') {
-      if (!updates.marriageAnniversary) {
+      if (!updates.marriageAnniversary && !user.marriageAnniversary) {
         throw new AppError(
           'Marriage anniversary date is required for married status',
-          400,
-          { code: 'MISSING_ANNIVERSARY' }
+          400, { code: 'MISSING_ANNIVERSARY' }
         );
       }
-      updates.spouseDetails = updates.spouseDetails || {};
+      updates.spouseDetails = updates.spouseDetails || user.spouseDetails || {};
     } else {
       updates.marriageAnniversary = undefined;
       updates.spouseDetails = {};
     }
   }
 
-  const user = await User.findById(req.user.id);
-  if (!user) {
-    throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
-  }
-
   const oldData = user.toObject();
-  Object.assign(user, updates);
+  deepMergeInto(user, updates);
 
-  if (req.body.salary && typeof user.calculateNetSalary === 'function') {
-    Object.assign(user.salary, req.body.salary);
+  if (isAdmin && req.body.salary && typeof user.calculateNetSalary === 'function') {
     user.calculateNetSalary();
   }
 
   await user.save();
 
   const changedFields = {};
-  Object.keys(updates).forEach((key) => {
-    if (JSON.stringify(oldData[key]) !== JSON.stringify(updates[key])) {
-      changedFields[key] = { before: oldData[key], after: updates[key] };
+  for (const key of Object.keys(updates)) {
+    const before = oldData[key];
+    const after = typeof user[key]?.toObject === 'function' ? user[key].toObject() : user[key];
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      changedFields[key] = { before, after };
     }
-  });
+  }
 
   if (Object.keys(changedFields).length > 0) {
     await ProfileLog.create({
@@ -636,7 +877,28 @@ exports.updateProfile = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     message: 'Profile updated successfully',
-    user: { ...user.toObject(), daysToAnniversary: user.daysToAnniversary },
+    user: {
+      id: user._id,
+      employeeId: user.employeeId,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      gender: user.gender,
+      dateOfBirth: user.dateOfBirth,
+      maritalStatus: user.maritalStatus,
+      marriageAnniversary: user.marriageAnniversary,
+      spouseDetails: user.spouseDetails,
+      bloodGroup: user.bloodGroup,
+      address: user.address,
+      emergencyContact: user.emergencyContact,
+      profilePicture: user.profilePicture,
+      department: user.department,
+      designation: user.designation,
+      role: user.role,
+      daysToAnniversary: user.daysToAnniversary,
+    },
   });
 });
 
@@ -684,33 +946,89 @@ exports.updateProfilePicture = asyncHandler(async (req, res) => {
 exports.changePassword = asyncHandler(async (req, res) => {
   const { currentPassword, newPassword } = req.body;
 
-  if (!currentPassword || !newPassword) {
-    throw new AppError('Current and new password required', 400, {
-      code: 'MISSING_PASSWORDS',
-    });
-  }
-  if (newPassword.length < 8) {
-    throw new AppError('New password must be at least 8 characters', 400, {
-      code: 'WEAK_PASSWORD',
-    });
-  }
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string')
+    throw new AppError('Current and new password required', 400, { code: 'MISSING_PASSWORDS' });
+
+  if (newPassword.length < 8)
+    throw new AppError('New password must be at least 8 characters', 400, { code: 'WEAK_PASSWORD' });
+
+  if (currentPassword === newPassword)
+    throw new AppError('New password must differ from the current one', 400, { code: 'SAME_PASSWORD' });
 
   const user = await User.findById(req.user.id).select('+password');
-  if (!user) {
-    throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
-  }
-  if (!(await user.matchPassword(currentPassword))) {
-    throw new AppError('Current password is incorrect', 401, {
-      code: 'INVALID_CURRENT_PASSWORD',
+  if (!user) throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
+
+  if (!(await user.matchPassword(currentPassword)))
+    throw new AppError('Current password is incorrect', 401, { code: 'INVALID_CURRENT_PASSWORD' });
+
+  const newSessionId = crypto.randomUUID();
+  const now = new Date();
+
+  const revokedOther = await Session.revokeAllForUser(user._id, {
+    reason: 'password_change',
+    exceptSessionId: req.sessionId || '__none__',
+    revokedBy: user._id,
+  });
+
+  if (req.sessionId) {
+    const current = await Session.findOne({
+      user: user._id,
+      sessionId: req.sessionId,
+      revokedAt: null,
+    });
+    if (current) {
+      current.sessionId = newSessionId;
+      current.lastActiveAt = now;
+      current.expiresAt = new Date(now.getTime() + JWT_EXPIRE_MS);
+      await current.save();
+    } else {
+      await Session.create({
+        user: user._id,
+        sessionId: newSessionId,
+        deviceId: user.deviceId || 'unknown',
+        userAgent: (req.headers['user-agent'] || '').slice(0, 500),
+        ip: req.ip,
+        platform: detectPlatform(req.body, req.headers['user-agent']),
+        expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
+      });
+    }
+  } else {
+    await Session.create({
+      user: user._id,
+      sessionId: newSessionId,
+      deviceId: user.deviceId || 'unknown',
+      userAgent: (req.headers['user-agent'] || '').slice(0, 500),
+      ip: req.ip,
+      platform: detectPlatform(req.body, req.headers['user-agent']),
+      expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
     });
   }
 
   user.password = newPassword;
+  user.currentSessionId = newSessionId;
+  user.sessionStartedAt = now;
   await user.save();
 
-  await notifyPasswordChanged(user._id, { via: 'change-password' });
+  notifyPasswordChanged(user._id, { via: 'change-password' })
+    .catch(() => { });
 
-  res.status(200).json({ success: true, message: 'Password changed successfully' });
+  if (req.io && revokedOther > 0) {
+    req.io.to(`user:${user._id}`).emit('force-logout', {
+      reason: 'Password changed on another device. Please log in again.',
+      code: 'PASSWORD_CHANGED',
+      keepSessionId: newSessionId,
+    });
+  }
+
+  const token = generateToken(user._id, user.role, user.employeeId, newSessionId);
+
+  res.status(200).json({
+    success: true,
+    message: `Password changed successfully. ${revokedOther} other device(s) signed out.`,
+    token,
+    sessionId: newSessionId,
+    revokedOtherSessions: revokedOther,
+  });
 });
 
 // ────────────────────────────────────────────────────────────────
@@ -727,7 +1045,6 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
   const user = await User.findOne({ email: email.toLowerCase().trim() })
     .select('+resetPasswordToken +resetPasswordExpire');
 
-  // Security: don't reveal if email exists
   if (!user) {
     return res.status(200).json({
       success: true,
@@ -735,19 +1052,10 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
     });
   }
 
-  // ⚠️ Confirm getResetPasswordToken() exists in User model
   const resetToken = user.getResetPasswordToken();
   await user.save({ validateBeforeSave: false });
 
-  // ⚠️ FIXED: frontendUrl now uses port 3000 (defined at top of file)
   const resetUrl = `${frontendUrl}/reset-password/${resetToken}`;
-
-  // 🔍 DEBUG — remove after testing
-  console.log('📧 [FORGOT PASSWORD]');
-  console.log('   Email       :', user.email);
-  console.log('   frontendUrl :', frontendUrl);
-  console.log('   Reset URL   :', resetUrl);
-
   const html = generateForgotPasswordEmail(resetUrl);
 
   try {
@@ -757,7 +1065,6 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
       html,
     });
   } catch (err) {
-    console.error('📧 [FORGOT PASSWORD] Email send failed:', err);
     user.resetPasswordToken = undefined;
     user.resetPasswordExpire = undefined;
     await user.save({ validateBeforeSave: false });
@@ -778,20 +1085,17 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   const { token } = req.params;
   const { password } = req.body;
 
-  // ── 1. Validate password ────────────────────────────────
   if (!password || password.length < 6) {
     throw new AppError('Password must be at least 6 characters', 400, {
       code: 'WEAK_PASSWORD',
     });
   }
 
-  // ── 2. Hash the incoming RAW token to match the DB ──────
   const hashedToken = crypto
     .createHash('sha256')
     .update(token)
     .digest('hex');
 
-  // ── 3. Find user with valid (non-expired) hashed token ──
   const user = await User.findOne({
     resetPasswordToken: hashedToken,
     resetPasswordExpire: { $gt: Date.now() },
@@ -803,18 +1107,22 @@ exports.resetPassword = asyncHandler(async (req, res) => {
     });
   }
 
-  // ── 4. Update password (pre-save hook hashes it) ────────
   user.password = password;
   user.resetPasswordToken = undefined;
   user.resetPasswordExpire = undefined;
   await user.save();
 
-  // ── 5. Notify (optional, non-blocking) ──────────────────
-  // try {
-  //   await notifyPasswordChanged(user._id, { via: 'reset-password' });
-  // } catch (err) {
-  //   console.error('Reset-password notification failed:', err);
-  // }
+  await Session.revokeAllForUser(user._id, {
+    reason: 'password_reset',
+    revokedBy: user._id,
+  });
+  await User.findByIdAndUpdate(user._id, {
+    $set: {
+      currentSessionId: null,
+      currentSessionDeviceId: null,
+      sessionStartedAt: null,
+    },
+  });
 
   res.status(200).json({
     success: true,
@@ -837,6 +1145,14 @@ exports.resetDevice = asyncHandler(async (req, res) => {
     throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
   }
 
+  // 1. Revoke every session so any live JWT is rejected on next request.
+  const revoked = await Session.revokeAllForUser(user._id, {
+    reason: 'admin_reset',
+    revokedBy: req.user._id,
+  });
+
+  // 2. Clear the device binding so the *next* login (from ANY device)
+  //    is treated as a first-time bind.
   user.deviceId = null;
   user.lastLoginDevice = null;
   user.fcmToken = [];
@@ -846,6 +1162,7 @@ exports.resetDevice = asyncHandler(async (req, res) => {
 
   await user.save({ validateBeforeSave: false });
 
+  // 3. Kick the old device out of the app in real time.
   if (req.io) {
     req.io.to(`user:${user._id}`).emit('force-logout', {
       reason: 'Your device access was reset by HR. Please log in again.',
@@ -853,13 +1170,13 @@ exports.resetDevice = asyncHandler(async (req, res) => {
     });
   }
 
-  // The device was just unregistered, so this cannot reach the reset device —
-  // it notifies the user's other live devices / next session.
   await notifyDeviceReset(user._id);
 
   res.status(200).json({
     success: true,
-    message: `Device & session reset for ${user.firstName} ${user.lastName} (${user.employeeId}). They must log in again.`,
+    message: `Device & ${revoked} session(s) reset for ${user.firstName} ${user.lastName} (${user.employeeId}).`,
+    revokedSessions: revoked,
+    deviceId: null,
   });
 });
 
@@ -870,25 +1187,36 @@ exports.resetDevice = asyncHandler(async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.logout = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user.id).select('currentSessionId fcmToken');
+  const bodyToken = req.body?.fcmToken;
 
-  const update = {};
+  if (req.sessionId) {
+    const session = await Session.findOne({
+      user: req.user.id,
+      sessionId: req.sessionId,
+    });
+    if (session && !session.revokedAt) {
+      session.revokedAt = new Date();
+      session.revokedReason = 'logout';
+      await session.save();
+    }
+    const tokenToDrop = session?.fcmToken || bodyToken;
+    if (tokenToDrop) {
+      await User.findByIdAndUpdate(req.user.id, { $pull: { fcmToken: tokenToDrop } });
+    }
+  } else if (bodyToken) {
+    await User.findByIdAndUpdate(req.user.id, { $pull: { fcmToken: bodyToken } });
+  }
+
   if (user && user.currentSessionId === req.sessionId) {
-    update.$set = {
-      currentSessionId: null,
-      currentSessionDeviceId: null,
-      sessionStartedAt: null,
-    };
-  }
-
-  // Drop this device's push token so a logged-out device stops receiving
-  // account notifications. Other devices keep theirs.
-  const token = req.body?.fcmToken;
-  if (user && token && Array.isArray(user.fcmToken) && user.fcmToken.includes(token)) {
-    update.$pull = { fcmToken: token };
-  }
-
-  if (Object.keys(update).length > 0) {
-    await User.findByIdAndUpdate(req.user.id, update);
+    await User.findByIdAndUpdate(req.user.id, {
+      $set: {
+        currentSessionId: null,
+        currentSessionDeviceId: null,
+        sessionStartedAt: null,
+        // NOTE: deviceId is intentionally NOT cleared here.
+        // The device stays bound until HR resets it.
+      },
+    });
   }
 
   res.status(200).json({ success: true, message: 'Logged out successfully' });
@@ -915,6 +1243,13 @@ exports.updateFcmToken = asyncHandler(async (req, res) => {
 
   rememberFcmToken(user, fcmToken, { replaceOthers: replaceOthers === true });
   await user.save({ validateBeforeSave: false });
+
+  if (req.sessionId) {
+    await Session.updateOne(
+      { user: user._id, sessionId: req.sessionId, revokedAt: null },
+      { $set: { fcmToken, lastActiveAt: new Date() } }
+    );
+  }
 
   res.status(200).json({
     success: true,
@@ -972,7 +1307,6 @@ exports.setVerification = asyncHandler(async (req, res) => {
   user.isVerified = isVerified;
   await user.save({ validateBeforeSave: false });
 
-  // Unverified accounts cannot log in, so persist this one as well as push it.
   if (isVerified) {
     await notifyVerificationChanged(user._id, true);
   } else {
@@ -1137,64 +1471,49 @@ exports.checkVerification = asyncHandler(async (req, res) => {
     );
   }
 
-  if (user.deviceId) {
-    if (user.deviceId !== incomingDeviceId) {
-      await User.findByIdAndUpdate(userId, {
-        $inc: { loginAttempts: 1 },
-        $push: {
-          securityLogs: {
-            type: 'DEVICE_MISMATCH',
-            deviceId: incomingDeviceId,
-            timestamp: new Date(),
-            ip: req.ip,
-          },
-        },
-      });
-
-      if (user.loginAttempts >= 5) {
-        await User.findByIdAndUpdate(userId, {
-          $set: { isActive: false, accountStatus: 'LOCKED' },
-        });
-        throw new AppError(
-          'Account locked due to suspicious activity. Contact HR.',
-          403,
-          {
-            code: 'ACCOUNT_LOCKED',
-            details: { isVerified: false, reason: 'ACCOUNT_LOCKED' },
-          }
-        );
-      }
-
-      throw new AppError(
-        'Login detected from new device. Please login again.',
-        401,
-        {
-          code: 'DEVICE_MISMATCH',
-          details: { isVerified: true, reason: 'DEVICE_MISMATCH' },
-        }
-      );
-    }
-  } else {
+  // ── Device binding check (NO auto-bind anymore) ───────────────
+  // Device binding is established ONLY during login. This endpoint
+  // must not bind a device, otherwise a reset device would
+  // immediately re-bind itself on the next check.
+  if (user.deviceId && user.deviceId !== incomingDeviceId) {
     await User.findByIdAndUpdate(userId, {
-      $set: {
-        deviceId: incomingDeviceId,
-        lastLoginDevice: incomingDeviceId,
-        lastLogin: new Date(),
-        loginAttempts: 0,
-      },
+      $inc: { loginAttempts: 1 },
       $push: {
-        deviceHistory: {
+        securityLogs: {
+          type: 'DEVICE_MISMATCH',
           deviceId: incomingDeviceId,
-          firstLogin: new Date(),
+          timestamp: new Date(),
           ip: req.ip,
         },
       },
     });
+
+    if (user.loginAttempts >= 5) {
+      await User.findByIdAndUpdate(userId, {
+        $set: { isActive: false, accountStatus: 'LOCKED' },
+      });
+      throw new AppError(
+        'Account locked due to suspicious activity. Contact HR.',
+        403,
+        {
+          code: 'ACCOUNT_LOCKED',
+          details: { isVerified: false, reason: 'ACCOUNT_LOCKED' },
+        }
+      );
+    }
+
+    throw new AppError(
+      'Login detected from new device. Please login again.',
+      401,
+      {
+        code: 'DEVICE_MISMATCH',
+        details: { isVerified: true, reason: 'DEVICE_MISMATCH' },
+      }
+    );
   }
 
   await User.findByIdAndUpdate(userId, {
     $set: { lastActivity: new Date() },
-    $inc: { loginAttempts: -1 },
   });
 
   res.status(200).json({
@@ -1282,4 +1601,205 @@ exports.getUsers = asyncHandler(async (req, res) => {
     totalPages: Math.ceil(total / limitNumber),
     data: users,
   });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    List my active sessions (devices)
+// @route   GET /api/auth/sessions
+// @access  Private
+// ────────────────────────────────────────────────────────────────
+exports.getSessions = asyncHandler(async (req, res) => {
+  const now = new Date();
+  const sessions = await Session.find({
+    user: req.user.id,
+    revokedAt: null,
+    expiresAt: { $gt: now },
+  })
+    .sort({ lastActiveAt: -1 })
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    count: sessions.length,
+    currentSessionId: req.sessionId,
+    data: sessions.map((s) => ({
+      sessionId: s.sessionId,
+      deviceId: s.deviceId,
+      deviceLabel: s.deviceLabel,
+      platform: s.platform,
+      userAgent: s.userAgent,
+      ip: maskIp(s.ip),
+      createdAt: s.createdAt,
+      lastActiveAt: s.lastActiveAt,
+      expiresAt: s.expiresAt,
+      isCurrent: s.sessionId === req.sessionId,
+    })),
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Revoke a specific session (device) of mine
+// @route   DELETE /api/auth/sessions/:sessionId
+// @access  Private
+// ────────────────────────────────────────────────────────────────
+exports.revokeSession = asyncHandler(async (req, res) => {
+  const { sessionId } = req.params;
+
+  if (!sessionId) {
+    throw new AppError('sessionId is required', 400, { code: 'MISSING_SESSION_ID' });
+  }
+  if (sessionId === req.sessionId) {
+    throw new AppError('Use /logout to end your current session', 400, {
+      code: 'CANNOT_REVOKE_CURRENT',
+    });
+  }
+
+  const session = await Session.findOne({
+    user: req.user.id,
+    sessionId,
+    revokedAt: null,
+  });
+  if (!session) {
+    throw new AppError('Session not found or already revoked', 404, {
+      code: 'SESSION_NOT_FOUND',
+    });
+  }
+
+  session.revokedAt = new Date();
+  session.revokedReason = 'user_revoked';
+  session.revokedBy = req.user.id;
+  await session.save();
+
+  if (session.fcmToken) {
+    await User.findByIdAndUpdate(req.user.id, { $pull: { fcmToken: session.fcmToken } });
+  }
+
+  if (req.io) {
+    req.io.to(`session:${sessionId}`).emit('force-logout', {
+      reason: 'This device was logged out from another device.',
+      code: 'SESSION_REVOKED',
+    });
+  }
+
+  res.status(200).json({ success: true, message: 'Session revoked' });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Revoke all my other sessions (keep current device)
+// @route   DELETE /api/auth/sessions
+// @access  Private
+// ────────────────────────────────────────────────────────────────
+exports.revokeAllOtherSessions = asyncHandler(async (req, res) => {
+  const revoked = await Session.revokeAllForUser(req.user.id, {
+    reason: 'user_revoked_all',
+    exceptSessionId: req.sessionId || '__none__',
+    revokedBy: req.user.id,
+  });
+
+  let keepToken = null;
+  if (req.sessionId) {
+    const cur = await Session.findOne({ user: req.user.id, sessionId: req.sessionId }).lean();
+    keepToken = cur?.fcmToken || null;
+  }
+  await User.updateOne(
+    { _id: req.user.id },
+    keepToken ? { $set: { fcmToken: [keepToken] } } : { $set: { fcmToken: [] } }
+  );
+
+  if (req.io) {
+    req.io.to(`user:${req.user.id}`).emit('force-logout', {
+      reason: 'All other devices were signed out.',
+      code: 'ALL_SESSIONS_REVOKED',
+      keepSessionId: req.sessionId || null,
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: `${revoked} other session(s) revoked`,
+    revokedCount: revoked,
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Admin: list a user's active sessions
+// @route   GET /api/auth/users/:userId/sessions
+// @access  Private (HR Admin / Superadmin)
+// ────────────────────────────────────────────────────────────────
+exports.getUserSessions = asyncHandler(async (req, res) => {
+  if (!ADMIN_ROLES.includes(req.user.role)) {
+    throw new AppError('Not authorized', 403, { code: 'NOT_AUTHORIZED' });
+  }
+
+  const target = await User.findById(req.params.userId).select(
+    'employeeId firstName lastName email role'
+  );
+  if (!target) throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
+
+  const sessions = await Session.find({
+    user: target._id,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  })
+    .sort({ lastActiveAt: -1 })
+    .lean();
+
+  res.status(200).json({
+    success: true,
+    user: {
+      id: target._id,
+      employeeId: target.employeeId,
+      fullName: `${target.firstName} ${target.lastName}`,
+      email: target.email,
+    },
+    count: sessions.length,
+    data: sessions.map((s) => ({
+      sessionId: s.sessionId,
+      deviceId: s.deviceId,
+      deviceLabel: s.deviceLabel,
+      platform: s.platform,
+      userAgent: s.userAgent,
+      ip: maskIp(s.ip),
+      createdAt: s.createdAt,
+      lastActiveAt: s.lastActiveAt,
+      expiresAt: s.expiresAt,
+    })),
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Admin: revoke one session of a user
+// @route   DELETE /api/auth/users/:userId/sessions/:sessionId
+// @access  Private (HR Admin / Superadmin)
+// ────────────────────────────────────────────────────────────────
+exports.adminRevokeSession = asyncHandler(async (req, res) => {
+  if (!ADMIN_ROLES.includes(req.user.role)) {
+    throw new AppError('Not authorized', 403, { code: 'NOT_AUTHORIZED' });
+  }
+
+  const { userId, sessionId } = req.params;
+  const session = await Session.findOne({ user: userId, sessionId, revokedAt: null });
+  if (!session) {
+    throw new AppError('Session not found or already revoked', 404, {
+      code: 'SESSION_NOT_FOUND',
+    });
+  }
+
+  session.revokedAt = new Date();
+  session.revokedReason = 'admin_reset';
+  session.revokedBy = req.user.id;
+  await session.save();
+
+  if (session.fcmToken) {
+    await User.findByIdAndUpdate(userId, { $pull: { fcmToken: session.fcmToken } });
+  }
+
+  if (req.io) {
+    req.io.to(`session:${sessionId}`).emit('force-logout', {
+      reason: 'Your session was terminated by HR.',
+      code: 'SESSION_REVOKED_BY_ADMIN',
+    });
+  }
+
+  res.status(200).json({ success: true, message: 'Session revoked' });
 });

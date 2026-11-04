@@ -2,7 +2,6 @@ const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const Holiday = require('../models/Holiday');
 const Leave = require('../models/Leave');
-const ExcelJS = require('exceljs');
 const ComboOff = require('../models/ComboOff');
 const moment = require('moment-timezone');
 const RestrictedHolidayUsage = require('../models/RestrictedHolidayUsage');
@@ -16,7 +15,7 @@ const {
 const FaceEmbedding = require('../models/FaceEmbedding');
 const { verifyEmployeeFace } = require('../utils/faceMatch');
 const FACE_MATCH_THRESHOLD = 0.75;
-
+const ExcelJS = require('exceljs');
 const {
   TIMEZONE,
   getMonthStart,
@@ -1060,7 +1059,7 @@ exports.getMyAttendance = async (req, res) => {
       success: true,
       count: totalDays.length,
       stats,
-      attendance: totalDays,
+      attendance: totalDays.reverse()
     });
   } catch (error) {
     console.error('Attendance fetch error:', error);
@@ -3128,6 +3127,589 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     res.end();
   } catch (error) {
     console.error("Export Error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+
+// controllers/attendanceController.js
+
+// @desc    Export single employee attendance — monthly OR yearly
+// @route   GET /api/attendance/export-employee/:employeeId
+// @query   period=monthly|yearly  (default: monthly)
+//          monthly: month=1..12, year=YYYY
+//          yearly : year=YYYY
+//          format=xlsx|csv  (default: xlsx)
+// @access  Private (HR, Admin)
+exports.exportEmployeeAttendanceExcel = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const {
+      period = 'monthly',
+      month,
+      year,
+      format = 'xlsx',
+    } = req.query;
+
+    if (!['monthly', 'yearly'].includes(period)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "period must be 'monthly' or 'yearly'" });
+    }
+
+    // ── 1. Resolve employee ─────────────────────────────────────────────
+    const employee = await User.findById(employeeId)
+      .select(
+        'firstName lastName employeeId email department designation weekendType role dateOfJoining isActive'
+      )
+      .populate('department', 'name')
+      .lean();
+
+    if (!employee) {
+      return res
+        .status(404)
+        .json({ success: false, message: 'Employee not found' });
+    }
+
+    // ── 2. Resolve date window ──────────────────────────────────────────
+    const now = nowIST();
+    const today = now.clone().startOf('day');
+    const selectedYear = year ? parseInt(year, 10) : now.year();
+
+    if (!Number.isInteger(selectedYear) || selectedYear < 1970) {
+      return res.status(400).json({ success: false, message: 'Invalid year' });
+    }
+
+    let rangeStart, rangeEnd, selectedMonth = null;
+
+    if (period === 'monthly') {
+      selectedMonth = month ? parseInt(month, 10) : now.month() + 1;
+      if (
+        !Number.isInteger(selectedMonth) ||
+        selectedMonth < 1 ||
+        selectedMonth > 12
+      ) {
+        return res
+          .status(400)
+          .json({ success: false, message: 'Invalid month' });
+      }
+      rangeStart = moment.tz(
+        getMonthStart(selectedYear, selectedMonth),
+        TIMEZONE
+      );
+      rangeEnd = moment.tz(
+        getMonthEnd(selectedYear, selectedMonth),
+        TIMEZONE
+      );
+    } else {
+      // yearly
+      rangeStart = moment.tz(
+        { year: selectedYear, month: 0, day: 1 },
+        TIMEZONE
+      ).startOf('day');
+      rangeEnd = moment
+        .tz({ year: selectedYear, month: 11, day: 31 }, TIMEZONE)
+        .endOf('day');
+    }
+
+    // ── 3. Fetch this employee's related data (one range query) ─────────
+    const [attendances, holidays, comboOffs, leaves] = await Promise.all([
+      Attendance.find({
+        employee: employee._id,
+        date: { $gte: rangeStart.toDate(), $lte: rangeEnd.toDate() },
+      })
+        .sort({ date: 1 })
+        .lean(),
+
+      Holiday.find({
+        date: { $gte: rangeStart.toDate(), $lte: rangeEnd.toDate() },
+        isActive: true,
+      }).lean(),
+
+      ComboOff.find({
+        employee: employee._id,
+        date: { $gte: rangeStart.toDate(), $lte: rangeEnd.toDate() },
+        status: { $in: ['approved', 'earned', 'used'] },
+      }).lean(),
+
+      Leave.find({
+        employee: employee._id,
+        fromDate: { $lte: rangeEnd.toDate() },
+        toDate: { $gte: rangeStart.toDate() },
+        status: 'approved',
+      }).lean(),
+    ]);
+
+    // ── 4. Lookup maps (shared for both modes) ──────────────────────────
+    const holidayMap = new Map(
+      holidays.map((h) => [getISTDateString(h.date), h])
+    );
+
+    const comboOffMap = new Map(
+      comboOffs.map((c) => [getISTDateString(c.date), true])
+    );
+
+    const leaveMap = new Map();
+    leaves.forEach((leave) => {
+      let cur = moment(leave.fromDate).tz(TIMEZONE).startOf('day');
+      const end = moment(leave.toDate).tz(TIMEZONE).startOf('day');
+      while (cur.isSameOrBefore(end, 'day')) {
+        leaveMap.set(cur.format('YYYY-MM-DD'), {
+          type: leave.type || leave.leaveType,
+          duration: leave.leaveDuration || leave.duration || 'full',
+          halfDayType: leave.halfDayType,
+        });
+        cur.add(1, 'day');
+      }
+    });
+
+    const attendanceMap = new Map(
+      attendances.map((a) => [getISTDateString(a.date), a])
+    );
+
+    // ── 5. Per-day builder (used by both modes) ─────────────────────────
+    const weekendType = employee.weekendType || 'sunday';
+    const empDoj = employee.dateOfJoining
+      ? moment(employee.dateOfJoining).tz(TIMEZONE).startOf('day')
+      : rangeStart.clone();
+
+    /**
+     * Builds rows for the [from,to] window.
+     * Returns { dayRows, counters } — counters already respect DOJ skip.
+     */
+    const buildRange = (from, to) => {
+      const dayRows = [];
+      const counters = {
+        present: 0,
+        absent: 0,
+        onLeave: 0,
+        halfDays: 0,
+        lateCount: 0,
+        totalLateMins: 0,
+        shortCount: 0,
+        totalShortMins: 0,
+        totalHours: 0,
+        overtimeHours: 0,
+        weeklyOffs: 0,
+        holidaysCount: 0,
+        comboOffUsed: 0,
+        missedCheckouts: 0,
+        firstCheckIn: null,
+        lastCheckOut: null,
+        workableDays: 0,
+      };
+
+      let current = from.clone();
+      while (current.isSameOrBefore(to, 'day')) {
+        if (current.isBefore(empDoj, 'day')) {
+          current.add(1, 'day');
+          continue;
+        }
+
+        const dateStr = current.format('YYYY-MM-DD');
+        const day = getISTDay(current.toDate());
+
+        const isWeekend =
+          (weekendType === 'sunday' && day === 0) ||
+          (weekendType === 'saturday_sunday' && (day === 0 || day === 6));
+
+        const holiday = holidayMap.get(dateStr);
+        const isHoliday = !!holiday;
+        const isComboOff = comboOffMap.get(dateStr);
+        const leaveData = leaveMap.get(dateStr);
+        const record = attendanceMap.get(dateStr);
+        const hasRealPunch = !!record?.checkIn?.time;
+
+        if (isWeekend) counters.weeklyOffs++;
+        if (isHoliday) counters.holidaysCount++;
+        if (isComboOff) counters.comboOffUsed++;
+
+        let status = 'absent';
+        let checkInStr = '-';
+        let checkOutStr = '-';
+        let workHours = 0;
+        let lateMins = 0;
+        let shortMins = 0;
+        let remarks = '';
+
+        if (hasRealPunch) {
+          status = record.status || 'present';
+          counters.present++;
+
+          const isToday = current.isSame(today, 'day');
+
+          workHours = Number(record.workHours || 0);
+          if (isToday) {
+            workHours = getCurrentWorkHours(record);
+          } else if (record.checkIn?.time && record.checkOut?.time) {
+            workHours = computeWorkHours(
+              record.checkIn.time,
+              record.checkOut.time
+            );
+          }
+          counters.totalHours += workHours;
+
+          if (record.isLate) {
+            counters.lateCount++;
+            lateMins = Number(record.lateBy || 0);
+            counters.totalLateMins += lateMins;
+          }
+          if (record.isShortAttendance) {
+            counters.shortCount++;
+            shortMins = Number(record.shortByMinutes || 0);
+            counters.totalShortMins += shortMins;
+          }
+          if (record.overtimeHours) {
+            counters.overtimeHours += Number(record.overtimeHours || 0);
+          }
+          if (!isToday && !record.checkOut?.time) {
+            counters.missedCheckouts++;
+          }
+
+          const inT = moment(record.checkIn.time).tz(TIMEZONE);
+          if (!counters.firstCheckIn || inT.isBefore(counters.firstCheckIn)) {
+            counters.firstCheckIn = inT.toDate();
+          }
+          if (record.checkOut?.time) {
+            const outT = moment(record.checkOut.time).tz(TIMEZONE);
+            if (!counters.lastCheckOut || outT.isAfter(counters.lastCheckOut)) {
+              counters.lastCheckOut = outT.toDate();
+            }
+            checkOutStr = outT.format('hh:mm A');
+          }
+          checkInStr = inT.format('hh:mm A');
+
+          if (isHoliday) remarks = `Worked on holiday: ${holiday.name}`;
+          else if (isWeekend) remarks = 'Worked on weekly off';
+        } else if (isComboOff) {
+          status = 'combo-off';
+          remarks = 'Combo Off';
+        } else if (leaveData) {
+          status = 'on-leave';
+          if (leaveData.duration === 'half') {
+            counters.onLeave += 0.5;
+            counters.halfDays++;
+            remarks = `${leaveData.type} (half day)`;
+          } else {
+            counters.onLeave += 1;
+            remarks = leaveData.type;
+          }
+        } else if (isHoliday) {
+          status = 'holiday';
+          remarks = `${holiday.name} (${holiday.category || 'Holiday'})`;
+        } else if (isWeekend) {
+          status = 'weekly-off';
+        } else {
+          status = 'absent';
+          counters.absent++;
+        }
+
+        dayRows.push({
+          Date: dateStr,
+          Day: current.format('ddd'),
+          Status: status,
+          'Check-In': checkInStr,
+          'Check-Out': checkOutStr,
+          'Work Hours': workHours.toFixed(2),
+          'Late (mins)': lateMins,
+          'Short (mins)': shortMins,
+          Remarks: remarks,
+        });
+
+        current.add(1, 'day');
+      }
+
+      counters.workableDays =
+        counters.present + counters.absent + counters.onLeave;
+
+      return { dayRows, counters };
+    };
+
+    // ── 6. Build summary row from a counters object ─────────────────────
+    const buildSummaryRow = (counters, label) => {
+      const attendancePercent =
+        counters.workableDays > 0
+          ? (
+              ((counters.present + counters.halfDays * 0.5) /
+                counters.workableDays) *
+              100
+            ).toFixed(2)
+          : '0.00';
+
+      return {
+        'Emp ID': employee.employeeId || '-',
+        'Employee Name':
+          `${employee.firstName || ''} ${employee.lastName || ''}`.trim(),
+        Department: employee.department?.name || 'N/A',
+        Designation: employee.designation || 'N/A',
+        Email: employee.email || '-',
+        Period: label,
+        'Working Days': counters.workableDays.toFixed(1),
+        Present: counters.present,
+        'Half Days': counters.halfDays,
+        Absent: counters.absent,
+        'On Leave':
+          counters.onLeave % 1 === 0
+            ? counters.onLeave
+            : parseFloat(counters.onLeave.toFixed(1)),
+        'Weekly Offs': counters.weeklyOffs,
+        Holidays: counters.holidaysCount,
+        'Combo Off Used': counters.comboOffUsed,
+        'Late Arrivals': counters.lateCount,
+        'Late By (Mins)': counters.totalLateMins,
+        'Short Attendance': counters.shortCount,
+        'Short By (Mins)': counters.totalShortMins,
+        'Missed Checkouts': counters.missedCheckouts,
+        'Total Work Hours': counters.totalHours.toFixed(2),
+        'Avg Hours/Present Day':
+          counters.present > 0
+            ? (counters.totalHours / counters.present).toFixed(2)
+            : '0.00',
+        'Overtime Hours': counters.overtimeHours.toFixed(2),
+        'First Check-in': counters.firstCheckIn
+          ? moment(counters.firstCheckIn).tz(TIMEZONE).format('DD MMM, hh:mm A')
+          : '-',
+        'Last Check-out': counters.lastCheckOut
+          ? moment(counters.lastCheckOut).tz(TIMEZONE).format('DD MMM, hh:mm A')
+          : '-',
+        'Attendance %': attendancePercent + '%',
+      };
+    };
+
+    // ── 7. Build workbook ───────────────────────────────────────────────
+    const workbook = new ExcelJS.Workbook();
+
+    /** Style helpers (kept small, reused for both modes) */
+    const styleHeaderRow = (sheet, rowNumber, colCount, fill = 'FF1E40AF') => {
+      const row = sheet.getRow(rowNumber);
+      row.height = 24;
+      for (let c = 1; c <= colCount; c++) {
+        const cell = row.getCell(c);
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: fill },
+          bgColor: { argb: fill },
+        };
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: 'center',
+          wrapText: true,
+        };
+        cell.border = {
+          top: { style: 'thin', color: { argb: fill } },
+          left: { style: 'thin', color: { argb: fill } },
+          bottom: { style: 'thin', color: { argb: fill } },
+          right: { style: 'thin', color: { argb: fill } },
+        };
+      }
+    };
+
+    const addTitle = (sheet, text, colCount) => {
+      sheet.insertRow(1, []);
+      sheet.mergeCells(1, 1, 1, colCount);
+      const titleCell = sheet.getCell(1, 1);
+      titleCell.value = text;
+      titleCell.font = { bold: true, size: 16, color: { argb: 'FF1E40AF' } };
+      titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+      sheet.getRow(1).height = 28;
+    };
+
+    const addDataSheet = (name, rows, titleText) => {
+      const sheet = workbook.addWorksheet(name);
+      const headers = Object.keys(rows[0] || {});
+      sheet.columns = headers.map((key) => ({
+        header: key,
+        key,
+        width:
+          key === 'Remarks'
+            ? 34
+            : key === 'Employee Name' || key === 'Email'
+            ? 28
+            : key === 'Date' || key === 'Month'
+            ? 14
+            : 16,
+      }));
+      addTitle(sheet, titleText, headers.length);
+      styleHeaderRow(sheet, 2, headers.length);
+      rows.forEach((r) => sheet.addRow(r));
+      sheet.views = [{ state: 'frozen', ySplit: 2 }];
+    };
+
+    // ── 7a. MONTHLY MODE ────────────────────────────────────────────────
+    if (period === 'monthly') {
+      const { dayRows, counters } = buildRange(rangeStart, rangeEnd);
+
+      const label = rangeStart.format('MMMM YYYY');
+      const summaryRow = buildSummaryRow(counters, label);
+      summaryRow['Total Days'] = rangeStart.daysInMonth();
+
+      // Summary sheet
+      const summarySheet = workbook.addWorksheet('Summary');
+      const summaryHeaders = Object.keys(summaryRow);
+      summarySheet.columns = summaryHeaders.map((key) => ({
+        header: key,
+        key,
+        width: 22,
+      }));
+      addTitle(
+        summarySheet,
+        `Attendance Summary — ${summaryRow['Employee Name']} (${label})`,
+        summaryHeaders.length
+      );
+      styleHeaderRow(summarySheet, 2, summaryHeaders.length);
+      summarySheet.addRow(summaryRow);
+      summarySheet.views = [{ state: 'frozen', ySplit: 2 }];
+
+      // Daily sheet
+      addDataSheet('Daily Log', dayRows, `Daily Log — ${label}`);
+    }
+
+    // ── 7b. YEARLY MODE ─────────────────────────────────────────────────
+    else {
+      // Build month-by-month slices
+      const monthlyRows = [];
+      const allDayRows = [];
+
+      const yearCounters = {
+        present: 0,
+        absent: 0,
+        onLeave: 0,
+        halfDays: 0,
+        lateCount: 0,
+        totalLateMins: 0,
+        shortCount: 0,
+        totalShortMins: 0,
+        totalHours: 0,
+        overtimeHours: 0,
+        weeklyOffs: 0,
+        holidaysCount: 0,
+        comboOffUsed: 0,
+        missedCheckouts: 0,
+        firstCheckIn: null,
+        lastCheckOut: null,
+        workableDays: 0,
+      };
+
+      for (let m = 1; m <= 12; m++) {
+        const mStart = moment.tz(
+          getMonthStart(selectedYear, m),
+          TIMEZONE
+        );
+        const mEnd = moment.tz(getMonthEnd(selectedYear, m), TIMEZONE);
+
+        const { dayRows, counters } = buildRange(mStart, mEnd);
+
+        // Skip months fully before DOJ / with zero activity
+        if (
+          dayRows.length === 0 ||
+          (counters.present === 0 &&
+            counters.absent === 0 &&
+            counters.onLeave === 0)
+        ) {
+          // Still emit a row for consistency if month overlaps DOJ
+          const anyAfterDoj = mEnd.isSameOrAfter(empDoj, 'day');
+          if (!anyAfterDoj) continue;
+        }
+
+        monthlyRows.push(buildSummaryRow(counters, mStart.format('MMM YYYY')));
+
+        // Accumulate year totals
+        for (const k of Object.keys(yearCounters)) {
+          if (k === 'firstCheckIn') {
+            if (
+              counters.firstCheckIn &&
+              (!yearCounters.firstCheckIn ||
+                moment(counters.firstCheckIn).isBefore(
+                  yearCounters.firstCheckIn
+                ))
+            ) {
+              yearCounters.firstCheckIn = counters.firstCheckIn;
+            }
+          } else if (k === 'lastCheckOut') {
+            if (
+              counters.lastCheckOut &&
+              (!yearCounters.lastCheckOut ||
+                moment(counters.lastCheckOut).isAfter(
+                  yearCounters.lastCheckOut
+                ))
+            ) {
+              yearCounters.lastCheckOut = counters.lastCheckOut;
+            }
+          } else {
+            yearCounters[k] += counters[k];
+          }
+        }
+
+        allDayRows.push(...dayRows);
+      }
+
+      // Year summary
+      const yearLabel = `Year ${selectedYear}`;
+      const yearSummary = buildSummaryRow(yearCounters, yearLabel);
+      yearSummary['Total Days'] = moment
+        .tz({ year: selectedYear, month: 11, day: 31 }, TIMEZONE)
+        .dayOfYear();
+
+      // Sheet 1: Year Summary
+      const summarySheet = workbook.addWorksheet('Summary');
+      const summaryHeaders = Object.keys(yearSummary);
+      summarySheet.columns = summaryHeaders.map((key) => ({
+        header: key,
+        key,
+        width: 22,
+      }));
+      addTitle(
+        summarySheet,
+        `Attendance Summary — ${yearSummary['Employee Name']} (${yearLabel})`,
+        summaryHeaders.length
+      );
+      styleHeaderRow(summarySheet, 2, summaryHeaders.length);
+      summarySheet.addRow(yearSummary);
+      summarySheet.views = [{ state: 'frozen', ySplit: 2 }];
+
+      // Sheet 2: Monthly Breakdown
+      addDataSheet(
+        'Monthly Breakdown',
+        monthlyRows,
+        `Monthly Breakdown — ${yearLabel}`
+      );
+
+      // Sheet 3: Daily Log (all 365 days)
+      addDataSheet('Daily Log', allDayRows, `Daily Log — ${yearLabel}`);
+    }
+
+    // ── 8. Output ───────────────────────────────────────────────────────
+    const safeName = `${employee.firstName || 'Employee'}_${
+      employee.employeeId || employee._id
+    }`;
+
+    const periodLabel =
+      period === 'monthly'
+        ? `${selectedMonth}_${selectedYear}`
+        : `YEAR_${selectedYear}`;
+
+    const ext = format === 'csv' ? 'csv' : 'xlsx';
+    const fileName = `Attendance_${safeName}_${periodLabel}.${ext}`;
+
+    res.setHeader(
+      'Content-Type',
+      format === 'csv'
+        ? 'text/csv'
+        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+
+    if (format === 'csv') {
+      // CSV exports only the first sheet (Summary). Use xlsx for multi-sheet.
+      await workbook.csv.write(res);
+    } else {
+      await workbook.xlsx.write(res);
+    }
+    res.end();
+  } catch (error) {
+    console.error('Single employee export error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };

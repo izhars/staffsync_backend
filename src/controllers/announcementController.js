@@ -1,8 +1,62 @@
-// controllers/announcementController.js
 const Announcement = require('../models/Announcement');
+const User = require('../models/User');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
-const { notifyAnnouncementToAudience } = require('../utils/announcementNotifications');
+const notificationService = require('../firebase/notificationService');
+
+// Resolve the audience of an announcement to a list of user IDs.
+async function resolveAnnouncementAudience({ targetAudience = {} } = {}) {
+  const { type, employees = [], departments = [] } = targetAudience;
+
+  if (type === 'all') {
+    const users = await User.find({ isActive: true }).select('_id').lean();
+    return users.map((u) => u._id);
+  }
+
+  if (type === 'employees') {
+    if (!employees.length) return [];
+    const users = await User.find({ _id: { $in: employees }, isActive: true })
+      .select('_id')
+      .lean();
+    return users.map((u) => u._id);
+  }
+
+  if (type === 'departments') {
+    if (!departments.length) return [];
+    const users = await User.find({ department: { $in: departments }, isActive: true })
+      .select('_id')
+      .lean();
+    return users.map((u) => u._id);
+  }
+
+  return [];
+}
+
+// Persist + socket + push to the whole audience in one bulk pass.
+async function notifyAnnouncementToAudience(announcement) {
+  const userIds = await resolveAnnouncementAudience(announcement);
+  if (!userIds.length) {
+    return { count: 0, recipientIds: [], socket: null, fcm: null };
+  }
+
+  return notificationService.createNotificationDirect(
+    {
+      userIds,
+      roles: [],
+      title: `📢 ${announcement.title}`,
+      message: announcement.description,
+      type: 'announcement',
+      link: `/announcements/${announcement._id}`,
+      meta: {
+        type: 'announcement',
+        announcementId: announcement._id.toString(),
+        priority: announcement.priority,
+      },
+    },
+    announcement.createdBy || null,
+    { urgent: announcement.priority === 'urgent' } // optional
+  );
+}
 
 // @desc    Get all announcements
 // @route   GET /api/announcements
@@ -63,16 +117,39 @@ exports.getAnnouncement = asyncHandler(async (req, res) => {
 // @route   POST /api/announcements
 // @access  Private (HR, Admin)
 exports.createAnnouncement = asyncHandler(async (req, res) => {
-  const announcementData = { ...req.body, createdBy: req.user.id };
-
-  const announcement = await Announcement.create(announcementData);
+  const announcement = await Announcement.create({
+    ...req.body,
+    createdBy: req.user.id,
+  });
   await announcement.populate('createdBy', 'firstName lastName email');
-  await notifyAnnouncementToAudience(announcement);
+
+  // Persist first, then fan out; never fail the request on push errors.
+  let notificationReport = null;
+  try {
+    notificationReport = await notifyAnnouncementToAudience(announcement);
+  } catch (err) {
+    console.error(
+      `[announcement] fan-out failed for ${announcement._id}:`,
+      err.message
+    );
+  }
 
   res.status(201).json({
     success: true,
     message: 'Announcement created successfully',
-    announcement
+    announcement,
+    notifications: notificationReport
+      ? {
+          count: notificationReport.recipientIds.length,
+          push: notificationReport.fcm
+            ? {
+                attempted: notificationReport.fcm.attempted,
+                success: notificationReport.fcm.success,
+                failure: notificationReport.fcm.failure,
+              }
+            : null,
+        }
+      : null,
   });
 });
 

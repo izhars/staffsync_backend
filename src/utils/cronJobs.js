@@ -6,21 +6,17 @@ const Leave = require('../models/Leave');
 const Attendance = require('../models/Attendance');
 
 const { updateCronRun, getLastCronRun } = require('./cronLogger');
+
+// ─── Schedulers (import only master functions) ───
+const { sendAllCelebrations } = require('./celebrationScheduler');
 const {
-  sendCelebrationNotifications,
-  scheduleCelebrationNotifications,
-} = require('./celebrationScheduler');
+  sendHolidayGreetings,
+  sendUpcomingHolidayReminders,
+  sendMonthlyHolidaySummary,
+} = require('./holidayScheduler');
 
 const { sendReminders } = require('../utils/attendanceNotifications');
 const { ADMIN_ROLES } = require('../constants/roles');
-
-const emailService = require('../services/emailService');
-const {
-  sendAllCelebrationEmails,
-  sendBirthdayEmail,
-  sendWorkAnniversaryEmail,
-  sendMarriageAnniversaryEmail,
-} = require('./celebrationEmailService');
 
 // ───────────────────────────────────────────────
 // Helpers
@@ -193,56 +189,46 @@ const cronTasks = {
     }
   },
 
-  // ─── Celebrations ───
-
-  sendBirthdayWishes: async () => {
-    try {
-      await updateCronRun('sendBirthdayWishes');
-      const today = moment().tz('Asia/Kolkata');
-      const month = today.month() + 1;
-      const day = today.date();
-
-      const employees = await User.find({
-        isActive: true,
-        role: { $nin: ADMIN_ROLES },
-        $expr: {
-          $and: [
-            { $eq: [{ $month: '$dateOfBirth' }, month] },
-            { $eq: [{ $dayOfMonth: '$dateOfBirth' }, day] },
-          ],
-        },
-      });
-
-      if (employees.length === 0) {
-        return { success: true, count: 0, message: 'No birthdays today' };
-      }
-
-      const results = await Promise.allSettled(
-        employees.map((emp) => sendBirthdayEmail(emp))
-      );
-      const successful = results.filter(
-        (r) => r.status === 'fulfilled' && r.value?.success
-      ).length;
-
-      return {
-        success: true,
-        count: employees.length,
-        sent: successful,
-        failed: employees.length - successful,
-      };
-    } catch (error) {
-      console.error('❌ Error sending birthday wishes:', error);
-      return { success: false, error: error.message };
-    }
-  },
+  // ─── Celebrations (push + email + admin summary — all in one) ───
 
   sendCelebrationNotifications: async () => {
     try {
       await updateCronRun('sendCelebrationNotifications');
-      const result = await sendAllCelebrationEmails();
-      return result;
+      return await sendAllCelebrations();
     } catch (error) {
       console.error('❌ Error in celebration notifications cron:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
+  // ─── Holidays ───
+
+  sendHolidayGreetings: async () => {
+    try {
+      await updateCronRun('sendHolidayGreetings');
+      return await sendHolidayGreetings();
+    } catch (error) {
+      console.error('❌ Error in holiday greetings cron:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
+  sendUpcomingHolidayReminders: async () => {
+    try {
+      await updateCronRun('sendUpcomingHolidayReminders');
+      return await sendUpcomingHolidayReminders();
+    } catch (error) {
+      console.error('❌ Error in upcoming holiday reminders cron:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
+  sendMonthlyHolidaySummary: async () => {
+    try {
+      await updateCronRun('sendMonthlyHolidaySummary');
+      return await sendMonthlyHolidaySummary();
+    } catch (error) {
+      console.error('❌ Error in monthly holiday summary cron:', error);
       return { success: false, error: error.message };
     }
   },
@@ -251,13 +237,6 @@ const cronTasks = {
 // ───────────────────────────────────────────────
 // Cron Schedules (all in IST)
 // ───────────────────────────────────────────────
-
-/* 🎂 BIRTHDAY WISHES — 9:00 AM IST */
-exports.sendBirthdayWishes = cron.schedule(
-  '0 9 * * *',
-  cronTasks.sendBirthdayWishes,
-  { scheduled: false, timezone: 'Asia/Kolkata' }
-);
 
 /* 📅 MONTHLY CASUAL LEAVE ACCRUAL — 12:05 AM IST daily */
 exports.creditProbationCompletionLeave = cron.schedule(
@@ -287,10 +266,31 @@ exports.notifyEveningPunchOut = cron.schedule(
   { scheduled: false, timezone: 'Asia/Kolkata' }
 );
 
-/* 🎉 CELEBRATION NOTIFICATIONS — 9:00 AM IST */
+/* 🎉 CELEBRATION NOTIFICATIONS (push + email + admin summary) — 9:00 AM IST */
 exports.sendCelebrationNotifications = cron.schedule(
-  '03 14 * * *',
+  '0 9 * * *',
   cronTasks.sendCelebrationNotifications,
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
+/* 🎊 HOLIDAY GREETINGS (push + email) — 8:00 AM IST */
+exports.sendHolidayGreetings = cron.schedule(
+  '6 13 * * *',
+  cronTasks.sendHolidayGreetings,
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
+/* 📅 UPCOMING HOLIDAY REMINDERS — 10:00 AM IST */
+exports.sendUpcomingHolidayReminders = cron.schedule(
+  '0 10 * * *',
+  cronTasks.sendUpcomingHolidayReminders,
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
+/* 📊 MONTHLY HOLIDAY SUMMARY (to HR/Admin) — 1st of month, 9:00 AM IST */
+exports.sendMonthlyHolidaySummary = cron.schedule(
+  '0 9 1 * *',
+  cronTasks.sendMonthlyHolidaySummary,
   { scheduled: false, timezone: 'Asia/Kolkata' }
 );
 
@@ -299,17 +299,15 @@ exports.sendCelebrationNotifications = cron.schedule(
 // ───────────────────────────────────────────────
 exports.startCronJobs = async () => {
   try {
-    if (scheduleCelebrationNotifications) {
-      scheduleCelebrationNotifications();
-    }
-
     const jobs = [
       exports.creditProbationCompletionLeave,
-      exports.sendBirthdayWishes,
       exports.generateMonthlyReport,
       exports.notifyMorningPunchIn,
       exports.notifyEveningPunchOut,
       exports.sendCelebrationNotifications,
+      exports.sendHolidayGreetings,
+      exports.sendUpcomingHolidayReminders,
+      exports.sendMonthlyHolidaySummary,
     ];
 
     jobs.forEach((job) => job.start());
@@ -322,11 +320,13 @@ exports.startCronJobs = async () => {
 exports.stopCronJobs = () => {
   const jobs = [
     exports.creditProbationCompletionLeave,
-    exports.sendBirthdayWishes,
     exports.generateMonthlyReport,
     exports.notifyMorningPunchIn,
     exports.notifyEveningPunchOut,
     exports.sendCelebrationNotifications,
+    exports.sendHolidayGreetings,
+    exports.sendUpcomingHolidayReminders,
+    exports.sendMonthlyHolidaySummary,
   ];
   jobs.forEach((job) => job.stop());
   console.log('🛑 Cron jobs stopped');
@@ -335,11 +335,13 @@ exports.stopCronJobs = () => {
 exports.getCronStatus = () => {
   const jobs = [
     { name: 'creditProbationCompletionLeave', task: exports.creditProbationCompletionLeave },
-    { name: 'sendBirthdayWishes', task: exports.sendBirthdayWishes },
     { name: 'generateMonthlyReport', task: exports.generateMonthlyReport },
     { name: 'notifyMorningPunchIn', task: exports.notifyMorningPunchIn },
     { name: 'notifyEveningPunchOut', task: exports.notifyEveningPunchOut },
     { name: 'sendCelebrationNotifications', task: exports.sendCelebrationNotifications },
+    { name: 'sendHolidayGreetings', task: exports.sendHolidayGreetings },
+    { name: 'sendUpcomingHolidayReminders', task: exports.sendUpcomingHolidayReminders },
+    { name: 'sendMonthlyHolidaySummary', task: exports.sendMonthlyHolidaySummary },
   ];
 
   return jobs.map((job) => ({

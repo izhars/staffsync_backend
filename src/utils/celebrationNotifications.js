@@ -106,7 +106,7 @@ async function notifyMarriageAnniversaryPerson(userId, yearsOfMarriage) {
       type: 'celebration',
       action: 'marriage_anniversary_personal',
       celebrationType: 'marriage_anniversary',
-      years: yearsOfService.toString(),
+      years: yearsOfMarriage.toString(),
     },
   });
 }

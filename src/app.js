@@ -6,7 +6,7 @@ const path = require('path');
 const { corsOptions } = require('./config/cors');
 const requestLogger = require('./middleware/requestLogger');
 const errorHandler = require('./middleware/errorHandler');
-const { registerRoutes } = require('./routes');
+const { registerRoutes } = require('./index');
 const AppError = require('./utils/appError');
 
 function createApp() {

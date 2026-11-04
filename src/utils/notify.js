@@ -1,5 +1,5 @@
 
-const { sendPushToUser } = require('../firebase/notificationService');
+const { sendNotification } = require('../firebase/notificationService');
 
 /**
  * Send a notification to one user, swallowing all errors.
@@ -9,7 +9,7 @@ async function notifyUser(userId, { title, body, type = 'general', link, data = 
   if (!userId) return { ok: false, reason: 'no_user' };
 
   try {
-    const result = await sendPushToUser(userId, {
+    const result = await sendNotification(userId, {
       title,
       body,
       data: { ...data, type, ...(link ? { link } : {}) },

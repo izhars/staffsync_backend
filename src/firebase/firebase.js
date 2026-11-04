@@ -55,11 +55,6 @@ try {
   
   admin.initializeApp(firebaseConfig);
   
-  // Optional: Test services (can be removed in production)
-  // const auth = admin.auth();
-  // const bucket = admin.storage().bucket();
-  // const firestore = admin.firestore();
-  
 } catch (error) {
   console.error("❌ Firebase initialization failed:", error.message);
   

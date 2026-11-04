@@ -20,6 +20,14 @@ const {
   updateProfilePicture,
   getUsers,
   updateFcmToken,
+  // ── sessions ──
+  getSessions,
+  revokeSession,
+  revokeAllOtherSessions,
+  getUserSessions,
+  adminRevokeSession,
+  verifyTwoFactorLogin,
+  resendTwoFactorCode,
 } = require('../controllers/authController');
 
 const { protect, hrAndAbove } = require('../middleware/auth');
@@ -29,10 +37,12 @@ const { loginLimiter, registerLimiter } = require('../middleware/rateLimit');
 // ── Public ──────────────────────────────────────────────────────
 router.post('/login', loginValidator, loginLimiter, login);
 router.post('/forgot-password', forgotPassword);
+router.post('/2fa/verify-login', loginLimiter, verifyTwoFactorLogin);   // ← NEW
+router.post('/2fa/resend', loginLimiter, resendTwoFactorCode);           // ← NEW
 
 // Accept both PUT and POST — client-side method confusion se bachne ke liye
 router.put('/reset-password/:token', resetPassword);
-router.post('/reset-password/:token', resetPassword);   // ← ADD
+router.post('/reset-password/:token', resetPassword);
 
 // ── Protected (HR Admin / Superadmin) ───────────────────────────
 router.post('/register', protect, hrAndAbove, registerValidator, registerLimiter, register);
@@ -42,17 +52,26 @@ router.get('/managers', protect, hrAndAbove, getManagers);
 router.patch('/assign-manager/:userId', protect, hrAndAbove, assignManager);
 router.get('/users', protect, hrAndAbove, getUsers);
 
+// ── Admin session management (HR Admin / Superadmin) ────────────
+router.get('/users/:userId/sessions', protect, hrAndAbove, getUserSessions);
+router.delete('/users/:userId/sessions/:sessionId', protect, hrAndAbove, adminRevokeSession);
+
 // ── Authenticated user routes ───────────────────────────────────
 router.use(protect);
 
 router.post('/logout', logout);
 router.get('/me', getMe);
-router.put('/profile', updateProfile);
+router.put('/update-profile', updateProfile);
 router.put('/change-password', changePassword);
 router.get('/check-verification', checkVerification);
 router.put('/profile-picture', profileUpload.single('file'), updateProfilePicture);
 // Register/refresh this device's push token (call after login and whenever
 // FCM rotates the token).
 router.put('/fcm-token', updateFcmToken);
+
+// ── My active sessions (devices) ────────────────────────────────
+router.get('/sessions', getSessions);
+router.delete('/sessions', revokeAllOtherSessions);      // revoke all *other* devices
+router.delete('/sessions/:sessionId', revokeSession);    // revoke one device
 
 module.exports = router;

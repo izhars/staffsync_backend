@@ -1,6 +1,7 @@
 // models/User.js
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const Session = require('./Session');
 const jwt = require('jsonwebtoken');
 const { ACCESS_ROLES, ADMIN_ROLES } = require('../constants/roles');
 
@@ -224,7 +225,7 @@ const userSchema = new mongoose.Schema(
     panNumber: {
       type: String,
       uppercase: true,
-      match: [/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/, 'Invalid PAN format'],
+      match: [/^[A-Z]{4}[0-9]{5}[A-Z]$/, 'Invalid PAN Number format'],  // ← 4 letters + 5 digits + 1 letter
     },
     leaveBalance: {
       casual: { type: Number, default: 0, min: 0 },
@@ -282,31 +283,10 @@ const userSchema = new mongoose.Schema(
     }],
 
     notificationSettings: {
-      enabled: { type: Boolean, default: true },
-      employeeInteractions: { type: Boolean, default: true },
-      messages: { type: Boolean, default: true },
-      calls: { type: Boolean, default: true },
-      scheduleUpdates: { type: Boolean, default: true },
-      attendance: { type: Boolean, default: true },
-      // Per-domain toggles for business events (see TYPE_TO_SETTING_MAP in
-      // firebase/notificationService.js).
-      leave: { type: Boolean, default: true },
-      expenses: { type: Boolean, default: true },
-      payroll: { type: Boolean, default: true },
-      tasks: { type: Boolean, default: true },
-      assets: { type: Boolean, default: true },
-      announcements: { type: Boolean, default: true },
-      celebrations: { type: Boolean, default: true },
-      security: { type: Boolean, default: true },   // account/security notices
       messageSound: { type: Boolean, default: true },
       messageVibrate: { type: Boolean, default: true },
       groupSound: { type: Boolean, default: true },
       mentionsOnly: { type: Boolean, default: false },
-      doNotDisturb: {
-        enabled: { type: Boolean, default: false },
-        startTime: { type: String },
-        endTime: { type: String },
-      },
     },
 
     isActive: { type: Boolean, default: true },
@@ -802,6 +782,47 @@ userSchema.statics.findForLogin = async function (identifier) {
   }
 
   return { user: null, error: null };
+};
+
+// models/User.js  (before module.exports)
+
+/**
+ * Create a Session document for a fresh login.
+ * Returns the created Session.
+ */
+userSchema.methods.createSession = async function ({
+  sessionId,
+  deviceId,
+  fcmToken = null,
+  userAgent = null,
+  ip = null,
+  platform = 'unknown',
+  deviceLabel = null,
+  expiresInMs = 30 * 24 * 60 * 60 * 1000,
+}) {
+  return Session.create({
+    user: this._id,
+    sessionId,
+    deviceId: deviceId || 'unknown',
+    fcmToken,
+    userAgent,
+    ip,
+    platform,
+    deviceLabel,
+    expiresAt: new Date(Date.now() + expiresInMs),
+  });
+};
+
+/**
+ * Look up the Session for a given (userId, sessionId).
+ */
+userSchema.statics.getSession = function (userId, sessionId) {
+  return Session.findOne({
+    user: userId,
+    sessionId,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  });
 };
 
 module.exports = mongoose.model('User', userSchema);

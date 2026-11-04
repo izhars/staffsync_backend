@@ -28,6 +28,7 @@ const {
   getEmployeeWorkHoursChart,
   getWorkHoursChartMonthly,
   exportMonthlyAttendanceExcel,
+  exportEmployeeAttendanceExcel
 } = require('../controllers/attendanceController');
 
 // Protect all routes
@@ -65,6 +66,7 @@ router.post('/mark-status', hrAdminAndAbove, markStatus);
 router.post('/bulk-upload', hrAdminAndAbove, bulkUploadAttendance);
 router.get('/export', hrAdminAndAbove, exportAttendance);
 router.get('/export-monthly', hrAdminAndAbove, exportMonthlyAttendanceExcel);
+router.get('/export-employee/:employeeId',hrAdminAndAbove,exportEmployeeAttendanceExcel);
 
 // Parameterized routes — keep LAST so they don't shadow static paths
 router.put('/:attendanceId', hrAdminAndAbove, updateAttendance);

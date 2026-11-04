@@ -27,6 +27,7 @@ const notificationSchema = new mongoose.Schema(
         'call_missed',
         'call_ended',
         'call_accepted',
+        'call_action_complete',
         'employee_interaction',
         'info',
         'warning',
@@ -36,10 +37,6 @@ const notificationSchema = new mongoose.Schema(
         'call',
         'meeting',
         'task',
-        // ── Business domain types ──
-        // Every value here must stay in sync with TYPE_TO_SETTING_MAP in
-        // firebase/notificationService.js. A missing value causes Mongoose to
-        // reject the insert and (via insertMany) break the calling flow.
         'leave',
         'leave_update',
         'attendance',
@@ -55,6 +52,7 @@ const notificationSchema = new mongoose.Schema(
         'security',
         'schedule_update',
         'message',
+        'onboarding',
       ],
       default: 'general',     // ✅ default bhi 'general' karo
       index: true,

@@ -2,6 +2,7 @@
 const cron = require('node-cron');
 const moment = require('moment-timezone');
 const User = require('../models/User');
+
 const {
   notifyBirthdayPerson,
   notifyBirthdayAnnouncement,
@@ -10,13 +11,24 @@ const {
   notifyMarriageAnniversaryPerson,
   notifyMarriageAnniversaryAnnouncement,
 } = require('./celebrationNotifications');
-const { updateCronRun, getLastCronRun } = require('./cronLogger');
 
-/**
- * Get today's celebrations (birthdays, anniversaries)
- */
+const {
+  sendBirthdayEmail,
+  sendWorkAnniversaryEmail,
+  sendMarriageAnniversaryEmail,
+} = require('./celebrationEmailService');
+
+const { updateCronRun } = require('./cronLogger');
+const { sendNotification } = require('../firebase/notificationService');
+const { ADMIN_ROLES } = require('../constants/roles');
+
+const TIMEZONE = 'Asia/Kolkata';
+
+// ────────────────────────────────────────────────────────────────
+// Fetch today's celebrations (unchanged — your existing function)
+// ────────────────────────────────────────────────────────────────
 async function getTodaysCelebrations() {
-  const today = moment().tz('Asia/Kolkata');
+  const today = moment().tz(TIMEZONE);
   const month = today.month() + 1;
   const day = today.date();
   const year = today.year();
@@ -29,9 +41,9 @@ async function getTodaysCelebrations() {
         $or: [
           { dateOfBirth: { $exists: true, $ne: null } },
           { dateOfJoining: { $exists: true, $ne: null } },
-          { marriageAnniversary: { $exists: true, $ne: null } }
-        ]
-      }
+          { marriageAnniversary: { $exists: true, $ne: null } },
+        ],
+      },
     },
     {
       $addFields: {
@@ -40,238 +52,214 @@ async function getTodaysCelebrations() {
         joinMonth: { $month: '$dateOfJoining' },
         joinDay: { $dayOfMonth: '$dateOfJoining' },
         marriageMonth: { $month: '$marriageAnniversary' },
-        marriageDay: { $dayOfMonth: '$marriageAnniversary' }
-      }
+        marriageDay: { $dayOfMonth: '$marriageAnniversary' },
+      },
     },
     {
       $project: {
-        _id: 1,
-        employeeId: 1,
-        firstName: 1,
-        fullName: 1,
-        email: 1,
-        dateOfBirth: 1,
-        dateOfJoining: 1,
-        marriageAnniversary: 1,
-        maritalStatus: 1,
-        spouseDetails: 1,
-        hasBirthday: {
-          $and: [
-            { $eq: ['$birthMonth', month] },
-            { $eq: ['$birthDay', day] }
-          ]
-        },
-        hasWorkAnniversary: {
-          $and: [
-            { $eq: ['$joinMonth', month] },
-            { $eq: ['$joinDay', day] }
-          ]
-        },
+        _id: 1, employeeId: 1, firstName: 1, lastName: 1, fullName: 1, email: 1,
+        designation: 1, dateOfBirth: 1, dateOfJoining: 1, marriageAnniversary: 1,
+        maritalStatus: 1, spouseDetails: 1,
+        hasBirthday: { $and: [{ $eq: ['$birthMonth', month] }, { $eq: ['$birthDay', day] }] },
+        hasWorkAnniversary: { $and: [{ $eq: ['$joinMonth', month] }, { $eq: ['$joinDay', day] }] },
         hasMarriageAnniversary: {
           $and: [
             { $eq: ['$marriageMonth', month] },
             { $eq: ['$marriageDay', day] },
-            { $eq: ['$maritalStatus', 'married'] }
-          ]
-        }
-      }
+            { $eq: ['$maritalStatus', 'married'] },
+          ],
+        },
+      },
     },
     {
       $match: {
         $or: [
           { hasBirthday: true },
           { hasWorkAnniversary: true },
-          { hasMarriageAnniversary: true }
-        ]
-      }
-    }
+          { hasMarriageAnniversary: true },
+        ],
+      },
+    },
   ]);
 
-  return result.map(user => {
+  return result.map((user) => {
     const celebrations = [];
-    
     if (user.hasBirthday) {
-      const birthYear = moment(user.dateOfBirth).year();
-      const age = year - birthYear;
-      celebrations.push({
-        type: 'birthday',
-        age: age,
-        message: `Turning ${age} today`
-      });
+      const age = year - moment(user.dateOfBirth).year();
+      celebrations.push({ type: 'birthday', age });
     }
-    
     if (user.hasWorkAnniversary) {
-      const joinYear = moment(user.dateOfJoining).year();
-      const yearsOfService = year - joinYear;
-      celebrations.push({
-        type: 'work_anniversary',
-        years: yearsOfService,
-        message: `${yearsOfService} year${yearsOfService === 1 ? '' : 's'} of service`
-      });
+      const years = year - moment(user.dateOfJoining).year();
+      if (years >= 1) celebrations.push({ type: 'work_anniversary', years });
     }
-    
     if (user.hasMarriageAnniversary) {
-      const marriageYear = moment(user.marriageAnniversary).year();
-      const yearsOfMarriage = year - marriageYear;
-      celebrations.push({
-        type: 'marriage_anniversary',
-        years: yearsOfMarriage,
-        message: `${yearsOfMarriage} year${yearsOfMarriage === 1 ? '' : 's'} of marriage`
-      });
+      const years = year - moment(user.marriageAnniversary).year();
+      if (years >= 1) celebrations.push({ type: 'marriage_anniversary', years });
     }
-    
-    return {
-      ...user,
-      celebrations
-    };
+    return { ...user, celebrations };
   });
 }
 
-/**
- * Main function to send celebration notifications
- */
-async function sendCelebrationNotifications() {
+// ────────────────────────────────────────────────────────────────
+// PUSH NOTIFICATIONS ONLY
+// ────────────────────────────────────────────────────────────────
+async function sendCelebrationPushNotifications(celebrants) {
+  let personal = 0;
+  let announcements = 0;
+
+  for (const c of celebrants) {
+    for (const celebration of c.celebrations) {
+      try {
+        if (celebration.type === 'birthday') {
+          await notifyBirthdayPerson(c._id, celebration.age);
+          personal++;
+          await notifyBirthdayAnnouncement(c._id, c.fullName, celebration.age);
+          announcements++;
+        } else if (celebration.type === 'work_anniversary') {
+          await notifyWorkAnniversaryPerson(c._id, celebration.years);
+          personal++;
+          await notifyWorkAnniversaryAnnouncement(c._id, c.fullName, celebration.years);
+          announcements++;
+        } else if (celebration.type === 'marriage_anniversary') {
+          const spouseName = c.spouseDetails?.name || null;
+          await notifyMarriageAnniversaryPerson(c._id, celebration.years);
+          personal++;
+          await notifyMarriageAnniversaryAnnouncement(c._id, c.fullName, spouseName, celebration.years);
+          announcements++;
+        }
+      } catch (err) {
+        console.error(`❌ Push failed for ${c.fullName}:`, err.message);
+      }
+    }
+  }
+
+  return { personal, announcements };
+}
+
+// ────────────────────────────────────────────────────────────────
+// EMAILS ONLY
+// ────────────────────────────────────────────────────────────────
+async function sendCelebrationEmails(celebrants) {
+  const results = { birthdays: 0, workAnniversaries: 0, marriageAnniversaries: 0, failed: 0 };
+
+  for (const c of celebrants) {
+    // Re-fetch as plain doc for email service (needs full data)
+    const userDoc = await User.findById(c._id).lean();
+
+    for (const celebration of c.celebrations) {
+      try {
+        let r;
+        if (celebration.type === 'birthday') {
+          r = await sendBirthdayEmail(userDoc);
+          if (r?.success) results.birthdays++;
+        } else if (celebration.type === 'work_anniversary') {
+          r = await sendWorkAnniversaryEmail(userDoc);
+          if (r?.success) results.workAnniversaries++;
+        } else if (celebration.type === 'marriage_anniversary') {
+          r = await sendMarriageAnniversaryEmail(userDoc);
+          if (r?.success) results.marriageAnniversaries++;
+        }
+        if (r && !r.success) results.failed++;
+      } catch (err) {
+        results.failed++;
+        console.error(`❌ Email failed for ${c.fullName}:`, err.message);
+      }
+    }
+  }
+
+  return results;
+}
+
+// ────────────────────────────────────────────────────────────────
+// ADMIN SUMMARY (push)
+// ────────────────────────────────────────────────────────────────
+async function sendCelebrationSummaryToAdmin(celebrants) {
   try {
-    await updateCronRun('sendCelebrationNotifications');
+    const admins = await User.find({
+      isActive: true,
+      role: { $in: ['hr', 'superadmin', 'admin'] },
+    }).select('_id');
+
+    if (!admins.length || !celebrants.length) return;
+
+    const bday = celebrants.filter((c) => c.celebrations.some((x) => x.type === 'birthday')).length;
+    const work = celebrants.filter((c) => c.celebrations.some((x) => x.type === 'work_anniversary')).length;
+    const marriage = celebrants.filter((c) => c.celebrations.some((x) => x.type === 'marriage_anniversary')).length;
+
+    for (const admin of admins) {
+      await sendNotification(admin._id, {
+        title: "📅 Today's Celebrations Summary",
+        body: `🎂 ${bday} birthday(s) | 🏆 ${work} work anniversary(s) | 💖 ${marriage} marriage anniversary(s)`,
+        data: {
+          type: 'celebration',
+          action: 'daily_summary',
+          birthdayCount: String(bday),
+          workAnniversaryCount: String(work),
+          marriageAnniversaryCount: String(marriage),
+          total: String(celebrants.length),
+        },
+      });
+    }
+  } catch (err) {
+    console.error('❌ Admin summary failed:', err.message);
+  }
+}
+
+// ────────────────────────────────────────────────────────────────
+// MASTER — Push + Email + Admin Summary
+// ────────────────────────────────────────────────────────────────
+async function sendAllCelebrations() {
+  try {
+    await updateCronRun('sendAllCelebrations');
 
     const celebrants = await getTodaysCelebrations();
-    
-    if (celebrants.length === 0) {
+    if (!celebrants.length) {
       return { success: true, count: 0, message: 'No celebrations today' };
     }
 
-    let personalNotifications = 0;
-    let announcementNotifications = 0;
-
-    for (const celebrant of celebrants) {
-      try {
-        // Send personal notifications
-        for (const celebration of celebrant.celebrations) {
-          if (celebration.type === 'birthday') {
-            await notifyBirthdayPerson(celebrant._id, celebration.age);
-            personalNotifications++;
-            
-            await notifyBirthdayAnnouncement(
-              celebrant._id, 
-              celebrant.fullName, 
-              celebration.age
-            );
-            announcementNotifications++;
-          }
-          else if (celebration.type === 'work_anniversary') {
-            await notifyWorkAnniversaryPerson(celebrant._id, celebration.years);
-            personalNotifications++;
-            
-            await notifyWorkAnniversaryAnnouncement(
-              celebrant._id,
-              celebrant.fullName,
-              celebration.years
-            );
-            announcementNotifications++;
-          }
-          else if (celebration.type === 'marriage_anniversary') {
-            const spouseName = celebrant.spouseDetails?.name || null;
-            await notifyMarriageAnniversaryPerson(celebrant._id, celebration.years);
-            personalNotifications++;
-            
-            await notifyMarriageAnniversaryAnnouncement(
-              celebrant._id,
-              celebrant.fullName,
-              spouseName,
-              celebration.years
-            );
-            announcementNotifications++;
-          }
-        }
-      } catch (error) {
-        console.error(`❌ Failed to send notifications for ${celebrant.fullName}:`, error.message);
-      }
-    }
-
-    // Send summary notification to HR/Admin
+    const push = await sendCelebrationPushNotifications(celebrants);
+    const email = await sendCelebrationEmails(celebrants);
     await sendCelebrationSummaryToAdmin(celebrants);
 
     return {
       success: true,
       count: celebrants.length,
-      personalNotifications,
-      announcementNotifications,
-      totalNotifications: personalNotifications + announcementNotifications,
-      message: `Celebration notifications sent to ${celebrants.length} employee(s)`
+      push,
+      email,
+      message: `Celebrations processed for ${celebrants.length} employee(s)`,
     };
   } catch (error) {
-    console.error('❌ Error in celebration notifications cron:', error);
+    console.error('❌ sendAllCelebrations failed:', error);
     return { success: false, error: error.message };
   }
 }
 
-/**
- * Send summary of today's celebrations to HR/Admin
- */
-async function sendCelebrationSummaryToAdmin(celebrants) {
-  try {
-    // Find HR and Admin users
-    const hrAdmins = await User.find({
-      isActive: true,
-      role: { $in: ['hr', 'superadmin', 'admin'] }
-    }).select('_id firstName');
-
-    if (hrAdmins.length === 0) return;
-
-    const birthdayCount = celebrants.filter(c => c.celebrations.some(celeb => celeb.type === 'birthday')).length;
-    const workAnniversaryCount = celebrants.filter(c => c.celebrations.some(celeb => celeb.type === 'work_anniversary')).length;
-    const marriageAnniversaryCount = celebrants.filter(c => c.celebrations.some(celeb => celeb.type === 'marriage_anniversary')).length;
-
-    for (const admin of hrAdmins) {
-      await sendNotification(admin._id, {
-        title: '📅 Today\'s Celebrations Summary',
-        body: `🎂 ${birthdayCount} birthday(s) | 🏆 ${workAnniversaryCount} work anniversary(s) | 💖 ${marriageAnniversaryCount} marriage anniversary(s)`,
-        data: {
-          type: 'celebration',
-          action: 'daily_summary',
-          birthdayCount: birthdayCount.toString(),
-          workAnniversaryCount: workAnniversaryCount.toString(),
-          marriageAnniversaryCount: marriageAnniversaryCount.toString(),
-          total: celebrants.length.toString()
-        },
-      });
-    }
-  } catch (error) {
-    console.error('❌ Error sending summary to admin:', error);
-  }
-}
-
-/**
- * Schedule celebration notifications
- */
+// ────────────────────────────────────────────────────────────────
+// Scheduler (single source of truth)
+// ────────────────────────────────────────────────────────────────
 function scheduleCelebrationNotifications() {
-  // Send at 9:00 AM IST every day
   const job = cron.schedule(
-    '0 9 * * *',
-    sendCelebrationNotifications,
-    {
-      scheduled: true,
-      timezone: 'Asia/Kolkata'
-    }
+    '0 9 * * *',                      // 9:00 AM IST daily
+    sendAllCelebrations,
+    { scheduled: true, timezone: TIMEZONE }
   );
 
-  // Optional: Send reminder at 3:00 PM for those who haven't wished
   const reminderJob = cron.schedule(
-    '0 15 * * *',
+    '0 15 * * *',                     // 3:00 PM IST — optional reminder
     async () => {
-      // You can add logic to send reminder notifications
+      // future: wish reminders
     },
-    {
-      scheduled: true,
-      timezone: 'Asia/Kolkata'
-    }
+    { scheduled: true, timezone: TIMEZONE }
   );
 
   return { job, reminderJob };
 }
 
 module.exports = {
-  sendCelebrationNotifications,
-  scheduleCelebrationNotifications,
   getTodaysCelebrations,
+  sendCelebrationPushNotifications,
+  sendCelebrationEmails,
+  sendCelebrationSummaryToAdmin,
+  sendAllCelebrations,
+  scheduleCelebrationNotifications,
 };

@@ -5,7 +5,7 @@ const { protect, authorize } = require('../middleware/auth');
 const { ACCESS_ROLES } = require('../constants/roles');
 const validateObjectId = require('../middleware/validateObjectId');
 const validateHolidayInput = require('../middleware/validateHolidayInput');
-const { bulkUpload, holidayUpload } = require('../middleware/upload'); // ✅ Added holidayUpload
+const { bulkUpload, holidayUpload } = require('../middleware/upload');
 
 const {
   addHoliday,

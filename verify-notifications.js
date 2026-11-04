@@ -1,15 +1,3 @@
-// verify-notifications.js
-//
-// Runnable check for the notification pipeline. No DB, no network, no test
-// framework — just node:assert. Run:  node verify-notifications.js
-//
-// Covers:
-//   1. FCM payload shape (background/killed delivery contract)
-//   2. Token normalisation / multi-device handling
-//   3. Socket emit room targeting
-//   4. Every notification helper module loads and exports what callers import
-//   5. Business-event triggers are actually wired at their call sites
-
 require('dotenv').config();
 const assert = require('assert');
 const fs = require('fs');
@@ -272,7 +260,7 @@ check('FCM token refresh endpoint exists and is routed', () => {
 check('logout clears the device push token', () => {
   const src = read('src/controllers/authController.js');
   assert.ok(
-    /\$pull\s*=\s*\{\s*fcmToken/.test(src),
+    /\$pull\s*:\s*\{\s*fcmToken/.test(src),
     'logout does not remove the token ($pull on fcmToken missing)'
   );
 });
@@ -343,27 +331,61 @@ check('every emitted notification type is allowed by the Notification enum', () 
   );
 });
 
-check('every type with a preference key has a matching User setting', () => {
-  const User = require('./src/models/User');
-  const settings = User.schema.path('notificationSettings').schema.paths;
-  const svcSrc = read('src/firebase/notificationService.js');
+check('the preferences model covers every mapped delivery category', () => {
+  const Preference = require('./src/models/NotificationPreference');
+  const categories = new Set(Object.values(Preference.TYPE_TO_CATEGORY));
+  const missing = [...categories].filter((category) => !Preference.CATEGORY_KEYS.includes(category));
+  assert.deepStrictEqual(missing, [], `missing preference category: ${missing.join(', ')}`);
+});
 
-  const block = svcSrc.match(/TYPE_TO_SETTING_MAP = Object\.freeze\(\{([\s\S]*?)\}\)/);
-  assert.ok(block, 'TYPE_TO_SETTING_MAP not found');
+check('preference rules block disabled push, categories, and quiet hours', () => {
+  const Preference = require('./src/models/NotificationPreference');
+  assert.strictEqual(
+    Preference.blockReason({ pushEnabled: false }, 'incoming_call', { urgent: true }),
+    'push_disabled',
+    'urgent notifications must not override the user\'s global push switch'
+  );
+  assert.strictEqual(
+    Preference.blockReason({ pushEnabled: true, categories: { attendance: false } }, 'attendance'),
+    'attendance_disabled'
+  );
+  assert.strictEqual(
+    Preference.blockReason({
+      pushEnabled: true,
+      categories: { attendance: true },
+      quietHours: { enabled: true, start: '00:00', end: '23:59', timezone: 'UTC' },
+    }, 'attendance', { now: new Date('2026-01-01T12:00:00Z') }),
+    'quiet_hours'
+  );
+  assert.strictEqual(
+    Preference.blockReason({ pushEnabled: true, quietHours: { enabled: true, start: '00:00', end: '23:59', timezone: 'UTC' } }, 'attendance', {
+      urgent: true,
+      now: new Date('2026-01-01T12:00:00Z'),
+    }),
+    null
+  );
+});
 
-  const missing = [];
-  for (const m of block[1].matchAll(/:\s*'([A-Za-z]+)'/g)) {
-    if (!settings[m[1]]) missing.push(m[1]);
-  }
-  assert.deepStrictEqual(missing, [], `no such notificationSettings key: ${missing.join(', ')}`);
+check('realtime delivery cannot bypass push preferences', () => {
+  const src = read('src/firebase/notificationService.js');
+  const socketEmitter = src.slice(src.indexOf('async _emitSocket('), src.indexOf('// ── High-level: persist + socket + push'));
+  assert.ok(socketEmitter.includes('NotificationPreference.find'), 'socket delivery does not load preferences');
+  assert.ok(socketEmitter.includes('blockReason('), 'socket delivery does not apply the preference gate');
+});
+
+check('all single-recipient helpers use the persisted, socket-aware sender', () => {
+  const src = read('src/utils/notify.js');
+  assert.ok(/sendNotification\(userId/.test(src), 'notify.js bypasses the central sender');
+  assert.ok(!/sendPushToUser/.test(src), 'notify.js still bypasses persistence and sockets');
 });
 
 check('DOMAIN senders actually push (not just insert)', () => {
   const src = read('src/firebase/notificationService.js');
-  const fn = src.slice(src.indexOf('async function sendRoleBasedNotification'));
-  const body = fn.slice(0, fn.indexOf('\n}') + 2);
+  const fn = src.slice(src.indexOf('async sendRoleBasedNotification'));
+  assert.ok(fn, 'sendRoleBasedNotification not found');
+  const body = fn.slice(0, fn.indexOf('\n  // ── Domain: calls'));
   assert.ok(
-    /sendFcmToUsers|socketSvc\.sendNotification/.test(body),
+    /this\.sendFcmToUsers|this\._emitSocket/.test(body),
     'sendRoleBasedNotification inserts rows but never delivers them'
   );
 });

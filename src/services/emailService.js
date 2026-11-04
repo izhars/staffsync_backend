@@ -173,9 +173,17 @@ const registerPartials = async () => {
   return partialsLoadPromise;
 };
 
-Handlebars.registerHelper('formatDate', (date, format = 'DD MMM YYYY') => {
+Handlebars.registerHelper('formatDate', (date, format) => {
   if (!date) return '';
-  return moment(date).tz(EMAIL_TIMEZONE).format(format);
+
+  // Handlebars passes its options object when the format arg is omitted
+  const fmt =
+    typeof format === 'string' && format.length > 0
+      ? format
+      : 'DD MMM YYYY';
+
+  const m = moment(date).tz(EMAIL_TIMEZONE);
+  return m.isValid() ? m.format(fmt) : '';
 });
 
 Handlebars.registerHelper('uppercase', (str) => {
@@ -316,7 +324,7 @@ exports.sendWelcomeEmail = async (user, tempPassword) => {
       employeeId: user.employeeId,
       email: user.email,
       tempPassword,
-      loginUrl: process.env.APP_URL || 'http://localhost:7000',
+      loginUrl: process.env.APP_URL,
     })
   );
 
@@ -328,7 +336,7 @@ exports.sendWelcomeEmail = async (user, tempPassword) => {
 };
 
 exports.sendPasswordResetEmail = async (user, resetToken) => {
-  const resetURL = `${process.env.APP_URL || 'http://localhost:7000'}/reset-password?token=${resetToken}`;
+  const resetURL = `${process.env.APP_URL}/reset-password?token=${resetToken}`;
 
   const html = await exports.loadTemplate(
     'password-reset.html',
@@ -520,7 +528,7 @@ exports.sendRegardsEmail = async ({
       celebrationBlurb: meta.blurb,
       celebrationDate,
       message,
-      appUrl: process.env.APP_URL || 'http://localhost:7000',
+      appUrl: process.env.APP_URL,
     })
   );
 
@@ -566,7 +574,7 @@ exports.sendRegardsDigestEmail = async (recipient, greetings) => {
       recipientFirstName: recipient.firstName || recipient.fullName || 'there',
       count: items.length,
       items,
-      appUrl: process.env.APP_URL || 'http://localhost:7000',
+      appUrl: process.env.APP_URL,
     })
   );
 

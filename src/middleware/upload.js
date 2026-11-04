@@ -3,6 +3,7 @@ const multer = require('multer');
 const path = require('path');
 const cloudinary = require('cloudinary').v2;
 const AppError = require('../utils/appError');
+const fs = require('fs');
 
 // --------------------
 // Cloudinary Config
@@ -12,6 +13,25 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
+
+
+// --------------------
+// APK Network Storage
+// --------------------
+const APK_FILES_PATH = '\\\\192.168.1.2\\appmedia\\hrms';
+
+const ensureDirectoryExists = (dirPath) => {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+};
+
+try {
+  ensureDirectoryExists(APK_FILES_PATH);
+} catch (err) {
+  console.error('[APK] Network path not accessible:', err.message);
+}
+
 
 // --------------------
 // Upload Configs
@@ -114,8 +134,51 @@ const uploadConfigs = {
     maxSize: 15 * 1024 * 1024, // 15MB
     folder: 'message_attachments',
     resourceType: 'auto'
-  }
+  },
+  onboarding: {
+    extensions: [
+      '.jpg', '.jpeg', '.png', '.webp',
+      '.pdf',
+      '.doc', '.docx',
+    ],
+    mimeTypes: [
+      'image/jpeg', 'image/jpg', 'image/png', 'image/webp',
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ],
+    maxSize: 10 * 1024 * 1024, // 10MB
+    folder: 'onboarding_documents',
+    resourceType: 'auto',
+  },
+  apk: {
+    extensions: ['.apk'],
+    mimeTypes: [
+      'application/vnd.android.package-archive',
+      'application/octet-stream',
+      'application/zip',
+    ],
+    maxSize: 150 * 1024 * 1024, // 150MB
+    folder: 'apk_releases', // unused (stored on the network share), kept for consistency
+    resourceType: 'raw',
+  },
 };
+
+// APK: disk storage (88MB file ko RAM me nahi rakhna), seedha network share par
+const apkStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, APK_FILES_PATH),
+  filename: (req, file, cb) => {
+    const unique = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    cb(null, `tmp_apk_${unique}.apk`); // final naam saveApkFile me rename hoga
+  },
+});
+
+const apkUpload = multer({
+  storage: apkStorage,
+  fileFilter: createFileFilter('apk'),
+  limits: { fileSize: uploadConfigs.apk.maxSize }, // 150MB
+});
+
 
 // --------------------
 // Multer Setup
@@ -432,6 +495,70 @@ const uploadHolidayThumbnail = async (buffer, options = {}) => {
   });
 };
 
+// 14. Onboarding Document Upload
+const uploadOnboardingDocument = async (buffer, options = {}) => {
+  return uploadToCloudinary(buffer, 'onboarding', {
+    folder: options.folder || 'onboarding_documents',
+    resource_type: 'auto',
+    ...options,
+  });
+};
+
+
+// APK save: temp file ko final naam do
+const saveApkFile = async (file, versionCode, versionName) => {
+  const safeName = String(versionName).replace(/[^\w.\-]/g, '');
+  const customFilename = `app_v${safeName}_${versionCode}_${Date.now()}.apk`;
+  const finalPath = path.join(APK_FILES_PATH, customFilename);
+
+  fs.renameSync(file.path, finalPath);
+
+  return {
+    customFilename,
+    apkUrl: `/api/apk/file/${customFilename}`,
+    fileSize: file.size,
+    originalName: file.originalname,
+    fullPath: finalPath,
+  };
+};
+
+const getLatestApkInfo = async () => {
+  try {
+    const files = fs.readdirSync(APK_FILES_PATH)
+      .filter((f) => path.extname(f).toLowerCase() === '.apk' && !f.startsWith('tmp_apk_'));
+    if (!files.length) return null;
+
+    const withStats = files.map((file) => {
+      const p = path.join(APK_FILES_PATH, file);
+      return { file, stats: fs.statSync(p), path: p };
+    });
+    withStats.sort((a, b) => b.stats.mtimeMs - a.stats.mtimeMs);
+
+    const latest = withStats[0];
+    const m = latest.file.match(/app_v([\d.]+)_(\d+)/);
+    return {
+      filename: latest.file,
+      versionName: m ? m[1] : '1.0.0',
+      versionCode: m ? parseInt(m[2], 10) : 1,
+      fileSize: latest.stats.size,
+      lastModified: latest.stats.mtime,
+      downloadUrl: `/api/uploads/apk/${latest.file}`,
+      fullPath: latest.path,
+    };
+  } catch (e) {
+    return null;
+  }
+};
+
+const deleteApkFile = async (filename) => {
+  const p = path.join(APK_FILES_PATH, path.basename(filename)); // path traversal se bachav
+  if (fs.existsSync(p)) {
+    fs.unlinkSync(p);
+    return true;
+  }
+  return false;
+};
+
 // --------------------
 // Helper Functions
 // --------------------
@@ -596,6 +723,12 @@ const multipleUpload = multer({
   limits: { fileSize: 25 * 1024 * 1024 }
 }).array('files', 10); // Max 10 files
 
+const onboardingUpload = multer({
+  storage,
+  fileFilter: createFileFilter('onboarding'),
+  limits: { fileSize: uploadConfigs.onboarding.maxSize },
+});
+
 // --------------------
 // Export
 // --------------------
@@ -631,4 +764,11 @@ module.exports = {
   holidayUpload,
   uploadHolidayImage,
   uploadHolidayThumbnail,
+  onboardingUpload,
+  uploadOnboardingDocument,
+  apkUpload,
+  saveApkFile,
+  getLatestApkInfo,
+  deleteApkFile,
+  APK_FILES_PATH,
 };

@@ -11,7 +11,7 @@ const Department = require('../models/Department');
 
 async function resetSeeds() {
   try {
-    const mongoURI = process.env.MONGO_URI || 'mongodb://localhost:27017/staffsync';
+    const mongoURI = process.env.MONGODB_URI;
     console.log(`🔌 Connecting to MongoDB: ${mongoURI.replace(/\/\/.*@/, '//***@')}`);
     
     // Connect to MongoDB

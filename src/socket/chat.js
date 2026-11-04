@@ -910,21 +910,21 @@ const initChat = (io) => {
                 const onlineMembers = [];
 
                 for (const participant of group.participants) {
-                    const userId = participant.user.toString();
-                    if (userId === sender.id) continue;
+                    const uid = participant.user?.toString();
+                    if (!uid || uid === sender.id) continue;
 
-                    const memberSockets = activeUsers.get(userId);
-                    if (memberSockets?.size) {
-                        memberSockets.forEach(sid => {
-                            io.to(sid).emit('receive-group-message', {
-                                ...formattedMessage,
-                                conversationId: groupId,
-                                groupId: groupId,
-                                groupName: group.name
-                            });
-                            onlineMembers.push(userId);
+                    const memberSockets = activeUsers.get(uid);
+                    if (!(memberSockets instanceof Set) || memberSockets.size === 0) continue;
+
+                    memberSockets.forEach(sid => {
+                        io.to(sid).emit('receive-group-message', {
+                            ...formattedMessage,
+                            conversationId: groupId,
+                            groupId,
+                            groupName: group.name
                         });
-                    }
+                    });
+                    onlineMembers.push(uid);
                 }
 
                 // Send confirmation to sender
@@ -938,8 +938,11 @@ const initChat = (io) => {
 
                 // Update conversations for all members
                 for (const participant of group.participants) {
-                    const userId = participant.user.toString();
-                    const userSockets = activeUsers.get(userId);
+                    const uid = participant.user?.toString();
+                    if (!uid) continue;
+
+                    const userSockets = activeUsers.get(uid);
+                    if (!(userSockets instanceof Set) || userSockets.size === 0) continue;
                     if (userSockets?.size) {
                         userSockets.forEach(sid => {
                             io.to(sid).emit('conversation-updated', {
@@ -964,50 +967,54 @@ const initChat = (io) => {
         });
 
         // Group typing indicators
-        socket.on('group-typing-start', ({ groupId }) => {
-            const sender = socket.user;
+        socket.on('group-typing-start', async ({ groupId }) => {
+            try {
+                const group = await Conversation.findById(groupId).select('participants');
+                if (!group || !Array.isArray(group.participants)) return;
 
-            // Notify all group members except sender
-            const group = Conversation.findById(groupId);
-            if (group) {
-                group.participants.forEach(participant => {
-                    const userId = participant.user.toString();
-                    if (userId !== sender.id) {
-                        const memberSockets = activeUsers.get(userId);
-                        if (memberSockets?.size) {
-                            memberSockets.forEach(sid => {
-                                io.to(sid).emit('group-user-typing', {
-                                    fromUserId: sender.id,
-                                    fromName: sender.fullName,
-                                    groupId: groupId
-                                });
-                            });
-                        }
-                    }
-                });
+                const senderId = socket.user.id;
+                for (const participant of group.participants) {
+                    const uid = participant.user?.toString();
+                    if (!uid || uid === senderId) continue;
+
+                    const memberSockets = activeUsers.get(uid);
+                    if (!(memberSockets instanceof Set) || memberSockets.size === 0) continue;
+
+                    memberSockets.forEach(sid => {
+                        io.to(sid).emit('group-user-typing', {
+                            fromUserId: senderId,
+                            fromName: socket.user.fullName,
+                            groupId
+                        });
+                    });
+                }
+            } catch (err) {
+                console.error('💥 group-typing-start error:', err);
             }
         });
 
-        socket.on('group-typing-stop', ({ groupId }) => {
-            const sender = socket.user;
+        socket.on('group-typing-stop', async ({ groupId }) => {
+            try {
+                const group = await Conversation.findById(groupId).select('participants');
+                if (!group || !Array.isArray(group.participants)) return;
 
-            // Notify all group members except sender
-            const group = Conversation.findById(groupId);
-            if (group) {
-                group.participants.forEach(participant => {
-                    const userId = participant.user.toString();
-                    if (userId !== sender.id) {
-                        const memberSockets = activeUsers.get(userId);
-                        if (memberSockets?.size) {
-                            memberSockets.forEach(sid => {
-                                io.to(sid).emit('group-user-stopped-typing', {
-                                    fromUserId: sender.id,
-                                    groupId: groupId
-                                });
-                            });
-                        }
-                    }
-                });
+                const senderId = socket.user.id;
+                for (const participant of group.participants) {
+                    const uid = participant.user?.toString();
+                    if (!uid || uid === senderId) continue;
+
+                    const memberSockets = activeUsers.get(uid);
+                    if (!(memberSockets instanceof Set) || memberSockets.size === 0) continue;
+
+                    memberSockets.forEach(sid => {
+                        io.to(sid).emit('group-user-stopped-typing', {
+                            fromUserId: senderId,
+                            groupId
+                        });
+                    });
+                }
+            } catch (err) {
+                console.error('💥 group-typing-stop error:', err);
             }
         });
 
