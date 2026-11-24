@@ -1,26 +1,27 @@
 // controllers/payrollController.js
 const Payroll = require('../models/Payroll');
 const User = require('../models/User');
-const Attendance = require('../models/Attendance');
+const Reimbursement = require('../models/Reimbursement');
+const Expense = require('../models/Expense');
 const { buildMonthMap, summarize } = require('../services/attendanceResolver');
 const {
   notifyPayslipGenerated,
   notifySalaryPaid,
   notifyPayrollCorrected,
 } = require('../utils/payrollNotifications');
+const { ACCESS_ROLES, isFinance } = require('../constants/roles');
 
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
-/** EPF statutory wage ceiling (India) */
 const EPF_WAGE_CEILING = 15000;
 const EPF_RATE_DEFAULT = 0.12;
 const BENEVOLENT_FUND_RATE_DEFAULT = 0.01;
 
 // ─────────────────────────────────────────────
-// @desc    Generate Payroll (with accurate proration)
+// @desc    Generate Payroll (draft — reimbursements attached at approval)
 // @route   POST /api/payroll/generate
 // @access  Private (HR, Admin)
 // ─────────────────────────────────────────────
@@ -66,8 +67,10 @@ exports.generatePayroll = async (req, res) => {
     }
 
     const now = new Date();
-    if (y > now.getFullYear() ||
-      (y === now.getFullYear() && m >= now.getMonth() + 1)) {
+    if (
+      y > now.getFullYear() ||
+      (y === now.getFullYear() && m >= now.getMonth() + 1)
+    ) {
       return res.status(400).json({
         success: false,
         message: `Cannot generate payroll for ${m}/${y}. Wait until the month ends.`,
@@ -90,17 +93,13 @@ exports.generatePayroll = async (req, res) => {
     // ── 3. Load employee + validate salary ───────────────────────
     const employee = await User.findById(employeeId);
     if (!employee) {
-      return res.status(404).json({
-        success: false,
-        message: 'Employee not found',
-      });
+      return res.status(404).json({ success: false, message: 'Employee not found' });
     }
 
     console.log(`\n${'═'.repeat(60)}`);
     console.log(`${TAG} START`, { employeeId, month: m, year: y });
     console.log(`${'═'.repeat(60)}`);
 
-    // ── LOG BLOCK 1: employee snapshot ───────────────────────────
     console.log(`\n${TAG} ─── 1. EMPLOYEE SNAPSHOT ───`);
     console.log(`  name:            ${employee.firstName} ${employee.lastName} (${employee.employeeId})`);
     console.log(`  role:            ${employee.role}`);
@@ -125,14 +124,11 @@ exports.generatePayroll = async (req, res) => {
     const doj = employee.dateOfJoining ? new Date(employee.dateOfJoining) : null;
     const dol = employee.dateOfLeaving ? new Date(employee.dateOfLeaving) : null;
 
-    // ── LOG BLOCK 2: resolved employment window ─────────────────
     console.log(`\n${TAG} ─── 2. EMPLOYMENT WINDOW ───`);
     console.log(`  monthStart:      ${monthStart.toISOString()}`);
     console.log(`  monthEnd:        ${monthEnd.toISOString()}`);
     console.log(`  doj (parsed):    ${doj ? doj.toISOString() : 'null'}`);
     console.log(`  dol (parsed):    ${dol ? dol.toISOString() : 'null'}`);
-    console.log(`  doj > monthEnd?  ${doj && doj > monthEnd}`);
-    console.log(`  dol < monthStart? ${dol && dol < monthStart}`);
 
     if (doj && doj > monthEnd) {
       return res.status(400).json({
@@ -149,14 +145,6 @@ exports.generatePayroll = async (req, res) => {
 
     // ── 5. Resolve per-day attendance map ────────────────────────
     console.log(`\n${TAG} ─── 3. CALLING buildMonthMap ───`);
-    console.log(`  args:`, {
-      employeeId,
-      year: y,
-      month: m,
-      publicHolidays,
-      dateOfJoining: doj,
-      dateOfLeaving: dol,
-    });
 
     const dayMap = await buildMonthMap({
       employeeId,
@@ -167,7 +155,6 @@ exports.generatePayroll = async (req, res) => {
       dateOfLeaving: dol,
     });
 
-    // ── LOG BLOCK 3: dump the day map ───────────────────────────
     console.log(`\n${TAG} ─── 4. DAY MAP RETURNED ───`);
     const dayKeys = Object.keys(dayMap).sort();
     console.log(`  total days in map: ${dayKeys.length}`);
@@ -181,7 +168,6 @@ exports.generatePayroll = async (req, res) => {
     console.log(`  status counts:`, statusCounts);
     console.log(`  skipped counts:`, skipCounts);
 
-    // Print every day compactly for scanning
     console.log(`\n  ── per-day breakdown ──`);
     for (const k of dayKeys) {
       const d = dayMap[k];
@@ -207,25 +193,23 @@ exports.generatePayroll = async (req, res) => {
       halfDayLateMin,
     });
 
-    // ── LOG BLOCK 4: summary ────────────────────────────────────
     console.log(`\n${TAG} ─── 5. SUMMARY ───`);
     console.log(JSON.stringify(summary, null, 2));
 
-    // ── 7. Proration ratio (employment-aware) ────────────────────
+    // ── 7. Proration ratio ───────────────────────────────────────
     const calendarDays = summary.calendarDays || 30;
     const ratio = calendarDays > 0
       ? round2(summary.payableDays / calendarDays)
       : 0;
 
     console.log(`\n${TAG} ─── 6. PRORATION (calendar-based) ───`);
-    console.log(`  payableDays:    ${summary.payableDays}`);
-    console.log(`  calendarDays:   ${calendarDays}`);
-    console.log(`  ratio:          ${ratio}   (${summary.payableDays} / ${calendarDays})`);
-    console.log(`  employedDays:   ${summary.employedDays}  (audit only)`);
-    console.log(`  preJoiningDays: ${summary.preJoiningDays}`);
-    console.log(`  postLeavingDays:${summary.postLeavingDays}`);
+    console.log(`  payableDays:     ${summary.payableDays}`);
+    console.log(`  calendarDays:    ${calendarDays}`);
+    console.log(`  ratio:           ${ratio}   (${summary.payableDays} / ${calendarDays})`);
+    console.log(`  employedDays:    ${summary.employedDays}  (audit only)`);
+    console.log(`  preJoiningDays:  ${summary.preJoiningDays}`);
+    console.log(`  postLeavingDays: ${summary.postLeavingDays}`);
 
-    /** Prorate a monthly base amount by the attendance ratio */
     const earned = (base) => round2((base || 0) * ratio);
 
     // ── 8. Prorated earnings ─────────────────────────────────────
@@ -256,8 +240,8 @@ exports.generatePayroll = async (req, res) => {
       ? earned(salary.employerEPF)
       : round2(epfWageBase * epfRate);
 
-    const grossForFund = earnedBasic + earnedHra + earnedMedical
-      + earnedConveyance + earnedSpecial;
+    const grossForFund =
+      earnedBasic + earnedHra + earnedMedical + earnedConveyance + earnedSpecial;
     const benevolentFund = salary.benevolentFund > 0
       ? earned(salary.benevolentFund)
       : round2(grossForFund * BENEVOLENT_FUND_RATE_DEFAULT);
@@ -271,12 +255,14 @@ exports.generatePayroll = async (req, res) => {
     console.log(`  benevolentFund: ${benevolentFund}`);
     console.log(`  tax:            ${tax}`);
 
-    // ── 10. Late penalty (per-minute) ────────────────────────────
+    // ── 10. Late penalty (FIX: use summary.employedDays, guard 0) ──
     let lateDeduction = 0;
     if (latePenalty === 'deduct-minutes' && summary.totalLateMinutes > 0) {
       const perMinute = lateDeductionPerMinute > 0
         ? lateDeductionPerMinute
-        : (earnedBasic / (employedDays * 8 * 60));
+        : (summary.employedDays > 0
+            ? earnedBasic / (summary.employedDays * 8 * 60)
+            : 0);
       lateDeduction = round2(summary.totalLateMinutes * perMinute);
     }
 
@@ -336,14 +322,16 @@ exports.generatePayroll = async (req, res) => {
         dateOfLeaving: dol,
       },
 
+      reimbursements: { linkedIds: [], totalAmount: 0 },
+
       generatedBy: req.user.id,
       status: 'draft',
     });
 
-    // Force Mongoose to persist the whole nested tree
     payroll.markModified('earnings');
     payroll.markModified('deductions');
     payroll.markModified('attendance');
+    payroll.markModified('reimbursements');
 
     await payroll.save();
 
@@ -361,46 +349,307 @@ exports.generatePayroll = async (req, res) => {
     console.log(`  netSalary:                 ${payroll.netSalary}`);
     console.log(`\n${TAG} DONE\n`);
 
-    // Tell the employee their payslip is ready
     await notifyPayslipGenerated(payroll);
 
     return res.status(201).json({
       success: true,
-      message: 'Payroll generated',
+      message: 'Payroll generated (draft). Approve to lock in and attach reimbursements.',
       payroll,
     });
   } catch (error) {
     console.error(`${TAG} ERROR:`, error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
 // ─────────────────────────────────────────────
-// @desc    Get all payrolls
-// @route   GET /api/payroll
+// @desc    HR: Approve payroll (attaches pending reimbursements)
+// @route   PUT /api/payroll/:id/approve
 // @access  Private (HR, Admin)
+// ─────────────────────────────────────────────
+exports.approvePayroll = async (req, res) => {
+  try {
+    const payroll = await Payroll.findById(req.params.id);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
+    }
+
+    if (payroll.status !== 'draft') {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot approve payroll in '${payroll.status}' state`,
+      });
+    }
+
+    // Pull any pending payroll-scheduled reimbursements for this employee/period
+    const pendingReimb = await Reimbursement.find({
+      employee: payroll.employee,
+      status: 'pending',
+      payoutMethod: 'payroll',
+      month: payroll.month,
+      year: payroll.year,
+    });
+
+    if (pendingReimb.length > 0) {
+      const total = round2(pendingReimb.reduce((s, r) => s + r.totalAmount, 0));
+      payroll.reimbursements = {
+        linkedIds: pendingReimb.map((r) => r._id),
+        totalAmount: total,
+      };
+      payroll.markModified('reimbursements');
+
+      await Reimbursement.updateMany(
+        { _id: { $in: pendingReimb.map((r) => r._id) } },
+        { status: 'scheduled', payroll: payroll._id }
+      );
+    }
+
+    payroll.status = 'approved';
+    payroll.approvedBy = req.user.id;
+    payroll.approvedOn = new Date();
+    payroll.recalculate();
+    await payroll.save();
+
+    await payroll.populate([
+      { path: 'employee', select: 'firstName lastName employeeId email department' },
+      { path: 'approvedBy', select: 'firstName lastName' },
+      { path: 'reimbursements.linkedIds', select: 'totalAmount status payoutMethod' },
+    ]);
+
+    return res.json({
+      success: true,
+      message: pendingReimb.length > 0
+        ? `Payroll approved with ${pendingReimb.length} reimbursement(s) attached`
+        : 'Payroll approved',
+      payroll,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Finance: process payroll (must be approved)
+// @route   PUT /api/payroll/:id/process
+// @access  Private (Finance)
+// ─────────────────────────────────────────────
+exports.processPayroll = async (req, res) => {
+  try {
+    const payroll = await Payroll.findById(req.params.id);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
+    }
+
+    if (payroll.status === 'paid') {
+      return res.status(400).json({ success: false, message: 'Payroll is already paid' });
+    }
+    if (payroll.status !== 'approved') {
+      return res.status(400).json({
+        success: false,
+        message: `Payroll must be approved by HR before processing (current: ${payroll.status})`,
+      });
+    }
+
+    payroll.status = 'processed';
+    await payroll.save();
+
+    res.json({ success: true, message: 'Payroll processed', payroll });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Finance: mark payroll as paid (cascades reimbursements + expenses)
+// @route   PUT /api/payroll/:id/pay
+// @access  Private (Finance)
+// ─────────────────────────────────────────────
+exports.markAsPaid = async (req, res) => {
+  try {
+    const { paymentMethod, transactionId } = req.body;
+    if (!paymentMethod) {
+      return res.status(400).json({ success: false, message: 'paymentMethod is required' });
+    }
+
+    const payroll = await Payroll.findById(req.params.id);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
+    }
+
+    if (payroll.status === 'paid') {
+      return res.status(400).json({ success: false, message: 'Payroll already marked as paid' });
+    }
+    if (payroll.status !== 'processed') {
+      return res.status(400).json({
+        success: false,
+        message: `Payroll must be processed before payment (current: ${payroll.status})`,
+      });
+    }
+
+    payroll.status = 'paid';
+    payroll.paidOn = Date.now();
+    payroll.paymentMethod = paymentMethod;
+    payroll.transactionId = transactionId;
+    payroll.paidBy = req.user.id;
+    await payroll.save();
+
+    // ── Cascade: mark linked reimbursements + their claims as paid ──
+    const linkedIds = payroll.reimbursements?.linkedIds || [];
+    if (linkedIds.length > 0) {
+      const linkedReimb = await Reimbursement.find({ _id: { $in: linkedIds } });
+      const allClaimIds = linkedReimb.flatMap((r) => r.claims);
+
+      await Reimbursement.updateMany(
+        { _id: { $in: linkedIds } },
+        {
+          status: 'paid',
+          paidOn: new Date(),
+          processedBy: req.user.id,
+          transactionId: transactionId || payroll.transactionId,
+          paymentReference: `PAYROLL-${payroll._id}`,
+        }
+      );
+
+      if (allClaimIds.length > 0) {
+        await Expense.updateMany(
+          { _id: { $in: allClaimIds } },
+          { status: 'reimbursed' }
+        );
+      }
+    }
+
+    await payroll.populate([
+      { path: 'employee', select: 'firstName lastName employeeId' },
+      { path: 'paidBy', select: 'firstName lastName' },
+    ]);
+
+    await notifySalaryPaid(payroll, { paymentMethod, transactionId });
+
+    res.json({ success: true, message: 'Payroll marked as paid', payroll });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    HR: update draft payroll (earnings/deductions/attendance)
+//          Finance: update payment metadata on processed payroll
+// @route   PUT /api/payroll/:id
+// @access  Private (HR, Finance — field-level rules)
+// ─────────────────────────────────────────────
+exports.updatePayroll = async (req, res) => {
+  try {
+    const payroll = await Payroll.findById(req.params.id);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
+    }
+    if (payroll.status === 'paid') {
+      return res.status(400).json({ success: false, message: 'Cannot edit a paid payroll' });
+    }
+
+    const changedSections = [];
+    const finance = isFinance(req.user.role);
+
+    if (finance) {
+      // Finance can only edit payment metadata on processed payroll
+      const financeFields = ['paymentMethod', 'transactionId'];
+      const bodyKeys = Object.keys(req.body);
+      const touchesOther = bodyKeys.some((k) => !financeFields.includes(k));
+      if (touchesOther) {
+        return res.status(403).json({
+          success: false,
+          message: 'Finance can only update paymentMethod and transactionId',
+        });
+      }
+      if (payroll.status !== 'processed') {
+        return res.status(400).json({
+          success: false,
+          message: 'Finance can only edit processed payrolls',
+        });
+      }
+      for (const f of financeFields) {
+        if (req.body[f] !== undefined) {
+          payroll[f] = req.body[f];
+          changedSections.push(f);
+        }
+      }
+    } else {
+      // HR / superadmin path — draft only
+      if (payroll.status !== 'draft') {
+        return res.status(400).json({
+          success: false,
+          message: `Only draft payrolls can be edited by HR (current: ${payroll.status})`,
+        });
+      }
+      const allowed = ['earnings', 'deductions', 'attendance'];
+      for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+          payroll[key] = { ...payroll[key].toObject(), ...req.body[key] };
+          changedSections.push(key);
+        }
+      }
+    }
+
+    payroll.recalculate();
+    await payroll.save();
+
+    await payroll.populate([
+      { path: 'employee', select: 'firstName lastName employeeId email department' },
+      { path: 'generatedBy', select: 'firstName lastName' },
+    ]);
+
+    // Only HR-side structural edits trigger the "payslip corrected" notice.
+    if (changedSections.length > 0 && !finance) {
+      await notifyPayrollCorrected(payroll, {
+        changedSections,
+        changedBy: req.user?.firstName
+          ? `${req.user.firstName} ${req.user.lastName || ''}`.trim()
+          : undefined,
+      });
+    }
+
+    res.json({ success: true, message: 'Payroll updated', payroll });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Get all payrolls (HR / Finance read-only)
+// @route   GET /api/payroll
+// @access  Private (HR, Finance)
 // ─────────────────────────────────────────────
 exports.getAllPayrolls = async (req, res) => {
   try {
-    const { month, year, status, employeeId } = req.query;
+    const { month, year, status, employeeId, department } = req.query;
     const query = {};
     if (month) query.month = month;
     if (year) query.year = year;
     if (status) query.status = status;
     if (employeeId) query.employee = employeeId;
 
-    const payrolls = await Payroll.find(query)
+    let payrolls = await Payroll.find(query)
       .populate('employee', 'firstName lastName employeeId email department')
       .populate('generatedBy', 'firstName lastName')
+      .populate('approvedBy', 'firstName lastName')
+      .populate('paidBy', 'firstName lastName')
+      .populate('reimbursements.linkedIds', 'totalAmount status payoutMethod')
       .sort({ year: -1, month: -1 });
+
+    if (department) {
+      payrolls = payrolls.filter(
+        (p) =>
+          p.employee?.department &&
+          (String(p.employee.department) === String(department) ||
+            p.employee.department.name === department ||
+            p.employee.department.code === department)
+      );
+    }
 
     res.status(200).json({
       success: true,
       count: payrolls.length,
-      payrolls
+      payrolls,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -408,33 +657,243 @@ exports.getAllPayrolls = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────
-// @desc    Get single payroll by ID
+// @desc    Get aggregated payroll summary for Finance / HR
+// @route   GET /api/payroll/summary
+// @access  Private (Finance, HR, Admin)
+// ─────────────────────────────────────────────
+exports.getPayrollSummary = async (req, res) => {
+  try {
+    const { month, year, department } = req.query;
+    const query = {};
+    if (month) query.month = parseInt(month, 10);
+    if (year) query.year = parseInt(year, 10);
+
+    const payrolls = await Payroll.find(query)
+      .populate('employee', 'firstName lastName employeeId department')
+      .lean();
+
+    const filtered = department
+      ? payrolls.filter(
+          (p) =>
+            p.employee?.department &&
+            (String(p.employee.department) === String(department) ||
+              p.employee.department.name === department ||
+              p.employee.department.code === department)
+        )
+      : payrolls;
+
+    let totalGross = 0;
+    let totalDeductions = 0;
+    let totalReimbursements = 0;
+    let totalNet = 0;
+    let paidAmount = 0;
+    let pendingAmount = 0;
+    const statusCounts = { draft: 0, approved: 0, processed: 0, paid: 0, total: filtered.length };
+    const paymentMethods = { 'bank-transfer': 0, cash: 0, cheque: 0, other: 0 };
+    const deptTotals = {};
+
+    filtered.forEach((p) => {
+      const net = p.netSalary || 0;
+      const gross = p.earnings?.total || p.earnings?.grossSalary || 0;
+      const ded = p.deductions?.total || 0;
+      const reimb = p.reimbursements?.totalAmount || 0;
+      const st = p.status || 'draft';
+
+      totalGross += gross;
+      totalDeductions += ded;
+      totalReimbursements += reimb;
+      totalNet += net;
+
+      statusCounts[st] = (statusCounts[st] || 0) + 1;
+
+      if (st === 'paid') {
+        paidAmount += net;
+        const pm = p.paymentMethod || 'bank-transfer';
+        paymentMethods[pm] = (paymentMethods[pm] || 0) + 1;
+      } else if (st === 'approved' || st === 'processed') {
+        pendingAmount += net;
+      }
+
+      const dName = p.employee?.department?.name || p.employee?.department || 'General';
+      deptTotals[dName] = (deptTotals[dName] || 0) + net;
+    });
+
+    return res.json({
+      success: true,
+      summary: {
+        totalRecords: filtered.length,
+        statusCounts,
+        totals: {
+          grossSalary: round2(totalGross),
+          deductions: round2(totalDeductions),
+          reimbursements: round2(totalReimbursements),
+          netSalary: round2(totalNet),
+          paidAmount: round2(paidAmount),
+          pendingAmount: round2(pendingAmount),
+        },
+        paymentMethods,
+        departmentDistribution: deptTotals,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Get annual monthly payroll reports for Finance
+// @route   GET /api/payroll/reports
+// @access  Private (Finance, HR, Admin)
+// ─────────────────────────────────────────────
+exports.getPayrollReports = async (req, res) => {
+  try {
+    const year = parseInt(req.query.year, 10) || new Date().getFullYear();
+    const payrolls = await Payroll.find({ year })
+      .populate('employee', 'firstName lastName department')
+      .lean();
+
+    const monthlyTrends = Array.from({ length: 12 }, (_, i) => {
+      const m = i + 1;
+      return {
+        month: m,
+        monthName: [
+          'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+        ][i],
+        totalPayrolls: 0,
+        paidCount: 0,
+        processedCount: 0,
+        approvedCount: 0,
+        draftCount: 0,
+        totalNetSalary: 0,
+        paidAmount: 0,
+        pendingAmount: 0,
+        totalReimbursements: 0,
+      };
+    });
+
+    payrolls.forEach((p) => {
+      const idx = p.month - 1;
+      if (idx >= 0 && idx < 12) {
+        const item = monthlyTrends[idx];
+        const net = p.netSalary || 0;
+        item.totalPayrolls++;
+        item.totalNetSalary = round2(item.totalNetSalary + net);
+        item.totalReimbursements = round2(item.totalReimbursements + (p.reimbursements?.totalAmount || 0));
+
+        if (p.status === 'paid') {
+          item.paidCount++;
+          item.paidAmount = round2(item.paidAmount + net);
+        } else if (p.status === 'processed') {
+          item.processedCount++;
+          item.pendingAmount = round2(item.pendingAmount + net);
+        } else if (p.status === 'approved') {
+          item.approvedCount++;
+          item.pendingAmount = round2(item.pendingAmount + net);
+        } else {
+          item.draftCount++;
+        }
+      }
+    });
+
+    return res.json({
+      success: true,
+      year,
+      monthlyTrends,
+      totalAnnualNet: round2(monthlyTrends.reduce((sum, m) => sum + m.totalNetSalary, 0)),
+      totalAnnualPaid: round2(monthlyTrends.reduce((sum, m) => sum + m.paidAmount, 0)),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Finance / HR: return approved or processed payroll to draft
+// @route   PUT /api/payroll/:id/return-to-draft
+// @access  Private (Finance, HR, Admin)
+// ─────────────────────────────────────────────
+exports.returnPayrollToDraft = async (req, res) => {
+  try {
+    const { reason } = req.body;
+    const payroll = await Payroll.findById(req.params.id);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
+    }
+
+    if (payroll.status === 'paid') {
+      return res.status(400).json({ success: false, message: 'Cannot return a paid payroll to draft' });
+    }
+    if (payroll.status === 'draft') {
+      return res.status(400).json({ success: false, message: 'Payroll is already in draft status' });
+    }
+
+    // Unlink scheduled reimbursements back to pending
+    const linkedIds = payroll.reimbursements?.linkedIds || [];
+    if (linkedIds.length > 0) {
+      await Reimbursement.updateMany(
+        { _id: { $in: linkedIds } },
+        { status: 'pending', $unset: { payroll: 1 } }
+      );
+      payroll.reimbursements = { linkedIds: [], totalAmount: 0 };
+      payroll.markModified('reimbursements');
+    }
+
+    payroll.status = 'draft';
+    payroll.approvedBy = null;
+    payroll.approvedOn = null;
+    payroll.transactionId = null;
+    payroll.paidOn = null;
+    payroll.paidBy = null;
+    payroll.recalculate();
+    await payroll.save();
+
+    await payroll.populate([
+      { path: 'employee', select: 'firstName lastName employeeId email department' },
+    ]);
+
+    return res.json({
+      success: true,
+      message: 'Payroll returned to draft status for revision. Linked reimbursements set back to pending.',
+      payroll,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────
+// @desc    Get single payroll
 // @route   GET /api/payroll/:id
-// @access  Private (HR, Admin)
+// @access  Private (Owner, HR, Finance)
 // ─────────────────────────────────────────────
 exports.getPayrollById = async (req, res) => {
   try {
     const payroll = await Payroll.findById(req.params.id)
       .populate('employee', 'firstName lastName employeeId email department')
       .populate('generatedBy', 'firstName lastName')
-      .populate('paidBy', 'firstName lastName');
+      .populate('approvedBy', 'firstName lastName')
+      .populate('paidBy', 'firstName lastName')
+      .populate({
+        path: 'reimbursements.linkedIds',
+        populate: { path: 'claims', select: 'category amount date status' },
+      });
 
     if (!payroll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Payroll not found'
-      });
+      return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
 
-    // Employees can only see their own payroll
-    const isOwner =
-      payroll.employee._id.toString() === req.user.id.toString();
-    const isHr = ['hr', 'admin'].includes(req.user.role);
+    const isOwner = String(payroll.employee._id) === String(req.user.id);
+    const isPriv = [
+      ACCESS_ROLES.SUPER_ADMIN,
+      ACCESS_ROLES.HR_ADMIN,
+      ACCESS_ROLES.FINANCE,
+    ].includes(req.user.role);
 
-    if (!isOwner && !isHr) {
+    if (!isOwner && !isPriv) {
       return res.status(403).json({
         success: false,
-        message: 'Not authorized to view this payroll'
+        message: 'Not authorized to view this payroll',
       });
     }
 
@@ -456,166 +915,14 @@ exports.getMyPayroll = async (req, res) => {
     if (month) query.month = month;
     if (year) query.year = year;
 
-    const payrolls = await Payroll.find(query).sort({ year: -1, month: -1 });
+    const payrolls = await Payroll.find(query)
+      .populate('reimbursements.linkedIds')
+      .sort({ year: -1, month: -1 });
 
     res.status(200).json({
       success: true,
       count: payrolls.length,
-      payrolls
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// ─────────────────────────────────────────────
-// @desc    Update payroll
-// @route   PUT /api/payroll/:id
-// @access  Private (HR, Admin)
-// ─────────────────────────────────────────────
-exports.updatePayroll = async (req, res) => {
-  try {
-    const payroll = await Payroll.findById(req.params.id);
-
-    if (!payroll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Payroll not found'
-      });
-    }
-
-    if (payroll.status === 'paid') {
-      return res.status(400).json({
-        success: false,
-        message: 'Cannot edit a payroll that has already been paid'
-      });
-    }
-
-    // Only allow safe fields
-    const allowed = ['earnings', 'deductions', 'attendance', 'status'];
-    const changedSections = [];
-    for (const key of allowed) {
-      if (req.body[key] !== undefined) {
-        payroll[key] = { ...payroll[key].toObject(), ...req.body[key] };
-        changedSections.push(key);
-      }
-    }
-
-    // Trigger recalc + save (hook runs)
-    payroll.recalculate();
-    await payroll.save();
-
-    await payroll.populate([
-      { path: 'employee', select: 'firstName lastName employeeId email department' },
-      { path: 'generatedBy', select: 'firstName lastName' }
-    ]);
-
-    // A correction changes take-home pay, so the employee must be told.
-    if (changedSections.length > 0) {
-      await notifyPayrollCorrected(payroll, {
-        changedSections,
-        changedBy: req.user?.firstName
-          ? `${req.user.firstName} ${req.user.lastName || ''}`.trim()
-          : undefined,
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Payroll updated successfully',
-      payroll
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// ─────────────────────────────────────────────
-// @desc    Process payroll
-// @route   PUT /api/payroll/:id/process
-// @access  Private (HR, Admin)
-// ─────────────────────────────────────────────
-exports.processPayroll = async (req, res) => {
-  try {
-    const payroll = await Payroll.findById(req.params.id);
-
-    if (!payroll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Payroll not found'
-      });
-    }
-
-    if (payroll.status === 'paid') {
-      return res.status(400).json({
-        success: false,
-        message: 'Payroll is already paid'
-      });
-    }
-
-    payroll.status = 'processed';
-    await payroll.save();
-
-    res.status(200).json({
-      success: true,
-      message: 'Payroll processed successfully',
-      payroll
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// ─────────────────────────────────────────────
-// @desc    Mark payroll as paid
-// @route   PUT /api/payroll/:id/pay
-// @access  Private (HR, Admin)
-// ─────────────────────────────────────────────
-exports.markAsPaid = async (req, res) => {
-  try {
-    const { paymentMethod, transactionId } = req.body;
-
-    if (!paymentMethod) {
-      return res.status(400).json({
-        success: false,
-        message: 'paymentMethod is required'
-      });
-    }
-
-    const payroll = await Payroll.findById(req.params.id);
-
-    if (!payroll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Payroll not found'
-      });
-    }
-
-    if (payroll.status === 'paid') {
-      return res.status(400).json({
-        success: false,
-        message: 'Payroll already marked as paid'
-      });
-    }
-
-    payroll.status = 'paid';
-    payroll.paidOn = Date.now();
-    payroll.paymentMethod = paymentMethod;
-    payroll.transactionId = transactionId;
-    payroll.paidBy = req.user.id;
-    await payroll.save();
-
-    await payroll.populate([
-      { path: 'employee', select: 'firstName lastName employeeId' },
-      { path: 'paidBy', select: 'firstName lastName' }
-    ]);
-
-    await notifySalaryPaid(payroll, { paymentMethod, transactionId });
-
-    res.status(200).json({
-      success: true,
-      message: 'Payroll marked as paid',
-      payroll
+      payrolls,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

@@ -82,6 +82,7 @@ const ONBOARDING_DOCUMENTS = [
 
 const DOC_TYPE_TO_CHECKLIST_KEY = {
   'offer-letter': 'doc-offer-letter',
+  'aadhar': 'doc-aadhar-front',
   'aadhar-front': 'doc-aadhar-front',
   'aadhar-back': 'doc-aadhar-back',
   pan: 'doc-pan',
@@ -89,6 +90,8 @@ const DOC_TYPE_TO_CHECKLIST_KEY = {
   'bank-proof': 'doc-bank-proof',
   education: 'doc-education',
   experience: 'doc-experience',
+  passport: 'doc-photo-id',
+  resume: 'doc-experience',
 };
 
 module.exports = {

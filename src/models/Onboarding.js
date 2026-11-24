@@ -9,6 +9,8 @@ const documentSchema = new mongoose.Schema(
       enum: [
         'offer-letter',
         'aadhar',
+        'aadhar-front',
+        'aadhar-back',
         'pan',
         'passport',
         'resume',

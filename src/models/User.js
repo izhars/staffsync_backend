@@ -225,7 +225,11 @@ const userSchema = new mongoose.Schema(
     panNumber: {
       type: String,
       uppercase: true,
-      match: [/^[A-Z]{4}[0-9]{5}[A-Z]$/, 'Invalid PAN Number format'],  // ← 4 letters + 5 digits + 1 letter
+      trim: true,
+      match: [
+        /^[A-Z]{5}[0-9]{4}[A-Z]$/,
+        'Invalid PAN Number format',
+      ],
     },
     leaveBalance: {
       casual: { type: Number, default: 0, min: 0 },

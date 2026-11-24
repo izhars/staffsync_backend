@@ -90,6 +90,7 @@ const getLeaveOverviewData = async (year) => {
  */
 const getEmployeeGrowthData = async (year) => {
   const monthlyData = [];
+  const staffRoles = ['employee', 'manager', 'team_lead', 'finance', 'hr_admin'];
 
   for (let month = 0; month < 12; month++) {
     const startOfMonth = new Date(year, month, 1);
@@ -97,19 +98,30 @@ const getEmployeeGrowthData = async (year) => {
 
     const [joined, left, totalAtEnd] = await Promise.all([
       User.countDocuments({
-        role: 'employee',
-        dateOfJoining: { $gte: startOfMonth, $lte: endOfMonth },
+        role: { $in: staffRoles },
+        $or: [
+          { dateOfJoining: { $gte: startOfMonth, $lte: endOfMonth } },
+          { dateOfJoining: { $exists: false }, createdAt: { $gte: startOfMonth, $lte: endOfMonth } },
+        ],
       }),
       User.countDocuments({
-        role: 'employee',
+        role: { $in: staffRoles },
         dateOfLeaving: { $gte: startOfMonth, $lte: endOfMonth },
       }),
       User.countDocuments({
-        role: 'employee',
-        dateOfJoining: { $lte: endOfMonth },
+        role: { $in: staffRoles },
         $or: [
-          { dateOfLeaving: { $exists: false } },
-          { dateOfLeaving: { $gt: endOfMonth } },
+          { dateOfJoining: { $lte: endOfMonth } },
+          { dateOfJoining: { $exists: false }, createdAt: { $lte: endOfMonth } },
+        ],
+        $and: [
+          {
+            $or: [
+              { dateOfLeaving: { $exists: false } },
+              { dateOfLeaving: null },
+              { dateOfLeaving: { $gt: endOfMonth } },
+            ],
+          },
         ],
       }),
     ]);

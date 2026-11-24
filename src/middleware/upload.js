@@ -151,6 +151,17 @@ const uploadConfigs = {
     folder: 'onboarding_documents',
     resourceType: 'auto',
   },
+  policy: {
+    extensions: ['.pdf', '.doc', '.docx'],
+    mimeTypes: [
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ],
+    maxSize: 30 * 1024 * 1024, // 30MB
+    folder: 'company_policies',
+    resourceType: 'auto',
+  },
   apk: {
     extensions: ['.apk'],
     mimeTypes: [

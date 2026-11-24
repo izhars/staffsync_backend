@@ -128,29 +128,40 @@ const fireAndForget = (promise, label) => {
 // ===========================================
 exports.initiateOnboarding = async (req, res) => {
   try {
-    const { userId } = req.params;
+    const rawUserId = req.params.userId || req.body.userId || req.body.employeeId;
 
-    if (!mongoose.Types.ObjectId.isValid(userId)) {
-      return res.status(400).json({ success: false, message: 'Invalid user id' });
+    if (!rawUserId) {
+      return res.status(400).json({ success: false, message: 'User ID or Employee ID is required' });
     }
 
-    const employee = await User.findById(userId).select(
-      '_id firstName lastName employeeId dateOfJoining reportingManager role'
-    );
+    let employee;
+    if (mongoose.Types.ObjectId.isValid(rawUserId)) {
+      employee = await User.findById(rawUserId).select(
+        '_id firstName lastName employeeId dateOfJoining reportingManager role'
+      );
+    } else {
+      employee = await User.findOne({ employeeId: String(rawUserId).trim() }).select(
+        '_id firstName lastName employeeId dateOfJoining reportingManager role'
+      );
+    }
+
     if (!employee) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
     const existing = await Onboarding.findOne({
       employee: employee._id,
-      status: { $ne: 'cancelled' },
     });
     if (existing) {
-      return res.json({
-        success: true,
-        message: 'Onboarding already exists for this employee',
-        data: existing,
-      });
+      if (existing.status !== 'cancelled') {
+        return res.json({
+          success: true,
+          message: 'Onboarding already exists for this employee',
+          data: existing,
+        });
+      }
+      // If previous onboarding was cancelled, remove it so unique constraint is satisfied
+      await Onboarding.deleteOne({ _id: existing._id });
     }
 
     const startDate = req.body.startDate
@@ -205,7 +216,7 @@ exports.initiateOnboarding = async (req, res) => {
 
     await Promise.all(
       populatedTasks.map((task) =>
-        notifyTaskAssigned(task.assignee._id, task).catch((e) =>
+        notifyTaskAssigned(task.assignee?._id || task.assignee, task).catch((e) =>
           console.error('❌ onboarding notify failed:', e.message)
         )
       )
@@ -411,6 +422,8 @@ exports.uploadDocument = async (req, res) => {
     const validDocTypes = [
       'offer-letter',
       'aadhar',
+      'aadhar-front',
+      'aadhar-back',
       'pan',
       'passport',
       'resume',
@@ -486,6 +499,15 @@ exports.uploadDocument = async (req, res) => {
         item.completedAt = new Date();
         item.completedBy = req.user._id;
         justFlippedChecklistItem = item;
+      }
+    }
+    // If combined aadhar uploaded, also complete doc-aadhar-back
+    if (type === 'aadhar') {
+      const backItem = onboarding.checklist.find((c) => c.key === 'doc-aadhar-back');
+      if (backItem && !backItem.completed) {
+        backItem.completed = true;
+        backItem.completedAt = new Date();
+        backItem.completedBy = req.user._id;
       }
     }
 
@@ -597,7 +619,7 @@ exports.deleteDocument = async (req, res) => {
     const checklistKey = DOC_TYPE_TO_CHECKLIST_KEY[doc.type];
     if (checklistKey) {
       const remainingSameType = onboarding.documents.filter(
-        (d) => d.type === doc.type && d._id.toString() !== docId
+        (d) => (d.type === doc.type || (doc.type === 'aadhar' && (d.type === 'aadhar-front' || d.type === 'aadhar-back'))) && d._id.toString() !== docId
       );
       if (remainingSameType.length === 0) {
         const item = onboarding.checklist.find((c) => c.key === checklistKey);
@@ -605,6 +627,14 @@ exports.deleteDocument = async (req, res) => {
           item.completed = false;
           item.completedAt = null;
           item.completedBy = null;
+        }
+        if (doc.type === 'aadhar') {
+          const backItem = onboarding.checklist.find((c) => c.key === 'doc-aadhar-back');
+          if (backItem) {
+            backItem.completed = false;
+            backItem.completedAt = null;
+            backItem.completedBy = null;
+          }
         }
       }
     }
@@ -800,6 +830,14 @@ exports.verifyDocument = async (req, res) => {
         item.completedAt = new Date();
         item.completedBy = req.user._id;
         justFlippedChecklistItem = item;
+      }
+    }
+    if (doc.type === 'aadhar') {
+      const backItem = onboarding.checklist.find((c) => c.key === 'doc-aadhar-back');
+      if (backItem && !backItem.completed) {
+        backItem.completed = true;
+        backItem.completedAt = new Date();
+        backItem.completedBy = req.user._id;
       }
     }
 

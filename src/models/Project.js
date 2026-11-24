@@ -41,6 +41,17 @@ const projectSchema = new mongoose.Schema(
       enum: ['planning', 'active', 'on-hold', 'completed', 'cancelled', 'in-progress'],
       default: 'planning'
     },
+    priority: {
+      type: String,
+      enum: ['low', 'medium', 'high', 'urgent'],
+      default: 'medium'
+    },
+    progress: {
+      type: Number,
+      min: 0,
+      max: 100,
+      default: 0
+    },
     budget: {
       allocated: { type: Number, min: 0, default: 0 },
       currency: { type: String, default: 'INR', uppercase: true, trim: true }

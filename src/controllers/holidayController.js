@@ -109,6 +109,45 @@ exports.addHoliday = async (req, res) => {
   }
 };
 
+// ✅ NEW: Get today's holiday
+exports.getTodayHoliday = async (req, res) => {
+  try {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const tomorrow = new Date(today);
+    tomorrow.setDate(today.getDate() + 1);
+
+    const holiday = await Holiday.findOne({
+      date: { $gte: today, $lt: tomorrow },
+      isActive: true
+    }).select('-__v');
+
+    if (!holiday) {
+      return res.json({
+        success: true,
+        isHoliday: false,
+        date: today.toISOString().split('T')[0],
+        data: null
+      });
+    }
+
+    res.json({
+      success: true,
+      isHoliday: true,
+      date: today.toISOString().split('T')[0],
+      data: holiday
+    });
+  } catch (error) {
+    console.error('Get today holiday error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch today\'s holiday',
+      error: error.message
+    });
+  }
+};
+
 // ✅ NEW: Upload holiday image
 exports.uploadHolidayImage = async (req, res) => {
   try {

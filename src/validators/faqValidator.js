@@ -23,6 +23,7 @@ exports.createFaqSchema = Joi.object({
 exports.updateFaqSchema = Joi.object({
   question: Joi.string().trim().min(1).max(500).optional(),
   answer: Joi.string().trim().min(1).max(5000).optional(),
+  category: Joi.string().hex().length(24).optional(),
   tags: Joi.array().items(Joi.string().trim()).optional(),
   order: Joi.number().integer().min(0).optional(),
   language: Joi.string().length(2).optional(),

@@ -11,7 +11,6 @@ const routes = [
   { path: '/employees', router: require('./routes/employeeRoutes') },
   { path: '/attendance', router: require('./routes/attendanceRoutes') },
   { path: '/leaves', router: require('./routes/leaveRoutes') },
-  { path: '/payroll', router: require('./routes/payrollRoutes') },
   { path: '/departments', router: require('./routes/departmentRoutes') },
   { path: '/announcements', router: require('./routes/announcementRoutes') },
   { path: '/assets', router: require('./routes/assetRoutes') },
@@ -34,8 +33,6 @@ const routes = [
   { path: '/upload', router: require('./routes/uploadRoutes') },
   { path: '/tasks', router: require('./routes/taskRoutes') },
   { path: '/system', router: require('./routes/systemRoutes') },
-  { path: '/expenses', router: require('./routes/expenseRoutes') },
-  { path: '/expense-categories', router: require('./routes/expenseCategoryRoutes') },
   { path: '/projects', router: require('./routes/projectRoutes') },
   { path: '/project-roles', router: require('./routes/roleRoutes') },
   { path: '/tokens', router: require('./routes/tokenRoutes') },
@@ -53,7 +50,13 @@ const routes = [
   { path: '/test_notifications', router: require('./routes/notifications.test') },
   { path: '/onboarding', router: require('./routes/onboardingRoutes') },
   { path: '/notifications-preferences', router: require('./routes/notificationPrefrenceRoutes') },
-  { path: '/apk', router: require('./routes/apkRoutes') }
+  { path: '/apk', router: require('./routes/apkRoutes') },
+
+  { path: '/expenses', router: require('./routes/expenseRoutes') },
+  { path: '/expense-categories', router: require('./routes/expenseCategoryRoutes') },
+  { path: '/payroll', router: require('./routes/payrollRoutes') },
+  { path: '/reimbursements', router: require('./routes/reimbursementRoutes') },
+  { path: '/policies', router: require('./routes/policyRoutes') }
 ];
 
 function registerRoutes(app) {

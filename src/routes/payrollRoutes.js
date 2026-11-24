@@ -1,34 +1,48 @@
+// routes/payrollRoutes.js
 const express = require('express');
 const router = express.Router();
 
-const { protect, hrAdminAndAbove } = require('../middleware/auth');
+const {
+  protect,
+  hrAdminAndAbove,
+  financeAndAbove,
+  financeOnly,
+  authorizeOrFinance,
+} = require('../middleware/auth');
 
 const {
   generatePayroll,
   getAllPayrolls,
+  getPayrollSummary,
+  getPayrollReports,
   getPayrollById,
   getMyPayroll,
   updatePayroll,
+  approvePayroll,
+  returnPayrollToDraft,
   processPayroll,
   markAsPaid,
 } = require('../controllers/payrollController');
 
-// All routes below require login
 router.use(protect);
 
-// ─────────────────────────────────────────────
-// Static routes (must come BEFORE /:id)
-// ─────────────────────────────────────────────
+// ─── Static Routes (must be declared before parameterized /:id) ──────────────
 router.post('/generate', hrAdminAndAbove, generatePayroll);
-router.get('/', hrAdminAndAbove, getAllPayrolls);
+router.get('/',          authorizeOrFinance('superadmin', 'hr_admin'), getAllPayrolls);
+router.get('/summary',   financeAndAbove, getPayrollSummary);
+router.get('/reports',   financeAndAbove, getPayrollReports);
 router.get('/my-payroll', getMyPayroll);
 
-// ─────────────────────────────────────────────
-// Parameterized routes
-// ─────────────────────────────────────────────
-router.get('/:id', getPayrollById);                 // NEW — access-checked inside
-router.put('/:id', hrAdminAndAbove, updatePayroll);
-router.put('/:id/process', hrAdminAndAbove, processPayroll);
-router.put('/:id/pay', hrAdminAndAbove, markAsPaid);
+// ─── Parameterized Routes ───────────────────────────────────────────────────
+router.get('/:id', authorizeOrFinance('superadmin', 'hr_admin'), getPayrollById);
+
+// HR / Finance updates
+router.put('/:id',                 financeAndAbove, updatePayroll);
+router.put('/:id/approve',         hrAdminAndAbove, approvePayroll);
+router.put('/:id/return-to-draft', financeAndAbove, returnPayrollToDraft);
+
+// Finance: process + pay (strictly Finance Manager & Super Admin)
+router.put('/:id/process', financeOnly, processPayroll);
+router.put('/:id/pay',     financeOnly, markAsPaid);
 
 module.exports = router;

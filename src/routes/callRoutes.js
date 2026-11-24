@@ -9,6 +9,7 @@ const {
   endCall,
   getCallById,
   getOngoingCalls,
+  getCallHistory
 } = require('../controllers/callController');
 
 const { protect } = require('../middleware/auth');
@@ -22,7 +23,7 @@ router.post('/start', startCall);
 router.post('/accept', acceptCall);
 router.post('/decline', declineCall);
 router.post('/end', endCall);
-
+router.get('/history', getCallHistory);
 // ─────────────────────────────────────────────
 // Parameterized routes — MUST come after static
 // ─────────────────────────────────────────────

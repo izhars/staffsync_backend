@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Token = require('../models/Token');
 const Session = require('../models/Session');
-const { ACCESS_ROLES, ROLE_RANK } = require('../constants/roles');
+const { ACCESS_ROLES, ROLE_RANK, isFinance  } = require('../constants/roles');
 
 // ── Session policy ──────────────────────────────────────────────
 // Default is SINGLE-device login. Set SESSION_MODE=multi to allow
@@ -231,3 +231,46 @@ exports.sameDepartmentOrAdmin = (getTargetDepartmentId) => async (req, res, next
     next(err);
   }
 };
+
+
+exports.financeAndAbove = exports.authorize(
+  ACCESS_ROLES.SUPER_ADMIN,
+  ACCESS_ROLES.HR_ADMIN,
+  ACCESS_ROLES.FINANCE
+);
+
+// Strictly Finance & Super Admin for financial disbursement / execution
+exports.financeOnly = exports.authorize(
+  ACCESS_ROLES.SUPER_ADMIN,
+  ACCESS_ROLES.FINANCE
+);
+
+// Allows any of the listed roles + Finance (for read-only views)
+exports.authorizeOrFinance = (...roles) => {
+  const allowed = new Set([...roles.map(normalizeRoleName), ACCESS_ROLES.FINANCE]);
+  return (req, res, next) => {
+    const role = normalizeRoleName(req.user?.role);
+    if (!allowed.has(role)) {
+      return res.status(403).json({
+        success: false,
+        message: `User role '${req.user?.role || 'unknown'}' is not authorized to access this route`,
+      });
+    }
+    next();
+  };
+};
+
+// For GET read-only routes: HR + Finance + listed roles.
+// For mutating methods: only the listed roles (Finance excluded).
+exports.authorizeRead = (...roles) => (req, res, next) => {
+  if (req.method === 'GET') {
+    return exports.authorizeOrFinance(...roles)(req, res, next);
+  }
+  return exports.authorize(...roles)(req, res, next);
+};
+
+// Finance-only (excludes HR) — for payment execution.
+exports.financeOnly = exports.authorize(
+  ACCESS_ROLES.SUPER_ADMIN,
+  ACCESS_ROLES.FINANCE
+);

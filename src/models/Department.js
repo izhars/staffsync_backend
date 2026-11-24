@@ -24,6 +24,22 @@ const departmentSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
+    location: {
+      type: String,
+      trim: true,
+      default: 'Main Office',
+    },
+    contactEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: '',
+    },
+    budget: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     isActive: {
       type: Boolean,
       default: true,

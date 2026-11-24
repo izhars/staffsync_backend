@@ -13,6 +13,17 @@ const taskSchema = new mongoose.Schema({
     default: 'general'
   },
 
+  project: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Project'
+  },
+
+  priority: {
+    type: String,
+    enum: ['low', 'medium', 'high', 'urgent'],
+    default: 'medium'
+  },
+
   status: { type: String, enum: ['open', 'completed'], default: 'open' },
 
   dueDate: { type: Date },

@@ -13,11 +13,22 @@ const {
   clearAllNotifications,
   sendCallNotification,
 } = require('../controllers/notificationController');
+const prefCtrl = require('../controllers/notificationPrefrenceController');
 
 const { protect, hrAndAbove } = require('../middleware/auth');
 
 // All notification routes require authentication
 router.use(protect);
+
+// ── Preferences routes (aliased directly on /notifications/preferences) ──
+router
+  .route('/preferences')
+  .get(prefCtrl.getPreferences)
+  .put(prefCtrl.updatePreferences)
+  .patch(prefCtrl.updatePreferences);
+
+router.post('/register-token', prefCtrl.registerToken);
+router.delete('/unregister-token', prefCtrl.unregisterToken);
 
 // ── Collection-level routes (specific paths first) ─────────────
 router.post('/', hrAndAbove, createNotification);

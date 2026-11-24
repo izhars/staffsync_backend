@@ -23,6 +23,9 @@ const {
   adminVerifyAgainstEmployee,
   exportEnrollments,
   bulkDeleteEnrollments,
+  purgeFace,
+  sendEnrollmentReminder,
+  sendBulkEnrollmentReminder,
 } = require('../controllers/faceController');
 
 // All routes below require authentication
@@ -95,6 +98,24 @@ router.get(
   '/admin/export',
   hrAdminAndAbove,
   exportEnrollments
+);
+
+router.delete(
+  '/admin/enrollments/:employeeId/purge',
+  hrAdminAndAbove,
+  purgeFace
+);
+
+router.post(
+  '/admin/remind/:employeeId',
+  hrAdminAndAbove,
+  sendEnrollmentReminder
+);
+
+router.post(
+  '/admin/remind-all',
+  hrAdminAndAbove,
+  sendBulkEnrollmentReminder
 );
 
 router.delete(

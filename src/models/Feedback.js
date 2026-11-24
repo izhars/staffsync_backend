@@ -1,9 +1,9 @@
 const mongoose = require('mongoose');
 
 const AdminResponseSchema = new mongoose.Schema({
-    message: { type: String },
-    respondedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-    respondedAt: { type: Date }
+  message: { type: String },
+  respondedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  respondedAt: { type: Date }
 }, { _id: false });
 
 const FeedbackSchema = new mongoose.Schema({
@@ -17,7 +17,7 @@ const FeedbackSchema = new mongoose.Schema({
   respondedAt: { type: Date },
   category: {
     type: String,
-    enum: ['work_environment', 'management', 'benefits', 'other'],
+    enum: ['work_environment', 'management', 'benefits', 'career_growth', 'work_life', 'other'],
     default: 'other'
   },
   isAnonymous: { type: Boolean, default: false },

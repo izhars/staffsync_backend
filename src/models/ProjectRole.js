@@ -19,6 +19,11 @@ const projectRoleSchema = new mongoose.Schema({
         max: 10,
         default: 5
     },
+    reportsTo: {
+        type: String,
+        trim: true,
+        default: 'Project Manager'
+    },
     permissions: {
         canCreateTasks: { type: Boolean, default: false },
         canAssignTasks: { type: Boolean, default: false },
@@ -27,7 +32,10 @@ const projectRoleSchema = new mongoose.Schema({
         canEditBudget: { type: Boolean, default: false },
         canManageTeam: { type: Boolean, default: false },
         canUploadDocuments: { type: Boolean, default: false },
-        canEditProject: { type: Boolean, default: false }
+        canEditProject: { type: Boolean, default: false },
+        canViewReports: { type: Boolean, default: true },
+        canExportReports: { type: Boolean, default: false },
+        canSubmitReports: { type: Boolean, default: true }
     },
     defaultResponsibilities: [{
         title: String,

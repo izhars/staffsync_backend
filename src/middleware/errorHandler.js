@@ -28,14 +28,25 @@ const handleValidationErrorDB = (err) => {
   const details = Object.fromEntries(
     Object.entries(err.errors || {}).map(([key, value]) => [
       key,
-      value.message,
+      {
+        message: value.message,
+        value: value.value,
+        kind: value.kind,
+      },
     ])
   );
 
-  return new AppError('Validation failed', 422, {
-    code: 'VALIDATION_ERROR',
-    details,
-  });
+  const messages = Object.values(err.errors || {})
+    .map((error) => error.message);
+
+  return new AppError(
+    messages.join(', ') || 'Validation failed',
+    422,
+    {
+      code: 'VALIDATION_ERROR',
+      details,
+    }
+  );
 };
 
 // ─────────────────────────────────────────────

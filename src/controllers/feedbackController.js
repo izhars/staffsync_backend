@@ -8,8 +8,8 @@ const mongoose = require('mongoose'); // ← REQUIRED
    -------------------------------------------------------------- */
 const detectSentiment = (text) => {
   if (!text) return 'neutral';
-  const positiveWords = ['good','great','happy','love','amazing','helpful','satisfied'];
-  const negativeWords = ['bad','poor','angry','hate','stress','toxic','unhappy','frustrated'];
+  const positiveWords = ['good', 'great', 'happy', 'love', 'amazing', 'helpful', 'satisfied'];
+  const negativeWords = ['bad', 'poor', 'angry', 'hate', 'stress', 'toxic', 'unhappy', 'frustrated'];
   const lower = text.toLowerCase();
   const pos = positiveWords.filter(w => lower.includes(w)).length;
   const neg = negativeWords.filter(w => lower.includes(w)).length;
@@ -29,10 +29,9 @@ exports.createFeedback = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Message is required' });
     }
 
-    if (category && !['work_environment','management','benefits','other'].includes(category)) {
+    if (category && !['work_environment', 'management', 'benefits', 'career_growth', 'work_life', 'other'].includes(category)) {
       return res.status(400).json({ success: false, message: 'Invalid category' });
     }
-
     const sentiment = detectSentiment(message);
 
     const feedback = await Feedback.create({
@@ -93,7 +92,7 @@ exports.getFeedbackAnalytics = async (req, res) => {
 
     // 2. Daily trend (last 30 days if no range supplied)
     const trendStart = start ? new Date(start) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const trendEnd   = end   ? new Date(end)   : new Date();
+    const trendEnd = end ? new Date(end) : new Date();
 
     const dailyTrend = await Feedback.aggregate([
       {
@@ -271,7 +270,7 @@ exports.getAllFeedbacks = async (req, res) => {
       Feedback.find(filter)
         .populate({
           path: 'userId',
-          select: 'name email role',
+          select: 'firstName lastName email role employeeId',  // ✅ real fields only
         })
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -280,13 +279,24 @@ exports.getAllFeedbacks = async (req, res) => {
       Feedback.countDocuments(filter),
     ]);
 
+    // ✅ Attach a convenience `fullName` onto each populated user
+    const normalized = feedbacks.map((f) => {
+      if (f.userId && typeof f.userId === 'object') {
+        f.userId.fullName = [f.userId.firstName, f.userId.lastName]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+      }
+      return f;
+    });
+
     res.status(200).json({
       success: true,
-      count: feedbacks.length,
+      count: normalized.length,
       total,
       page: Number(page),
       pages: Math.ceil(total / Number(limit)),
-      feedbacks,
+      feedbacks: normalized,
     });
   } catch (err) {
     console.error('getAllFeedbacks error:', err);

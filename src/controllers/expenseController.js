@@ -272,6 +272,35 @@ exports.submitExpense = async (req, res, next) => {
     }
 };
 
+exports.resubmitExpense = async (req, res, next) => {
+  try {
+    const expense = await Expense.findOne({
+      _id: req.params.id,
+      employee: req.user.id,
+    });
+
+    if (!expense) throw new AppError('Expense not found', 404);
+    if (expense.status !== 'rejected') {
+      throw new AppError('Only rejected expenses can be resubmitted', 400);
+    }
+
+    expense.status = 'draft';
+    expense.rejectionReason = undefined;
+    expense.rejectedBy = undefined;
+    expense.rejectedAt = undefined;
+    expense.hrComments = undefined;
+    await expense.save();
+
+    res.json({
+      success: true,
+      data: expense,
+      message: 'Expense returned to draft — edit and resubmit',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // GET MY EXPENSES (Employee view)
 exports.getMyExpenses = async (req, res, next) => {
     try {
@@ -541,6 +570,7 @@ exports.getAllExpensesForHR = async (req, res, next) => {
             .populate('category', 'name description maxAmount')
             .populate('approvedBy', 'name email')
             .populate('rejectedBy', 'name email')
+            .populate('reimbursement', 'status totalAmount payoutMethod paidOn transactionId')
             .sort(sortBy)
             .skip(skip)
             .limit(parseInt(limit));
@@ -775,7 +805,8 @@ exports.getExpenseDetailForHR = async (req, res, next) => {
             .populate('employee', 'name email department designation employeeId')
             .populate('category', 'name description maxAmount requiresApproval')
             .populate('approvedBy', 'name email role')
-            .populate('rejectedBy', 'name email role');
+            .populate('rejectedBy', 'name email role')
+            .populate('reimbursement', 'status totalAmount payoutMethod paidOn transactionId');
 
         if (!expense) {
             throw new AppError('Expense not found', 404);

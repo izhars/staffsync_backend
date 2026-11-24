@@ -10,27 +10,34 @@ const EmployeeInteraction = require('../models/EmployeeInteraction');
 /**
  * Get user's interaction history
  */
+/**
+ * Get user's interaction history (paginated)
+ */
 async function getUserInteractionHistory(req, res) {
   try {
     const userId = req.user._id;
-    const { 
-      limit = 50, 
-      offset = 0, 
-      interactionType,
-      startDate,
-      endDate 
-    } = req.query;
 
+    // ── Parse & sanitize pagination params ──
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100); // cap at 100
+    const offset = (page - 1) * limit;
+
+    const { interactionType, startDate, endDate } = req.query;
+
+    // ── Fetch one extra record to detect "hasMore" ──
     const interactions = await getUserInteractions(userId, {
-      limit: parseInt(limit),
-      offset: parseInt(offset),
+      limit: limit + 1,
+      offset,
       interactionType,
       startDate,
       endDate
     });
 
-    // Format the response
-    const formattedInteractions = interactions.map(interaction => ({
+    const hasMore = interactions.length > limit;
+    const pageItems = hasMore ? interactions.slice(0, limit) : interactions;
+
+    // ── Format the response ──
+    const formattedInteractions = pageItems.map(interaction => ({
       id: interaction._id,
       type: interaction.interactionType,
       readableType: formatInteractionType(interaction.interactionType),
@@ -44,8 +51,8 @@ async function getUserInteractionHistory(req, res) {
         name: `${interaction.receiverId.firstName || ''} ${interaction.receiverId.lastName || ''}`.trim(),
         profilePicture: interaction.receiverId.profilePicture
       } : null,
-      isIncoming: interaction.receiverId._id.toString() === userId.toString(),
-      isOutgoing: interaction.senderId._id.toString() === userId.toString(),
+      isIncoming: interaction.receiverId?._id?.toString() === userId.toString(),
+      isOutgoing: interaction.senderId?._id?.toString() === userId.toString(),
       notificationSent: interaction.notificationSent,
       metadata: interaction.metadata,
       timestamp: interaction.timestamp || interaction.createdAt,
@@ -55,7 +62,17 @@ async function getUserInteractionHistory(req, res) {
     res.json({
       success: true,
       interactions: formattedInteractions,
-      count: formattedInteractions.length
+      pagination: {
+        page,
+        limit,
+        offset,
+        count: formattedInteractions.length,
+        hasMore,
+        hasNextPage: hasMore,
+        hasPrevPage: page > 1,
+        nextPage: hasMore ? page + 1 : null,
+        prevPage: page > 1 ? page - 1 : null
+      }
     });
   } catch (error) {
     console.error('🔥 Error getting interaction history:', error);

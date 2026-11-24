@@ -4,7 +4,7 @@ const mongoose = require('mongoose');
 const CATEGORY_KEYS = [
   'attendance', 'leave', 'payroll', 'announcements', 'tasks', 'expenses', 'assets',
   'celebrations', 'security', 'messages', 'calls', 'employeeInteractions',
-  'scheduleUpdates', 'onboarding',
+  'scheduleUpdates', 'onboarding', 'tickets',
 ];
 
 // notification `type` -> preference category. Types not listed are always delivered.
@@ -16,21 +16,67 @@ const TYPE_TO_CATEGORY = Object.freeze({
   call_missed: 'calls',
   call_action_complete: 'calls',
   call: 'calls',
+  calls: 'calls',
+
   message: 'messages',
+  messages: 'messages',
+  chat: 'messages',
+  chat_message: 'messages',
+  new_message: 'messages',
+
   employee_interaction: 'employeeInteractions',
+  employee_interactions: 'employeeInteractions',
+  employeeinteraction: 'employeeInteractions',
+  employeeinteractions: 'employeeInteractions',
+
   schedule_update: 'scheduleUpdates',
+  schedule_updates: 'scheduleUpdates',
+  scheduleupdate: 'scheduleUpdates',
+  scheduleupdates: 'scheduleUpdates',
+
   attendance: 'attendance',
+
   leave: 'leave',
   leave_update: 'leave',
+  leaves: 'leave',
+
   expense: 'expenses',
+  expenses: 'expenses',
+
   payroll: 'payroll',
+
   task: 'tasks',
+  tasks: 'tasks',
+
   asset: 'assets',
+  assets: 'assets',
+
   announcement: 'announcements',
+  announcements: 'announcements',
+
   celebration: 'celebrations',
+  celebrations: 'celebrations',
+  birthday: 'celebrations',
+  work_anniversary: 'celebrations',
+  marriage_anniversary: 'celebrations',
+
+  holiday: 'announcements',
+  holidays: 'announcements',
+
   security: 'security',
   onboarding: 'onboarding',
+
+  ticket: 'tickets',
+  tickets: 'tickets',
 });
+
+const resolveCategory = (type) => {
+  if (!type) return null;
+  const key = String(type).trim().toLowerCase();
+  if (TYPE_TO_CATEGORY[key]) return TYPE_TO_CATEGORY[key];
+  const matchedKey = CATEGORY_KEYS.find((k) => k.toLowerCase() === key);
+  return matchedKey || null;
+};
 
 const defaultCategories = () =>
   CATEGORY_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {});
@@ -73,7 +119,7 @@ const blockReason = (preference, type, { urgent = false, now = new Date() } = {}
   if (!preference) return null;
   if (preference.pushEnabled === false) return 'push_disabled';
 
-  const category = TYPE_TO_CATEGORY[type];
+  const category = resolveCategory(type);
   if (category && categoriesFor(preference.categories)[category] === false) {
     return `${category}_disabled`;
   }
@@ -150,4 +196,5 @@ Object.assign(module.exports, {
   categoriesFor,
   isInQuietHours,
   blockReason,
+  resolveCategory,
 });

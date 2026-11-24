@@ -2,7 +2,7 @@
 const NotificationPreference = require('../models/NotificationPreference');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
-const { CATEGORY_KEYS, TYPE_TO_CATEGORY } = NotificationPreference;
+const { CATEGORY_KEYS, TYPE_TO_CATEGORY, resolveCategory } = NotificationPreference;
 const MAX_FCM_TOKENS = 10;
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const bad = (res, message) => res.status(400).json({ success: false, message });
@@ -30,7 +30,7 @@ const shapeNotification = (n) => ({
   id: n._id,
   title: n.title,
   body: n.message,
-  category: TYPE_TO_CATEGORY[n.type] || n.type,
+  category: resolveCategory(n.type) || TYPE_TO_CATEGORY[n.type] || n.type,
   data: { ...(n.meta || {}), ...(n.link ? { link: n.link } : {}) },
   isUrgent: false,
   isRead: n.read,
@@ -191,6 +191,7 @@ exports.markAllAsRead = async (req, res, next) => {
       success: true,
       message: 'All notifications marked as read',
       modified: result.modifiedCount,
+      modifiedCount: result.modifiedCount,
     });
   } catch (err) {
     next(err);

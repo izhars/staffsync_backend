@@ -62,7 +62,7 @@ exports.registerValidator = [
   body('salary.basic').optional().isFloat({ min: 0 }).withMessage('Basic salary must be positive'),
   body('panNumber')
     .optional()
-    .matches(/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/)
+    .matches(/^[A-Z]{5}[0-9]{4}[A-Z]$/)
     .withMessage('Invalid PAN format'),
 
   (req, res, next) => {

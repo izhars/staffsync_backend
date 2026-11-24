@@ -193,10 +193,10 @@ async function declineCall(req, res) {
 
     // Determine target user (the OTHER party only)
     const targetUserId = isCaller ? call.calleeId.toString() : call.callerId.toString();
-    
+
     // Use the new sendCallNotification function
     const notificationType = isMissedCall ? 'call_missed' : 'call_declined';
-    
+
     await sendCallNotification({
       callerId: isCaller ? call.callerId : call.calleeId,
       receiverId: targetUserId,
@@ -239,65 +239,65 @@ async function endCall(req, res) {
   try {
     const userId = req.user.id;
     const { callId } = req.body;
+    if (!callId) return res.status(400).json({ success: false, error: 'callId is required' });
 
-    if (!callId) return res.status(400).json({ error: 'callId is required' });
-
-    const call = await Call.findOne({ callId });
-    if (!call) return res.status(404).json({ error: 'Call not found' });
-
-    const isParticipant = [call.callerId.toString(), call.calleeId.toString()].includes(userId);
-    if (!isParticipant) return res.status(403).json({ error: 'Not authorized' });
-
-    if (call.status === 'ended')
-      return res.status(400).json({ error: 'Call already ended' });
-
-    call.status = 'ended';
-    call.endedAt = new Date();
-    call.duration = Math.floor((call.endedAt - call.createdAt) / 1000);
-    await call.save();
-    
-    const user = await User.findById(userId).select('firstName lastName');
-    const userName = user?.fullName || 'Unknown';
-
-    // Determine the OTHER party only
-    const targetUserId = call.callerId.toString() === userId
-      ? call.calleeId.toString()
-      : call.callerId.toString();
-
-    const payload = {
-      title: 'Call Ended',
-      body: `${userName} ended the call`,
-      data: {
-        type: 'call_ended',
-        callId: call.callId,
-        roomId: call.roomId,
-        endedBy: userId, // Who ended the call
-        timestamp: Date.now().toString(),
-        duration: call.duration.toString(),
+    // Atomic: only ONE request can flip an active call to 'ended'
+    const call = await Call.findOneAndUpdate(
+      {
+        callId,
+        status: { $in: ['ringing', 'accepted'] },
+        $or: [{ callerId: userId }, { calleeId: userId }],
       },
-    };
+      [{
+        $set: {
+          status: 'ended',
+          endedAt: '$$NOW',
+          duration: { $floor: { $divide: [{ $subtract: ['$$NOW', '$createdAt'] }, 1000] } },
+        },
+      }],
+      { new: true }
+    );
 
-    // Send notification only to OTHER party (not to self)
-    sendNotification(targetUserId, payload)
-      .then(result => console.log('🔔 [endCall] Notification sent to other party:', result))
-      .catch(err => console.error('⚠️ [endCall] Notification failed:', err));
+    if (!call) {
+      // Not active anymore (or not found / not participant) -> no notification
+      const existing = await Call.findOne({ callId }).lean();
+      if (!existing) return res.status(404).json({ success: false, error: 'Call not found' });
 
-    res.json({
+      const isParticipant = [existing.callerId, existing.calleeId].map(String).includes(userId);
+      if (!isParticipant) return res.status(403).json({ success: false, error: 'Not authorized' });
+
+      // Already closed: return success so client cleanup doesn't error, but DON'T notify
+      return res.json({ success: true, message: `Call already ${existing.status}`, call: existing });
+    }
+
+    const targetUserId =
+      call.callerId.toString() === userId ? call.calleeId.toString() : call.callerId.toString();
+
+    const user = await User.findById(userId).select('firstName lastName');
+    const userName = `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || 'Unknown';
+
+    await sendCallNotification({
+      callerId: userId,            // actor, not call.callerId
+      receiverId: targetUserId,
+      callId: call.callId,
+      roomId: call.roomId,
+      callType: call.type || 'audio',
+      notificationType: 'call_ended',
+      actionBy: userId,
+      reason: `${userName} ended the call`,
+    });
+
+    return res.json({
       success: true,
       message: 'Call ended',
       call: {
-        _id: call._id,
-        callId: call.callId,
-        roomId: call.roomId,
-        status: call.status,
-        endedAt: call.endedAt,
-        duration: call.duration,
-      }
+        _id: call._id, callId: call.callId, roomId: call.roomId,
+        status: call.status, endedAt: call.endedAt, duration: call.duration,
+      },
     });
-
   } catch (err) {
     console.error('🔥 [endCall] ERROR:', err);
-    res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
   }
 }
 
@@ -404,11 +404,74 @@ async function getOngoingCalls(req, res) {
   }
 }
 
+// controllers/callController.js - ADD THIS
+async function getCallHistory(req, res) {
+  try {
+    const userId = req.user.id;
+    const { page = 1, limit = 20, type, status } = req.query;
+
+    const filter = {
+      $or: [{ callerId: userId }, { calleeId: userId }],
+      status: { $in: ['ended', 'declined', 'missed'] },
+    };
+
+    if (type) filter.type = type;
+    if (status) filter.status = status;
+
+    const skip = (parseInt(page) - 1) * parseInt(limit);
+
+    const [calls, total] = await Promise.all([
+      Call.find(filter)
+        .populate('callerId', 'firstName lastName profilePicture')
+        .populate('calleeId', 'firstName lastName profilePicture')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean(),
+      Call.countDocuments(filter),
+    ]);
+
+    const formatted = calls.map((call) => {
+      const isCaller = call.callerId._id.toString() === userId;
+      const other = isCaller ? call.calleeId : call.callerId;
+
+      return {
+        callId: call.callId,
+        roomId: call.roomId,
+        direction: isCaller ? 'outgoing' : 'incoming',
+        status: call.status,
+        type: call.type,
+        duration: call.duration,
+        startedAt: call.createdAt,
+        endedAt: call.endedAt,
+        otherUser: {
+          _id: other?._id,
+          name: `${other?.firstName || ''} ${other?.lastName || ''}`.trim() || 'Unknown',
+          profilePicture: other?.profilePicture || '',
+        },
+      };
+    });
+
+    res.json({
+      success: true,
+      page: parseInt(page),
+      limit: parseInt(limit),
+      total,
+      totalPages: Math.ceil(total / parseInt(limit)),
+      calls: formatted,
+    });
+  } catch (err) {
+    console.error('🔥 [getCallHistory] ERROR:', err);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+}
+
 module.exports = {
   startCall,
   acceptCall,
   declineCall,
   endCall,
   getCallById,
-  getOngoingCalls
+  getOngoingCalls,
+  getCallHistory
 };

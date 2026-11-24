@@ -1,7 +1,9 @@
 // controllers/faceController.js
 const FaceEmbedding = require('../models/FaceEmbedding');
 const User = require('../models/User');
+const Department = require('../models/Department');
 const Attendance = require('../models/Attendance');
+const notificationService = require('../firebase/notificationService');
 const { verifyFaceMatch, l2Normalize } = require('../utils/faceMatch');
 const { getISTMidnight } = require('../utils/dateUtils');
 
@@ -117,23 +119,33 @@ exports.registerFace = async (req, res) => {
 /**
  * GET /api/face/status
  * Any authenticated user. Reports whether the caller has an active enrollment.
+ * Includes sync metadata: hasRecord, registered, isActive, status, canEnroll.
  */
 exports.getFaceStatus = async (req, res) => {
   const logPrefix = `[getFaceStatus][user=${req.user?.id}]`;
   try {
     const record = await FaceEmbedding.findOne({
       employee: req.user.id,
-      isActive: true,
-    }).select('model enrolledAt livenessPassed embeddingSize');
+    }).select('model enrolledAt enrolledFrom livenessPassed isActive updatedAt');
+
+    const isEnrolledAndActive = !!(record && record.isActive);
+    const hasRecord = !!record;
 
     return res.json({
       success: true,
-      registered: !!record,
+      registered: isEnrolledAndActive,
+      hasRecord,
+      isActive: isEnrolledAndActive,
+      status: !record ? 'not_enrolled' : (record.isActive ? 'active' : 'inactive'),
+      canEnroll: !record || !record.isActive,
       data: record
         ? {
             model: record.model,
             enrolledAt: record.enrolledAt,
+            enrolledFrom: record.enrolledFrom,
             livenessPassed: record.livenessPassed,
+            isActive: record.isActive,
+            updatedAt: record.updatedAt,
           }
         : null,
     });
@@ -287,7 +299,7 @@ exports.compareEmbeddings = async (req, res) => {
 
 /**
  * DELETE /api/face/enrollments/:employeeId
- * HR/Admin. Deactivates ANY employee's enrollment.
+ * HR/Admin. Deactivates employee's enrollment (allows re-enrollment in mobile app).
  */
 exports.deleteFace = async (req, res) => {
   try {
@@ -297,12 +309,51 @@ exports.deleteFace = async (req, res) => {
       { employee: employeeId },
       { isActive: false, updatedAt: new Date() },
       { new: true }
-    );
+    ).populate('employee', 'firstName lastName email');
 
     if (!result) {
       return res.status(404).json({ success: false, message: 'No enrollment found' });
     }
-    return res.json({ success: true, message: 'Face enrollment removed' });
+
+    // Send push notification to employee letting them know they can re-enroll
+    try {
+      await notificationService.sendNotification(employeeId, {
+        title: '🔄 Face Re-enrollment Requested',
+        body: 'HR has reset your face biometric enrollment. Please open the StaffSync app to register your face.',
+        type: 'system',
+        data: {
+          action: 'face_re_enroll',
+        },
+      });
+    } catch (notifyErr) {
+      console.warn('Failed to send re-enroll notification:', notifyErr.message);
+    }
+
+    return res.json({
+      success: true,
+      message: 'Face enrollment reset. Employee can now re-enroll in the app.',
+      data: result,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * DELETE /api/face/admin/enrollments/:employeeId/purge
+ * HR/Admin. Permanently deletes employee's enrollment record from database.
+ */
+exports.purgeFace = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const result = await FaceEmbedding.findOneAndDelete({ employee: employeeId });
+    if (!result) {
+      return res.status(404).json({ success: false, message: 'No enrollment found to delete.' });
+    }
+    return res.json({
+      success: true,
+      message: 'Face biometric record permanently deleted.',
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -319,14 +370,21 @@ exports.listEnrollments = async (req, res) => {
     const { page = 1, limit = 20, isActive, model, search } = req.query;
 
     const filter = {};
-    if (isActive !== undefined) filter.isActive = isActive === 'true';
-    if (model) filter.model = model;
+    if (isActive !== undefined && isActive !== 'all') {
+      filter.isActive = isActive === 'true';
+    }
+    if (model && model !== 'all') {
+      filter.model = model;
+    }
 
-    if (search) {
+    if (search && search.trim()) {
+      const term = search.trim();
       const users = await User.find({
         $or: [
-          { name:  { $regex: search, $options: 'i' } },
-          { email: { $regex: search, $options: 'i' } },
+          { firstName: { $regex: term, $options: 'i' } },
+          { lastName:  { $regex: term, $options: 'i' } },
+          { email:     { $regex: term, $options: 'i' } },
+          { employeeId:{ $regex: term, $options: 'i' } },
         ],
       }).select('_id');
       filter.employee = { $in: users.map((u) => u._id) };
@@ -335,17 +393,40 @@ exports.listEnrollments = async (req, res) => {
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const [records, total] = await Promise.all([
       FaceEmbedding.find(filter)
-        .populate('employee', 'name email role department employeeId')
+        .populate({
+          path: 'employee',
+          select: 'firstName lastName email role department employeeId profilePicture',
+          populate: { path: 'department', select: 'name' },
+        })
         .sort({ enrolledAt: -1 })
         .skip(skip)
         .limit(parseInt(limit))
-        .select('-embedding'),
+        .select('-embedding')
+        .lean(),
       FaceEmbedding.countDocuments(filter),
     ]);
 
+    const enrichedRecords = records.map((r) => {
+      const emp = r.employee;
+      const fullName = emp
+        ? `${emp.firstName || ''} ${emp.lastName || ''}`.trim()
+        : 'Unknown';
+      return {
+        ...r,
+        employee: emp
+          ? {
+              ...emp,
+              name: fullName,
+              fullName,
+              displayName: fullName || emp.email || 'Unknown',
+            }
+          : null,
+      };
+    });
+
     return res.json({
       success: true,
-      data: records,
+      data: enrichedRecords,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -368,8 +449,13 @@ exports.getEnrollmentByEmployee = async (req, res) => {
     const record = await FaceEmbedding.findOne({
       employee: req.params.employeeId,
     })
-      .populate('employee', 'name email role department employeeId')
-      .select('-embedding');
+      .populate({
+        path: 'employee',
+        select: 'firstName lastName email role department employeeId profilePicture',
+        populate: { path: 'department', select: 'name' },
+      })
+      .select('-embedding')
+      .lean();
 
     if (!record) {
       return res.status(404).json({
@@ -377,7 +463,19 @@ exports.getEnrollmentByEmployee = async (req, res) => {
         message: 'No enrollment found for this employee.',
       });
     }
-    return res.json({ success: true, data: record });
+
+    const emp = record.employee;
+    const fullName = emp
+      ? `${emp.firstName || ''} ${emp.lastName || ''}`.trim()
+      : 'Unknown';
+
+    return res.json({
+      success: true,
+      data: {
+        ...record,
+        employee: emp ? { ...emp, name: fullName, fullName } : null,
+      },
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -429,9 +527,11 @@ exports.adminEnrollFace = async (req, res) => {
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
+    const empName = `${employee.firstName || ''} ${employee.lastName || ''}`.trim() || employee.email;
+
     return res.status(200).json({
       success: true,
-      message: `Face enrolled for ${employee.name}`,
+      message: `Face enrolled for ${empName}`,
       data: {
         employeeId,
         model: record.model,
@@ -453,6 +553,7 @@ exports.adminEnrollFace = async (req, res) => {
 exports.toggleEnrollment = async (req, res) => {
   try {
     const { isActive } = req.body;
+    const { employeeId } = req.params;
     if (typeof isActive !== 'boolean') {
       return res.status(400).json({
         success: false, message: 'isActive must be a boolean.',
@@ -460,18 +561,37 @@ exports.toggleEnrollment = async (req, res) => {
     }
 
     const record = await FaceEmbedding.findOneAndUpdate(
-      { employee: req.params.employeeId },
+      { employee: employeeId },
       { isActive, updatedAt: new Date() },
       { new: true }
-    ).select('-embedding');
+    )
+      .populate('employee', 'firstName lastName email employeeId')
+      .select('-embedding');
 
     if (!record) {
       return res.status(404).json({ success: false, message: 'No enrollment found.' });
     }
 
+    // Send push notification to employee
+    try {
+      await notificationService.sendNotification(employeeId, {
+        title: isActive ? '✅ Face Biometric Activated' : '⚠️ Face Biometric Deactivated',
+        body: isActive
+          ? 'Your face recognition enrollment is now active. You can punch in using face verification.'
+          : 'Your face recognition enrollment was deactivated by HR. Contact your admin for details.',
+        type: 'system',
+        data: {
+          action: 'face_status_change',
+          isActive: String(isActive),
+        },
+      });
+    } catch (notifyErr) {
+      console.warn('Failed to send face status notification:', notifyErr.message);
+    }
+
     return res.json({
       success: true,
-      message: `Enrollment ${isActive ? 'activated' : 'deactivated'}.`,
+      message: `Enrollment ${isActive ? 'activated' : 'deactivated'} successfully.`,
       data: record,
     });
   } catch (err) {
@@ -493,7 +613,7 @@ exports.getEnrollmentStats = async (req, res) => {
       byModel,
       recentEnrollments,
     ] = await Promise.all([
-      User.countDocuments({ role: { $in: ['employee', 'hr_admin', 'superadmin'] } }),
+      User.countDocuments({ isActive: true }),
       FaceEmbedding.countDocuments({}),
       FaceEmbedding.countDocuments({ isActive: true }),
       FaceEmbedding.countDocuments({ isActive: false }),
@@ -505,9 +625,13 @@ exports.getEnrollmentStats = async (req, res) => {
 
     const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
     const notEnrolled = await User.countDocuments({
-      role: { $in: ['employee', 'hr_admin', 'superadmin'] },
+      isActive: true,
       _id: { $nin: enrolledIds },
     });
+
+    const enrollmentRate = totalEmployees > 0
+      ? ((activeEnrolled / totalEmployees) * 100).toFixed(1) + '%'
+      : '0%';
 
     return res.json({
       success: true,
@@ -517,10 +641,8 @@ exports.getEnrollmentStats = async (req, res) => {
         activeEnrolled,
         inactiveEnrolled,
         notEnrolled,
-        enrollmentRate: totalEmployees
-          ? ((activeEnrolled / totalEmployees) * 100).toFixed(2) + '%'
-          : '0%',
-        byModel: byModel.reduce((acc, m) => ({ ...acc, [m._id]: m.count }), {}),
+        enrollmentRate,
+        byModel: byModel.reduce((acc, m) => ({ ...acc, [m._id || 'unknown']: m.count }), {}),
         recentEnrollments7d: recentEnrollments,
       },
     });
@@ -535,33 +657,122 @@ exports.getEnrollmentStats = async (req, res) => {
  */
 exports.listNotEnrolled = async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
+    const { page = 1, limit = 50, search = '' } = req.query;
 
     const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
     const filter = {
-      role: { $in: ['employee', 'hr_admin', 'superadmin'] },
+      isActive: true,
       _id: { $nin: enrolledIds },
     };
+
+    if (search && search.trim()) {
+      const term = search.trim();
+      filter.$or = [
+        { firstName: { $regex: term, $options: 'i' } },
+        { lastName:  { $regex: term, $options: 'i' } },
+        { email:     { $regex: term, $options: 'i' } },
+        { employeeId:{ $regex: term, $options: 'i' } },
+      ];
+    }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const [users, total] = await Promise.all([
       User.find(filter)
-        .select('name email role department employeeId createdAt')
-        .sort({ name: 1 })
+        .populate('department', 'name')
+        .select('firstName lastName email role department employeeId profilePicture createdAt')
+        .sort({ firstName: 1, lastName: 1 })
         .skip(skip)
-        .limit(parseInt(limit)),
+        .limit(parseInt(limit))
+        .lean(),
       User.countDocuments(filter),
     ]);
 
+    const enriched = users.map((u) => {
+      const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+      return {
+        ...u,
+        name: fullName,
+        fullName,
+        displayName: fullName || u.email || 'Unknown',
+      };
+    });
+
     return res.json({
       success: true,
-      data: users,
+      data: enriched,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
         total,
         pages: Math.ceil(total / parseInt(limit)),
       },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/face/admin/remind/:employeeId
+ * HR/Admin. Send enrollment reminder notification to an employee.
+ */
+exports.sendEnrollmentReminder = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const user = await User.findById(employeeId);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Employee not found' });
+    }
+
+    await notificationService.sendNotification(employeeId, {
+      title: '📸 Face Recognition Enrollment Reminder',
+      body: 'Please complete your face recognition enrollment in the StaffSync app for biometric attendance punch-in.',
+      type: 'system',
+      data: {
+        action: 'open_face_enrollment',
+      },
+    });
+
+    return res.json({
+      success: true,
+      message: `Enrollment reminder sent to ${user.firstName} ${user.lastName}`,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/face/admin/remind-all
+ * HR/Admin. Send enrollment reminder to all not-enrolled active employees.
+ */
+exports.sendBulkEnrollmentReminder = async (req, res) => {
+  try {
+    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
+    const notEnrolledUsers = await User.find({
+      isActive: true,
+      _id: { $nin: enrolledIds },
+    }).select('_id firstName lastName');
+
+    let count = 0;
+    for (const u of notEnrolledUsers) {
+      try {
+        await notificationService.sendNotification(u._id, {
+          title: '📸 Face Recognition Enrollment Required',
+          body: 'Face biometric verification is required for attendance. Please complete your face enrollment in the StaffSync app.',
+          type: 'system',
+          data: { action: 'open_face_enrollment' },
+        });
+        count++;
+      } catch (e) {
+        // continue for other users
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: `Sent enrollment reminders to ${count} employee(s).`,
+      count,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

@@ -1,5 +1,7 @@
 const Attendance = require('../models/Attendance');
+const AttendanceRegularization = require('../models/AttendanceRegularization');
 const User = require('../models/User');
+const Department = require('../models/Department');
 const Holiday = require('../models/Holiday');
 const Leave = require('../models/Leave');
 const ComboOff = require('../models/ComboOff');
@@ -8,6 +10,7 @@ const RestrictedHolidayUsage = require('../models/RestrictedHolidayUsage');
 const { isWithinAnyGeoFence } = require('../utils/geoFence');
 const { ACCESS_ROLES, NON_ADMIN_ROLES } = require('../constants/roles');
 const { onPunchIn, onPunchOut } = require('../utils/attendanceNotifications');
+const { sendNotification } = require('../firebase/notificationService');
 const {
   evaluatePunchVerification,
   PRIVILEGED_ROLES,
@@ -773,33 +776,10 @@ exports.getMyAttendance = async (req, res) => {
 
     const weekendType = user.weekendType || 'sunday';
 
-    // ── Same DOJ-safe logic as HR version ─────────────────────────────
-    const dojFromProfile = user.dateOfJoining
+    // ── DOJ-safe logic ────────────────────────────────────────────────
+    const doj = user.dateOfJoining
       ? moment(user.dateOfJoining).tz('Asia/Kolkata').startOf('day')
-      : null;
-
-    const firstRealPunch = await Attendance.findOne({
-      employee: employeeId,
-      'checkIn.time': { $ne: null },
-    })
-      .sort({ date: 1 })
-      .select('date')
-      .lean();
-
-    const firstPunchMoment = firstRealPunch
-      ? moment(firstRealPunch.date).tz('Asia/Kolkata').startOf('day')
-      : null;
-
-    let doj;
-    if (dojFromProfile && firstPunchMoment) {
-      doj = moment.max(dojFromProfile, firstPunchMoment);
-    } else if (dojFromProfile) {
-      doj = dojFromProfile;
-    } else if (firstPunchMoment) {
-      doj = firstPunchMoment;
-    } else {
-      doj = moment.tz('Asia/Kolkata').startOf('day');
-    }
+      : (user.createdAt ? moment(user.createdAt).tz('Asia/Kolkata').startOf('day') : moment(0));
 
     let start, end;
 
@@ -865,8 +845,10 @@ exports.getMyAttendance = async (req, res) => {
 
       Leave.find({
         employee: employeeId,
-        fromDate: { $lte: endUTC },
-        toDate: { $gte: startUTC },
+        $or: [
+          { startDate: { $lte: endUTC }, endDate: { $gte: startUTC } },
+          { fromDate: { $lte: endUTC }, toDate: { $gte: startUTC } },
+        ],
         status: 'approved',
       }).lean(),
     ]);
@@ -894,8 +876,11 @@ exports.getMyAttendance = async (req, res) => {
 
     const leaveMap = new Map();
     leaves.forEach((l) => {
-      let d = moment(l.fromDate).tz('Asia/Kolkata').startOf('day');
-      const last = moment(l.toDate).tz('Asia/Kolkata').startOf('day');
+      const sDate = l.startDate || l.fromDate;
+      const eDate = l.endDate || l.toDate;
+      if (!sDate || !eDate) return;
+      let d = moment(sDate).tz('Asia/Kolkata').startOf('day');
+      const last = moment(eDate).tz('Asia/Kolkata').startOf('day');
       while (d.isSameOrBefore(last, 'day')) {
         leaveMap.set(d.format('YYYY-MM-DD'), l);
         d.add(1, 'day');
@@ -1192,8 +1177,8 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
 
       Leave.find({
         employee: employeeId,
-        fromDate: { $lte: endUTC },
-        toDate: { $gte: startUTC },
+        startDate: { $lte: endUTC },
+        endDate: { $gte: startUTC },
         status: 'approved',
       }).lean(),
     ]);
@@ -1228,8 +1213,8 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
 
     const leaveMap = new Map();
     leaves.forEach((l) => {
-      let d = moment(l.fromDate).tz('Asia/Kolkata').startOf('day');
-      const last = moment(l.toDate).tz('Asia/Kolkata').startOf('day');
+      let d = moment(l.startDate).tz('Asia/Kolkata').startOf('day');
+      const last = moment(l.endDate).tz('Asia/Kolkata').startOf('day');
       while (d.isSameOrBefore(last, 'day')) {
         leaveMap.set(d.format('YYYY-MM-DD'), l);
         d.add(1, 'day');
@@ -1508,62 +1493,426 @@ exports.getTodayAttendance = async (req, res) => {
   }
 };
 
-// @desc    Get attendance report
+// @desc    Get attendance report (Bulk or Individual Employee, Month/Year or Date range)
 // @route   GET /api/attendance/report
-// @access  Private (HR, Admin)
+// @access  Private (Manager, HR, Admin, Superadmin)
 exports.getAttendanceReport = async (req, res) => {
   try {
-    const { department, month, year } = req.query;
-    const currentYear = year || moment().tz('Asia/Kolkata').year();
-    const currentMonth = month || moment().tz('Asia/Kolkata').month() + 1;
+    const { department, employeeId, month, year, startDate: qStartDate, endDate: qEndDate, includeDateWise } = req.query;
+    const now = nowIST();
+    const today = now.clone().startOf('day');
 
-    const startDate = moment.tz({ year: currentYear, month: currentMonth - 1, day: 1 }, 'Asia/Kolkata').startOf('day').toDate();
-    const endDate = moment.tz({ year: currentYear, month: currentMonth - 1, day: 1 }, 'Asia/Kolkata').endOf('month').toDate();
+    let startDate, endDate;
+    let selectedMonth = null;
+    let selectedYear = null;
 
+    if (qStartDate && qEndDate) {
+      startDate = moment.tz(qStartDate, 'Asia/Kolkata').startOf('day');
+      endDate = moment.tz(qEndDate, 'Asia/Kolkata').endOf('day');
+      selectedMonth = startDate.month() + 1;
+      selectedYear = startDate.year();
+    } else {
+      selectedYear = year ? parseInt(year, 10) : now.year();
+      selectedMonth = month ? parseInt(month, 10) : now.month() + 1;
+      if (!Number.isInteger(selectedMonth) || selectedMonth < 1 || selectedMonth > 12) {
+        return res.status(400).json({ success: false, message: 'Invalid month' });
+      }
+      if (!Number.isInteger(selectedYear) || selectedYear < 1970) {
+        return res.status(400).json({ success: false, message: 'Invalid year' });
+      }
+      startDate = moment.tz(getMonthStart(selectedYear, selectedMonth), TIMEZONE);
+      endDate = moment.tz(getMonthEnd(selectedYear, selectedMonth), TIMEZONE);
+    }
+
+    // Role-based scoping: Manager can only view their own department
     const employeeQuery = { isActive: true };
-    if (department) employeeQuery.department = department;
+    if (req.user && req.user.role === 'manager' && req.user.department) {
+      employeeQuery.department = req.user.department;
+    } else if (department) {
+      employeeQuery.department = department;
+    }
+
+    if (employeeId) {
+      employeeQuery._id = employeeId;
+    }
 
     const employees = await User.find(employeeQuery)
-      .select('firstName lastName employeeId email department')
-      .populate('department', 'name');
+      .select('firstName lastName fullName employeeId email department designation weekendType role dateOfJoining')
+      .populate('department', 'name code')
+      .lean();
 
-    const report = [];
-    for (const employee of employees) {
-      const attendance = await Attendance.find({
-        employee: employee._id,
-        date: { $gte: startDate, $lte: endDate },
-      });
-
-      report.push({
-        employee: {
-          id: employee._id,
-          employeeId: employee.employeeId,
-          name: `${employee.firstName} ${employee.lastName}`,
-          email: employee.email,
-          department: employee.department?.name,
+    if (employees.length === 0) {
+      return res.status(200).json({
+        success: true,
+        month: selectedMonth,
+        year: selectedYear,
+        startDate: startDate.format('YYYY-MM-DD'),
+        endDate: endDate.format('YYYY-MM-DD'),
+        count: 0,
+        summary: {
+          totalEmployees: 0,
+          workingDays: 0,
+          present: 0,
+          absent: 0,
+          halfDay: 0,
+          onLeave: 0,
+          weeklyOff: 0,
+          publicHoliday: 0,
+          comboOff: 0,
+          lateCount: 0,
+          totalWorkHours: 0,
+          avgAttendancePercentage: '0.00',
         },
-        stats: {
-          present: attendance.filter((a) => a.status === 'present').length,
-          absent: attendance.filter((a) => a.status === 'absent').length,
-          halfDay: attendance.filter((a) => a.status === 'half-day').length,
-          onLeave: attendance.filter((a) => a.status === 'on-leave').length,
-          publicHoliday: attendance.filter((a) => a.status === 'public-holiday').length,
-          comboOff: attendance.filter((a) => a.status === 'combo-off').length,
-          nonWorkingDay: attendance.filter((a) => a.status === 'non-working-day').length,
-          totalWorkHours: attendance.reduce((sum, a) => sum + (a.workHours || 0), 0),
-          lateCount: attendance.filter((a) => a.isLate).length,
-        },
+        report: [],
       });
     }
 
+    const employeeIds = employees.map((e) => e._id);
+
+    // Fetch related attendance documents in batch
+    const [attendances, holidays, comboOffs, leaves] = await Promise.all([
+      Attendance.find({
+        employee: { $in: employeeIds },
+        date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
+      }).lean(),
+      Holiday.find({
+        date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
+        isActive: true,
+      }).lean(),
+      ComboOff.find({
+        employee: { $in: employeeIds },
+        date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
+        status: { $in: ['approved', 'earned', 'used'] },
+      }).lean(),
+      Leave.find({
+        employee: { $in: employeeIds },
+        $or: [
+          { startDate: { $lte: endDate.toDate() }, endDate: { $gte: startDate.toDate() } },
+          { fromDate: { $lte: endDate.toDate() }, toDate: { $gte: startDate.toDate() } },
+        ],
+        status: 'approved',
+      }).lean(),
+    ]);
+
+    // Build lookup maps
+    const holidayMap = new Map(
+      holidays.map((h) => [getISTDateString(h.date), h])
+    );
+
+    const comboOffMap = new Map();
+    comboOffs.forEach((c) => {
+      const key = `${c.employee.toString()}-${getISTDateString(c.date)}`;
+      comboOffMap.set(key, c);
+    });
+
+    const leaveMap = new Map();
+    leaves.forEach((l) => {
+      const sDate = l.startDate || l.fromDate;
+      const eDate = l.endDate || l.toDate;
+      if (!sDate || !eDate) return;
+      let cur = moment(sDate).tz(TIMEZONE).startOf('day');
+      const end = moment(eDate).tz(TIMEZONE).startOf('day');
+      while (cur.isSameOrBefore(end, 'day')) {
+        const key = `${l.employee.toString()}-${cur.format('YYYY-MM-DD')}`;
+        leaveMap.set(key, {
+          type: l.type || l.leaveType,
+          duration: l.leaveDuration || l.duration || 'full',
+          halfDayType: l.halfDayType,
+          reason: l.reason,
+        });
+        cur.add(1, 'day');
+      }
+    });
+
+    const attendanceMap = new Map();
+    attendances.forEach((a) => {
+      const key = `${a.employee.toString()}-${getISTDateString(a.date)}`;
+      attendanceMap.set(key, a);
+    });
+
+    const shouldIncludeDateWise =
+      Boolean(employeeId) ||
+      includeDateWise === 'true' ||
+      includeDateWise === '1' ||
+      includeDateWise === true;
+
+    const report = [];
+    let grandPresent = 0;
+    let grandAbsent = 0;
+    let grandHalfDay = 0;
+    let grandOnLeave = 0;
+    let grandWeeklyOff = 0;
+    let grandPublicHoliday = 0;
+    let grandComboOff = 0;
+    let grandLateCount = 0;
+    let grandWorkHours = 0;
+    let grandWorkingDays = 0;
+
+    for (const emp of employees) {
+      const weekendType = emp.weekendType || 'sunday';
+      const empDoj = emp.dateOfJoining
+        ? moment(emp.dateOfJoining).tz(TIMEZONE).startOf('day')
+        : null;
+
+      let present = 0;
+      let absent = 0;
+      let onLeave = 0;
+      let halfDay = 0;
+      let lateCount = 0;
+      let totalLateMins = 0;
+      let shortCount = 0;
+      let totalShortMins = 0;
+      let totalHours = 0;
+      let weeklyOff = 0;
+      let publicHoliday = 0;
+      let comboOff = 0;
+      let workingDays = 0;
+
+      const dateWise = [];
+      let current = startDate.clone();
+
+      while (current.isSameOrBefore(endDate, 'day')) {
+        const dateStr = current.format('YYYY-MM-DD');
+        const day = getISTDay(current.toDate());
+        const key = `${emp._id.toString()}-${dateStr}`;
+
+        const isWeekend =
+          (weekendType === 'sunday' && day === 0) ||
+          (weekendType === 'saturday_sunday' && (day === 0 || day === 6));
+
+        const holiday = holidayMap.get(dateStr);
+        const isHoliday = Boolean(holiday);
+        const comboRecord = comboOffMap.get(key);
+        const isComboOff = Boolean(comboRecord);
+        const leaveData = leaveMap.get(key);
+        const record = attendanceMap.get(key);
+
+        const isBeforeJoining = empDoj && current.isBefore(empDoj, 'day');
+        const isFuture = current.isAfter(today, 'day');
+
+        let dayStatus = 'absent';
+        let checkInTime = record?.checkIn?.time ? formatISTTime(record.checkIn.time) : null;
+        let checkOutTime = record?.checkOut?.time ? formatISTTime(record.checkOut.time) : null;
+        let dayWorkHours = 0;
+        let isLate = Boolean(record?.isLate);
+        let lateBy = Number(record?.lateBy || 0);
+        let isShort = Boolean(record?.isShortAttendance);
+        let shortBy = Number(record?.shortByMinutes || 0);
+        let notes = record?.notes || '';
+
+        if (isBeforeJoining) {
+          dayStatus = 'not-joined';
+        } else if (isFuture) {
+          if (isHoliday) dayStatus = 'holiday';
+          else if (isWeekend) dayStatus = 'weekly-off';
+          else dayStatus = 'upcoming';
+        } else if (isComboOff) {
+          comboOff++;
+          if (record?.checkIn?.time) {
+            present++;
+            dayStatus = 'present';
+            const hours = record.checkOut?.time
+              ? computeWorkHours(record.checkIn.time, record.checkOut.time)
+              : (current.isSame(today, 'day') ? getCurrentWorkHours(record) : (record.workHours || 0));
+            dayWorkHours = hours;
+            totalHours += hours;
+          } else {
+            dayStatus = 'combo-off';
+          }
+        } else if (isHoliday) {
+          publicHoliday++;
+          if (record?.checkIn?.time) {
+            present++;
+            dayStatus = 'present';
+            const hours = record.checkOut?.time
+              ? computeWorkHours(record.checkIn.time, record.checkOut.time)
+              : (current.isSame(today, 'day') ? getCurrentWorkHours(record) : (record.workHours || 0));
+            dayWorkHours = hours;
+            totalHours += hours;
+          } else {
+            dayStatus = 'holiday';
+          }
+        } else if (isWeekend) {
+          weeklyOff++;
+          if (record?.checkIn?.time) {
+            present++;
+            dayStatus = 'present';
+            const hours = record.checkOut?.time
+              ? computeWorkHours(record.checkIn.time, record.checkOut.time)
+              : (current.isSame(today, 'day') ? getCurrentWorkHours(record) : (record.workHours || 0));
+            dayWorkHours = hours;
+            totalHours += hours;
+          } else {
+            dayStatus = 'weekly-off';
+          }
+        } else if (leaveData) {
+          if (leaveData.duration === 'half') {
+            onLeave += 0.5;
+            halfDay++;
+            dayStatus = 'half-day';
+            notes = `${leaveData.type || 'Leave'} (Half Day)`;
+            if (record?.checkIn?.time) {
+              const hours = record.checkOut?.time
+                ? computeWorkHours(record.checkIn.time, record.checkOut.time)
+                : (current.isSame(today, 'day') ? getCurrentWorkHours(record) : (record.workHours || 0));
+              dayWorkHours = hours;
+              totalHours += hours;
+            }
+          } else {
+            onLeave += 1;
+            dayStatus = 'on-leave';
+            notes = `${leaveData.type || 'Leave'}`;
+          }
+        } else if (record && record.checkIn?.time) {
+          if (record.status === 'half-day') {
+            halfDay++;
+            dayStatus = 'half-day';
+          } else {
+            present++;
+            dayStatus = 'present';
+          }
+
+          const hours = record.checkOut?.time
+            ? computeWorkHours(record.checkIn.time, record.checkOut.time)
+            : (current.isSame(today, 'day') ? getCurrentWorkHours(record) : (record.workHours || 0));
+          dayWorkHours = hours;
+          totalHours += hours;
+
+          if (record.isLate) {
+            lateCount++;
+            totalLateMins += Number(record.lateBy || 0);
+          }
+          if (record.isShortAttendance) {
+            shortCount++;
+            totalShortMins += Number(record.shortByMinutes || 0);
+          }
+        } else {
+          absent++;
+          dayStatus = 'absent';
+        }
+
+        // Calculate workable days (elapsed working days for employee)
+        if (!isBeforeJoining && !isWeekend && !isHoliday && !isComboOff && !isFuture) {
+          workingDays++;
+        }
+
+        if (shouldIncludeDateWise) {
+          dateWise.push({
+            date: current.toDate(),
+            dateStr,
+            formattedDate: current.format('DD MMM YYYY'),
+            dayName: current.format('ddd'),
+            status: dayStatus,
+            checkIn: checkInTime,
+            checkInIso: record?.checkIn?.time || null,
+            checkOut: checkOutTime,
+            checkOutIso: record?.checkOut?.time || null,
+            workHours: Number(dayWorkHours.toFixed(2)),
+            isLate,
+            lateBy,
+            isShortAttendance: isShort,
+            shortByMinutes: shortBy,
+            holidayName: holiday?.name || null,
+            leaveType: leaveData?.type || null,
+            notes,
+          });
+        }
+
+        current.add(1, 'day');
+      }
+
+      // Calculate attendance percentage
+      const effectiveWorkingDays = workingDays > 0 ? workingDays : (present + absent + onLeave);
+      const attPct = effectiveWorkingDays > 0
+        ? (((present + halfDay * 0.5) / effectiveWorkingDays) * 100).toFixed(1)
+        : '0.0';
+
+      const employeeStats = {
+        totalDays: startDate.clone().endOf('month').isSameOrBefore(endDate, 'day') ? startDate.daysInMonth() : endDate.diff(startDate, 'days') + 1,
+        workingDays,
+        present,
+        absent,
+        halfDay,
+        onLeave: Number(onLeave.toFixed(1)),
+        weeklyOff,
+        publicHoliday,
+        comboOff,
+        nonWorkingDay: weeklyOff + publicHoliday + comboOff,
+        lateCount,
+        totalLateMins,
+        shortCount,
+        totalShortMins,
+        totalWorkHours: Number(totalHours.toFixed(2)),
+        attendancePercentage: attPct,
+      };
+
+      grandPresent += present;
+      grandAbsent += absent;
+      grandHalfDay += halfDay;
+      grandOnLeave += onLeave;
+      grandWeeklyOff += weeklyOff;
+      grandPublicHoliday += publicHoliday;
+      grandComboOff += comboOff;
+      grandLateCount += lateCount;
+      grandWorkHours += totalHours;
+      grandWorkingDays += workingDays;
+
+      const employeeItem = {
+        employee: {
+          id: emp._id,
+          _id: emp._id,
+          employeeId: emp.employeeId,
+          name: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.fullName || '—',
+          email: emp.email,
+          department: emp.department?.name || 'N/A',
+          departmentId: emp.department?._id || emp.department || null,
+          designation: emp.designation || 'N/A',
+          weekendType: emp.weekendType || 'sunday',
+          dateOfJoining: emp.dateOfJoining || null,
+        },
+        stats: employeeStats,
+      };
+
+      if (shouldIncludeDateWise) {
+        employeeItem.dateWise = dateWise;
+      }
+
+      report.push(employeeItem);
+    }
+
+    const n = employees.length || 1;
+    const avgAttPct = report.length > 0
+      ? (report.reduce((sum, r) => sum + parseFloat(r.stats.attendancePercentage || 0), 0) / report.length).toFixed(1)
+      : '0.0';
+
+    const summary = {
+      totalEmployees: employees.length,
+      workingDays: Math.round(grandWorkingDays / n),
+      present: grandPresent,
+      absent: grandAbsent,
+      halfDay: grandHalfDay,
+      onLeave: Number(grandOnLeave.toFixed(1)),
+      weeklyOff: grandWeeklyOff,
+      publicHoliday: grandPublicHoliday,
+      comboOff: grandComboOff,
+      nonWorkingDay: grandWeeklyOff + grandPublicHoliday + grandComboOff,
+      lateCount: grandLateCount,
+      totalWorkHours: Number(grandWorkHours.toFixed(2)),
+      avgAttendancePercentage: avgAttPct,
+    };
+
     res.status(200).json({
       success: true,
-      month: currentMonth,
-      year: currentYear,
+      month: selectedMonth,
+      year: selectedYear,
+      startDate: startDate.format('YYYY-MM-DD'),
+      endDate: endDate.format('YYYY-MM-DD'),
       count: report.length,
+      summary,
       report,
     });
   } catch (error) {
+    console.error('getAttendanceReport error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1800,8 +2149,8 @@ exports.getAttendanceStatus = async (req, res) => {
     // 4. Leave
     const leave = await Leave.findOne({
       employee: req.user.id,
-      fromDate: { $lte: today },
-      toDate: { $gte: today },
+      startDate: { $lte: today },
+      endDate: { $gte: today },
       status: 'approved',
     }).lean();
 
@@ -1838,33 +2187,10 @@ exports.getEmployeeAttendance = async (req, res) => {
 
     const weekendType = user.weekendType || 'sunday';
 
-    // ── DOJ-safe effective tracking start ─────────────────────────────
-    const dojFromProfile = user.dateOfJoining
+    // ── DOJ-safe logic ────────────────────────────────────────────────
+    const doj = user.dateOfJoining
       ? moment(user.dateOfJoining).tz('Asia/Kolkata').startOf('day')
-      : null;
-
-    const firstRealPunch = await Attendance.findOne({
-      employee: employeeId,
-      'checkIn.time': { $ne: null },
-    })
-      .sort({ date: 1 })
-      .select('date')
-      .lean();
-
-    const firstPunchMoment = firstRealPunch
-      ? moment(firstRealPunch.date).tz('Asia/Kolkata').startOf('day')
-      : null;
-
-    let doj;
-    if (dojFromProfile && firstPunchMoment) {
-      doj = moment.max(dojFromProfile, firstPunchMoment);
-    } else if (dojFromProfile) {
-      doj = dojFromProfile;
-    } else if (firstPunchMoment) {
-      doj = firstPunchMoment;
-    } else {
-      doj = moment.tz('Asia/Kolkata').startOf('day');
-    }
+      : (user.createdAt ? moment(user.createdAt).tz('Asia/Kolkata').startOf('day') : moment(0));
 
     let start, end;
     if (startDate && endDate) {
@@ -1933,8 +2259,10 @@ exports.getEmployeeAttendance = async (req, res) => {
       }).lean(),
       Leave.find({
         employee: employeeId,
-        fromDate: { $lte: endUTC },
-        toDate: { $gte: startUTC },
+        $or: [
+          { startDate: { $lte: endUTC }, endDate: { $gte: startUTC } },
+          { fromDate: { $lte: endUTC }, toDate: { $gte: startUTC } },
+        ],
         status: 'approved',
       }).lean(),
     ]);
@@ -1960,8 +2288,11 @@ exports.getEmployeeAttendance = async (req, res) => {
 
     const leaveMap = new Map();
     leaves.forEach((l) => {
-      let d = moment(l.fromDate).tz('Asia/Kolkata').startOf('day');
-      const last = moment(l.toDate).tz('Asia/Kolkata').startOf('day');
+      const sDate = l.startDate || l.fromDate;
+      const eDate = l.endDate || l.toDate;
+      if (!sDate || !eDate) return;
+      let d = moment(sDate).tz('Asia/Kolkata').startOf('day');
+      const last = moment(eDate).tz('Asia/Kolkata').startOf('day');
       while (d.isSameOrBefore(last, 'day')) {
         leaveMap.set(d.format('YYYY-MM-DD'), l);
         d.add(1, 'day');
@@ -2171,13 +2502,19 @@ exports.exportAttendance = async (req, res) => {
 exports.getTodayAllEmployeesAttendance = async (req, res) => {
   try {
     const today = getISTMidnight();
+    const todayStart = moment().tz('Asia/Kolkata').startOf('day').toDate();
+    const todayEnd = moment().tz('Asia/Kolkata').endOf('day').toDate();
     const { department } = req.query;
 
     const employeeQuery = {
       isActive: true,
       role: { $in: NON_ADMIN_ROLES }
     };
-    if (department) employeeQuery.department = department;
+    if (req.user && req.user.role === 'manager' && req.user.department) {
+      employeeQuery.department = req.user.department;
+    } else if (department) {
+      employeeQuery.department = department;
+    }
 
     const employees = await User.find(employeeQuery)
       .select('firstName lastName employeeId email department role weekendType')
@@ -2196,7 +2533,7 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
 
     // Holiday — DO NOT early-return; use it as context
     const holiday = await Holiday.findOne({
-      date: { $gte: today, $lt: new Date(today.getTime() + 86400000) },
+      date: { $gte: todayStart, $lte: todayEnd },
       isActive: true,
     }).lean();
 
@@ -2204,20 +2541,22 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
 
     const [attendanceRecords, leaves, comboOffs] = await Promise.all([
       Attendance.find({
-        date: today,
+        date: { $gte: todayStart, $lte: todayEnd },
         employee: { $in: employeeIds },
       }).lean(),
 
       Leave.find({
         employee: { $in: employeeIds },
-        fromDate: { $lte: today },
-        toDate: { $gte: today },
+        $or: [
+          { startDate: { $lte: todayEnd }, endDate: { $gte: todayStart } },
+          { fromDate: { $lte: todayEnd }, toDate: { $gte: todayStart } },
+        ],
         status: 'approved',
       }).lean(),
 
       ComboOff.find({
         employee: { $in: employeeIds },
-        date: today,
+        date: { $gte: todayStart, $lte: todayEnd },
         status: { $in: ['approved', 'used', 'earned'] },
       }).lean(),
     ]);
@@ -2387,11 +2726,18 @@ exports.getAllEmployeesAttendance = async (req, res) => {
       targetDate = getISTMidnight();
     }
 
+    const startOfDay = moment(targetDate).tz('Asia/Kolkata').startOf('day').toDate();
+    const endOfDay = moment(targetDate).tz('Asia/Kolkata').endOf('day').toDate();
+
     const employeeQuery = {
       isActive: true,
       role: { $in: NON_ADMIN_ROLES }
     };
-    if (department) employeeQuery.department = department;
+    if (req.user && req.user.role === 'manager' && req.user.department) {
+      employeeQuery.department = req.user.department;
+    } else if (department) {
+      employeeQuery.department = department;
+    }
 
     const employees = await User.find(employeeQuery)
       .select('firstName lastName employeeId email department role weekendType')
@@ -2412,26 +2758,28 @@ exports.getAllEmployeesAttendance = async (req, res) => {
 
     // Holiday — no early return, treat as context
     const holiday = await Holiday.findOne({
-      date: { $gte: targetDate, $lt: new Date(targetDate.getTime() + 86400000) },
+      date: { $gte: startOfDay, $lte: endOfDay },
       isActive: true,
     }).lean();
 
     const [attendanceRecords, leaves, comboOffs] = await Promise.all([
       Attendance.find({
-        date: targetDate,
+        date: { $gte: startOfDay, $lte: endOfDay },
         employee: { $in: employeeIds },
       }).lean(),
 
       Leave.find({
         employee: { $in: employeeIds },
-        fromDate: { $lte: targetDate },
-        toDate: { $gte: targetDate },
+        $or: [
+          { startDate: { $lte: endOfDay }, endDate: { $gte: startOfDay } },
+          { fromDate: { $lte: endOfDay }, toDate: { $gte: startOfDay } },
+        ],
         status: 'approved',
       }).lean(),
 
       ComboOff.find({
         employee: { $in: employeeIds },
-        date: targetDate,
+        date: { $gte: startOfDay, $lte: endOfDay },
         status: { $in: ['approved', 'used', 'earned'] },
       }).lean(),
     ]);
@@ -2817,7 +3165,14 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
       isActive: true,
       role: { $nin: ["admin", "superadmin"] },
     };
-    if (department) employeeQuery.department = department;
+    if (req.user && req.user.role === "manager" && req.user.department) {
+      employeeQuery.department = req.user.department;
+    } else if (department) {
+      employeeQuery.department = department;
+    }
+    if (req.query.employeeId) {
+      employeeQuery._id = req.query.employeeId;
+    }
 
     const employees = await User.find(employeeQuery)
       .select(
@@ -2846,8 +3201,10 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
         status: { $in: ["approved", "earned", "used"] },
       }).lean(),
       Leave.find({
-        fromDate: { $lte: endDate.toDate() },
-        toDate: { $gte: startDate.toDate() },
+        $or: [
+          { startDate: { $lte: endDate.toDate() }, endDate: { $gte: startDate.toDate() } },
+          { fromDate: { $lte: endDate.toDate() }, toDate: { $gte: startDate.toDate() } },
+        ],
         status: "approved",
       }).lean(),
     ]);
@@ -2867,8 +3224,11 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
 
     const leaveMap = new Map();
     leaves.forEach((leave) => {
-      let current = moment(leave.fromDate).tz(TIMEZONE).startOf("day");
-      const end = moment(leave.toDate).tz(TIMEZONE).startOf("day");
+      const sDate = leave.startDate || leave.fromDate;
+      const eDate = leave.endDate || leave.toDate;
+      if (!sDate || !eDate) return;
+      let current = moment(sDate).tz(TIMEZONE).startOf("day");
+      const end = moment(eDate).tz(TIMEZONE).startOf("day");
       while (current.isSameOrBefore(end, "day")) {
         const key = leave.employee.toString() + "-" + current.format("YYYY-MM-DD");
         leaveMap.set(key, {
@@ -3108,7 +3468,10 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     // Freeze title + header rows
     worksheet.views = [{ state: "frozen", ySplit: 2 }];
     // ── Output ──────────────────────────────────────────────────────────
-    const fileName = `Attendance_Report_${selectedMonth}_${selectedYear}.${format === "csv" ? "csv" : "xlsx"
+    const empSuffix = req.query.employeeId && employees.length === 1
+      ? `_${employees[0].employeeId || employees[0].firstName}`
+      : "";
+    const fileName = `Attendance_Report${empSuffix}_${selectedMonth}_${selectedYear}.${format === "csv" ? "csv" : "xlsx"
       }`;
 
     res.setHeader(
@@ -3234,8 +3597,8 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
 
       Leave.find({
         employee: employee._id,
-        fromDate: { $lte: rangeEnd.toDate() },
-        toDate: { $gte: rangeStart.toDate() },
+        startDate: { $lte: rangeEnd.toDate() },
+        endDate: { $gte: rangeStart.toDate() },
         status: 'approved',
       }).lean(),
     ]);
@@ -3251,8 +3614,8 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
 
     const leaveMap = new Map();
     leaves.forEach((leave) => {
-      let cur = moment(leave.fromDate).tz(TIMEZONE).startOf('day');
-      const end = moment(leave.toDate).tz(TIMEZONE).startOf('day');
+      let cur = moment(leave.startDate).tz(TIMEZONE).startOf('day');
+      const end = moment(leave.endDate).tz(TIMEZONE).startOf('day');
       while (cur.isSameOrBefore(end, 'day')) {
         leaveMap.set(cur.format('YYYY-MM-DD'), {
           type: leave.type || leave.leaveType,
@@ -3710,6 +4073,315 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
     res.end();
   } catch (error) {
     console.error('Single employee export error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// REGULARIZATION CONTROLLERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+// @desc    Request attendance regularization
+// @route   POST /api/attendance/regularization
+// @access  Private (Employee)
+exports.requestRegularization = async (req, res) => {
+  try {
+    const { date, requestedCheckIn, requestedCheckOut, reason } = req.body;
+    if (!date || !requestedCheckIn || !reason) {
+      return res.status(400).json({
+        success: false,
+        message: 'Date, requested check-in time, and reason are required',
+      });
+    }
+
+    const regDate = moment.tz(date, 'Asia/Kolkata').startOf('day');
+    const today = moment.tz('Asia/Kolkata').startOf('day');
+
+    if (regDate.isAfter(today, 'day')) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot request regularization for a future date',
+      });
+    }
+
+    // Check if pending regularization exists for this date
+    const existing = await AttendanceRegularization.findOne({
+      employee: req.user.id,
+      date: regDate.toDate(),
+      status: 'pending',
+    });
+
+    if (existing) {
+      return res.status(400).json({
+        success: false,
+        message: 'A pending regularization request already exists for this date',
+      });
+    }
+
+    // Parse checkIn and checkOut
+    let checkInDate = new Date(requestedCheckIn);
+    if (isNaN(checkInDate.getTime())) {
+      const match = requestedCheckIn.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+      if (match) {
+        let hrs = parseInt(match[1], 10);
+        const mins = parseInt(match[2], 10);
+        const ampm = match[3] ? match[3].toUpperCase() : null;
+        if (ampm === 'PM' && hrs < 12) hrs += 12;
+        if (ampm === 'AM' && hrs === 12) hrs = 0;
+        checkInDate = regDate.clone().hour(hrs).minute(mins).second(0).toDate();
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid check-in time format',
+        });
+      }
+    }
+
+    let checkOutDate = null;
+    if (requestedCheckOut) {
+      checkOutDate = new Date(requestedCheckOut);
+      if (isNaN(checkOutDate.getTime())) {
+        const match = requestedCheckOut.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+        if (match) {
+          let hrs = parseInt(match[1], 10);
+          const mins = parseInt(match[2], 10);
+          const ampm = match[3] ? match[3].toUpperCase() : null;
+          if (ampm === 'PM' && hrs < 12) hrs += 12;
+          if (ampm === 'AM' && hrs === 12) hrs = 0;
+          checkOutDate = regDate.clone().hour(hrs).minute(mins).second(0).toDate();
+        }
+      }
+      if (checkOutDate && checkOutDate <= checkInDate) {
+        return res.status(400).json({
+          success: false,
+          message: 'Check-out time must be after check-in time',
+        });
+      }
+    }
+
+    const regularization = await AttendanceRegularization.create({
+      employee: req.user.id,
+      date: regDate.toDate(),
+      requestedCheckIn: checkInDate,
+      requestedCheckOut: checkOutDate,
+      reason: reason.trim(),
+      status: 'pending',
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Attendance regularization request submitted successfully',
+      regularization,
+    });
+  } catch (error) {
+    console.error('requestRegularization error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Get logged in user's regularization requests
+// @route   GET /api/attendance/regularization/my
+// @access  Private (Employee)
+exports.getMyRegularizations = async (req, res) => {
+  try {
+    const { status, month, year } = req.query;
+    const query = { employee: req.user.id };
+    if (status) query.status = status;
+
+    if (month && year) {
+      const start = moment.tz({ year: +year, month: +month - 1, day: 1 }, 'Asia/Kolkata').startOf('day').toDate();
+      const end = moment(start).endOf('month').toDate();
+      query.date = { $gte: start, $lte: end };
+    }
+
+    const regularizations = await AttendanceRegularization.find(query)
+      .populate('reviewedBy', 'firstName lastName email')
+      .sort({ date: -1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: regularizations.length,
+      regularizations,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Get all regularization requests (Manager / HR / Admin)
+// @route   GET /api/attendance/regularization/all
+// @access  Private (Manager, HR, Admin, Superadmin)
+exports.getAllRegularizations = async (req, res) => {
+  try {
+    const { status, department, employeeId, month, year } = req.query;
+    const userQuery = { isActive: true };
+
+    if (req.user.role === 'manager' && req.user.department) {
+      userQuery.department = req.user.department;
+    } else if (department) {
+      userQuery.department = department;
+    }
+    if (employeeId) userQuery._id = employeeId;
+
+    const targetUsers = await User.find(userQuery).select('_id').lean();
+    const userIds = targetUsers.map((u) => u._id);
+
+    const query = { employee: { $in: userIds } };
+    if (status) query.status = status;
+
+    if (month && year) {
+      const start = moment.tz({ year: +year, month: +month - 1, day: 1 }, 'Asia/Kolkata').startOf('day').toDate();
+      const end = moment(start).endOf('month').toDate();
+      query.date = { $gte: start, $lte: end };
+    }
+
+    const regularizations = await AttendanceRegularization.find(query)
+      .populate('employee', 'firstName lastName employeeId email department designation')
+      .populate('reviewedBy', 'firstName lastName email')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: regularizations.length,
+      regularizations,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Review (approve/reject) regularization request
+// @route   PUT /api/attendance/regularization/:id/status
+// @access  Private (Manager, HR, Admin, Superadmin)
+exports.reviewRegularization = async (req, res) => {
+  try {
+    const { status, reviewRemarks } = req.body;
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Status must be either "approved" or "rejected"',
+      });
+    }
+
+    const regularization = await AttendanceRegularization.findById(req.params.id)
+      .populate('employee', 'firstName lastName email department role');
+
+    if (!regularization) {
+      return res.status(404).json({ success: false, message: 'Regularization request not found' });
+    }
+
+    if (regularization.status !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        message: `This regularization request has already been ${regularization.status}`,
+      });
+    }
+
+    // Role check: manager can only review employees in their department
+    if (req.user.role === 'manager' && req.user.department) {
+      const empDept = regularization.employee?.department?.toString();
+      if (empDept !== req.user.department.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: 'Not authorized to review requests outside your department',
+        });
+      }
+    }
+
+    regularization.status = status;
+    regularization.reviewedBy = req.user.id;
+    regularization.reviewedAt = new Date();
+    regularization.reviewRemarks = reviewRemarks || null;
+
+    if (status === 'approved') {
+      const regDate = moment(regularization.date).tz(TIMEZONE).startOf('day');
+      const startOfDay = regDate.toDate();
+      const endOfDay = regDate.clone().endOf('day').toDate();
+
+      let attendance = await Attendance.findOne({
+        employee: regularization.employee._id,
+        date: { $gte: startOfDay, $lte: endOfDay },
+      });
+
+      if (!attendance) {
+        attendance = new Attendance({
+          employee: regularization.employee._id,
+          date: startOfDay,
+        });
+      }
+
+      // Compute work hours
+      let workHours = 8.0;
+      if (regularization.requestedCheckIn && regularization.requestedCheckOut) {
+        workHours = computeWorkHours(
+          regularization.requestedCheckIn,
+          regularization.requestedCheckOut
+        );
+      }
+
+      attendance.checkIn = {
+        time: regularization.requestedCheckIn,
+        punchedFrom: 'desktop',
+        verificationMethod: 'MANUAL',
+        isGpsBypassed: true,
+        bypassReason: `Regularized: ${regularization.reason}`,
+      };
+
+      if (regularization.requestedCheckOut) {
+        attendance.checkOut = {
+          time: regularization.requestedCheckOut,
+          punchedFrom: 'desktop',
+          verificationMethod: 'MANUAL',
+          isGpsBypassed: true,
+          bypassReason: `Regularized: ${regularization.reason}`,
+        };
+      }
+
+      attendance.workHours = workHours;
+      attendance.status = workHours >= 4.0 ? (workHours >= 7.0 ? 'present' : 'half-day') : 'present';
+      attendance.isLate = false;
+      attendance.lateBy = 0;
+      attendance.isShortAttendance = false;
+      attendance.remarks = `Regularized by ${req.user.firstName || 'Manager'}: ${regularization.reason}`;
+      attendance.approvedBy = req.user.id;
+
+      await attendance.save();
+      regularization.attendance = attendance._id;
+    }
+
+    await regularization.save();
+
+    // Fire FCM notification to employee
+    try {
+      const formattedDate = moment(regularization.date).tz('Asia/Kolkata').format('DD MMM YYYY');
+      const actionTitle = status === 'approved' ? '✅ Regularization Approved' : '❌ Regularization Rejected';
+      const actionBody = status === 'approved'
+        ? `Your attendance regularization for ${formattedDate} has been approved.`
+        : `Your regularization request for ${formattedDate} was rejected.${reviewRemarks ? ` Reason: ${reviewRemarks}` : ''}`;
+
+      await sendNotification(regularization.employee._id, {
+        title: actionTitle,
+        body: actionBody,
+        type: 'attendance',
+        data: {
+          regularizationId: regularization._id.toString(),
+          status,
+          date: formattedDate,
+        },
+      });
+    } catch (notifErr) {
+      console.warn('Regularization notification error:', notifErr.message);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Regularization request ${status} successfully`,
+      regularization,
+    });
+  } catch (error) {
+    console.error('reviewRegularization error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };

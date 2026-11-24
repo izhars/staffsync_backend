@@ -40,18 +40,26 @@ const applyCommonFilters = (filter, query) => {
 };
 
 /**
- * Emit an event on the /notifications namespace.
+ * Emit an event on the /notifications namespace safely.
  */
 const emitToUser = (req, userId, event, payload) => {
-  if (!req.io || !userId) return;
-  const ns = req.io.of ? req.io.of(NOTIF_NS) : req.io;
-  ns.to(`user:${userId.toString()}`).emit(event, payload);
+  try {
+    if (!req.io || !userId) return;
+    const ns = req.io.of ? req.io.of(NOTIF_NS) : req.io;
+    ns.to(`user:${userId.toString()}`).emit(event, payload);
+  } catch (err) {
+    console.warn('[notificationController] emitToUser failed:', err.message);
+  }
 };
 
 const emitToRoom = (req, room, event, payload) => {
-  if (!req.io) return;
-  const ns = req.io.of ? req.io.of(NOTIF_NS) : req.io;
-  ns.to(room).emit(event, payload);
+  try {
+    if (!req.io) return;
+    const ns = req.io.of ? req.io.of(NOTIF_NS) : req.io;
+    ns.to(room).emit(event, payload);
+  } catch (err) {
+    console.warn('[notificationController] emitToRoom failed:', err.message);
+  }
 };
 
 /* ──────────────────────────────────────────────

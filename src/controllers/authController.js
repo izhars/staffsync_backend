@@ -344,6 +344,7 @@ exports.login = asyncHandler(async (req, res) => {
   const loginId = identifier || email || employeeId;
 
   if (!loginId || !password) {
+    console.warn('[LOGIN] ❌ Missing credentials', { loginId, hasPassword: !!password });
     throw new AppError('Please provide your email/employee ID and password', 400, {
       code: 'MISSING_CREDENTIALS',
     });
@@ -351,6 +352,7 @@ exports.login = asyncHandler(async (req, res) => {
 
   // Single-device mode REQUIRES a deviceId so we can bind the account.
   if (IS_SINGLE_DEVICE && !deviceId) {
+    console.warn('[LOGIN] ❌ Missing deviceId (single-device mode)', { loginId });
     throw new AppError(
       'deviceId is required to log in. Please update your app and try again.',
       400,
@@ -361,37 +363,44 @@ exports.login = asyncHandler(async (req, res) => {
   const { user, error } = await User.findForLogin(loginId);
 
   if (error === 'ADMIN_MUST_USE_EMAIL') {
+    console.warn('[LOGIN] ❌ Admin must use email', { loginId });
     throw new AppError('Admins must log in using their email address.', 401, {
       code: 'ADMIN_MUST_USE_EMAIL',
     });
   }
 
   if (error === 'EMPLOYEE_MUST_USE_EMPLOYEE_ID') {
+    console.warn('[LOGIN] ❌ Employee must use employee ID', { loginId });
     throw new AppError('Employees must log in using their Employee ID.', 401, {
       code: 'EMPLOYEE_MUST_USE_EMPLOYEE_ID',
     });
   }
 
   if (!user) {
+    console.warn('[LOGIN] ❌ User not found', { loginId });
     throw new AppError('Invalid credentials', 401, {
       code: 'INVALID_CREDENTIALS',
     });
   }
 
+  // ── LOG: password check ───────────────────────────────────────
   const passwordMatch = await user.matchPassword(password);
   if (!passwordMatch) {
+    console.warn('[LOGIN] ❌ Invalid password', { userId: String(user._id) });
     throw new AppError('Invalid credentials', 401, {
       code: 'INVALID_CREDENTIALS',
     });
   }
 
   if (!user.isActive) {
+    console.warn('[LOGIN] ❌ Account deactivated', { userId: String(user._id) });
     throw new AppError('Account is deactivated. Please contact HR.', 403, {
       code: 'ACCOUNT_DEACTIVATED',
     });
   }
 
   if (!user.isVerified) {
+    console.warn('[LOGIN] ❌ Account not verified', { userId: String(user._id) });
     throw new AppError(
       'Account is not verified. Please verify your account before logging in.',
       403,
@@ -399,7 +408,7 @@ exports.login = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── 2FA CHECK (per-user) ────────────────────────────────────────────
+  // ── 2FA CHECK (per-user) ────────────────────────────────────────
   const NotificationPreference = require('../models/NotificationPreference');
   const { issueOtp, consumeOtp, OTP_TTL_MS } = require('../services/otpService');
 
@@ -434,6 +443,11 @@ exports.login = asyncHandler(async (req, res) => {
   // If the account already has a bound device, ONLY that device
   // may log in. HR must call resetDevice to clear the binding.
   if (IS_SINGLE_DEVICE && user.deviceId && user.deviceId !== deviceId) {
+    console.warn('[LOGIN] ❌ Device mismatch', {
+      userId: String(user._id),
+      boundDeviceId: user.deviceId,
+      attemptedDeviceId: deviceId,
+    });
     throw new AppError(
       'This account is bound to another device. Please contact HR to reset your device.',
       403,
@@ -442,7 +456,9 @@ exports.login = asyncHandler(async (req, res) => {
   }
 
   // ── Session management ────────────────────────────────────────
-  const sessionId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
   const now = new Date();
   const platform = detectPlatform(req.body, req.headers['user-agent'] || '');
   const deviceLabel = (req.body.deviceLabel || '').toString().slice(0, 120) || null;
@@ -461,6 +477,7 @@ exports.login = asyncHandler(async (req, res) => {
   // Revoke any surplus sessions so we stay within the limit.
   if (activeSessions.length >= MAX_SESSIONS) {
     const toRevoke = activeSessions.slice(MAX_SESSIONS - 1);
+
     for (const s of toRevoke) {
       s.revokedAt = now;
       s.revokedReason = IS_SINGLE_DEVICE ? 'replaced' : 'replaced';
@@ -527,6 +544,7 @@ exports.login = asyncHandler(async (req, res) => {
   }
 
   if (req.io && isReplacingSession) {
+
     req.io.to(`session:${previousSessionId}`).emit('force-logout', {
       reason: 'Logged in from another device',
       code: 'SESSION_REPLACED',

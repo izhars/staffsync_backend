@@ -35,13 +35,19 @@ const paginate = async (Model, query, options = {}) => {
 // ---------- CATEGORY CRUD ----------
 exports.getAllCategories = async (req, res, next) => {
   try {
+    const { includeInactive } = req.query;
     const categories = await FAQCategory.find().sort({ order: 1 });
 
     const populated = await Promise.all(
       categories.map(async (cat) => {
-        const faqs = await FAQ.find({ category: cat._id, isActive: true })
+        const faqFilter = { category: cat._id };
+        if (includeInactive !== 'true') {
+          faqFilter.isActive = true;
+        }
+
+        const faqs = await FAQ.find(faqFilter)
           .sort({ order: 1 })
-          .select('question answer tags order language _id');
+          .select('question answer tags order language isActive _id');
 
         return {
           _id: cat._id,
@@ -54,10 +60,12 @@ exports.getAllCategories = async (req, res, next) => {
       })
     );
 
-    // 🔥 Only keep categories that actually have FAQs
-    const filtered = populated.filter(cat => cat.faqs.length > 0);
+    // Only filter out empty categories for public requests; admin with includeInactive=true sees all
+    const result = includeInactive === 'true'
+      ? populated
+      : populated.filter(cat => cat.faqs.length > 0);
 
-    res.json(filtered);
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -175,12 +183,18 @@ exports.updateFaq = async (req, res, next) => {
 exports.deleteFaq = async (req, res, next) => {
   try {
     const { faqId } = req.params;
+    const { permanent } = req.query;
 
-    const faq = await FAQ.findByIdAndUpdate(
-      faqId,
-      { isActive: false },
-      { new: true }
-    );
+    let faq;
+    if (permanent === 'true') {
+      faq = await FAQ.findByIdAndDelete(faqId);
+    } else {
+      faq = await FAQ.findByIdAndUpdate(
+        faqId,
+        { isActive: false },
+        { new: true }
+      );
+    }
 
     if (!faq) return next(new AppError('FAQ not found', 404));
 

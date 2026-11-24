@@ -48,6 +48,7 @@ const punchSubSchema = new mongoose.Schema(
         'BYPASS_NO_GPS_PRIVILEGED',
         'FACE_GPS',
         'FACE_ONLY',
+        'MANUAL',
       ],
       default: 'GPS',
     },

@@ -4,22 +4,17 @@ const Message = require('../models/Message');
 const User = require('../models/User');
 const Conversation = require('../models/Conversation');
 const { uploadBase64ToCloudinary } = require('../middleware/upload');
-
-// Connection tracking for debugging
-const connectionLogs = new Map(); // socketId → connection info
-const userConnectionHistory = new Map(); // userId → [connectionHistory]
-
-// Maps for active users and typing states
-const activeUsers = new Map(); // userId → Set(socketIds)
-const socketToUser = new Map(); // socketId → userId
-const typingUsers = new Map(); // socketId → { target, type, timeout }
-const onlineUsers = new Map(); // userId → userInfo
+const connectionLogs = new Map(); 
+const userConnectionHistory = new Map();
+const activeUsers = new Map(); 
+const socketToUser = new Map();
+const typingUsers = new Map();
+const onlineUsers = new Map();
 let ioInstance = null;
 
 const initChat = (io) => {
     ioInstance = io;
 
-    // Connection monitoring middleware
     io.use((socket, next) => {
         const connectionId = Date.now();
         connectionLogs.set(socket.id, {
@@ -37,17 +32,9 @@ const initChat = (io) => {
             user: null,
             events: []
         });
-
-        console.log(`🔌 New chat socket connection attempt: ${socket.id}`, {
-            connectionId,
-            origin: socket.handshake.headers.origin,
-            userAgent: socket.handshake.headers['user-agent']
-        });
-
         next();
     });
 
-    // Authentication middleware
     io.use(async (socket, next) => {
         const token = socket.handshake.auth?.token ||
             socket.handshake.headers?.authorization?.replace('Bearer ', '');
@@ -132,13 +119,6 @@ const initChat = (io) => {
             fullName
         });
 
-        console.log(`✅ User connected: ${fullName} (${role})`, {
-            socketId: socket.id,
-            userId,
-            email,
-            connectionsCount: io.engine.clientsCount
-        });
-
         // Store connection history
         if (!userConnectionHistory.has(userId)) {
             userConnectionHistory.set(userId, []);
@@ -157,6 +137,7 @@ const initChat = (io) => {
         }
         activeUsers.get(userId).add(socket.id);
         socketToUser.set(socket.id, userId);
+        deliverPendingMessages(userId, io);
 
         // Update user's online status in database.
         // `socketIds` uses a subdocument shape ({ socketId, connectedAt, ... }),
@@ -202,7 +183,6 @@ const initChat = (io) => {
         // ==================== DEBUG EVENTS ====================
 
         socket.on('debug-ping', (data) => {
-            console.log(`🔔 Debug ping from ${fullName}:`, data);
             socket.emit('debug-pong', {
                 timestamp: Date.now(),
                 socketId: socket.id,
@@ -224,12 +204,25 @@ const initChat = (io) => {
             });
         });
 
+        // Project Chat Room Handlers
+        socket.on('join_project', (projectId) => {
+            if (projectId) {
+                socket.join(`project_${projectId}`);
+                console.log(`User ${userId} joined room project_${projectId}`);
+            }
+        });
+
+        socket.on('leave_project', (projectId) => {
+            if (projectId) {
+                socket.leave(`project_${projectId}`);
+                console.log(`User ${userId} left room project_${projectId}`);
+            }
+        });
+
         // Add this socket event handler in your Socket.IO server:
         socket.on('load-messages', async (data) => {
             const { conversationId, page = 1, limit = 50 } = data;
             const userId = socket.user.id;
-
-            console.log(`📨 Loading messages for conversation: ${conversationId} for user ${userId}`);
 
             try {
                 // Verify user is part of conversation
@@ -252,8 +245,6 @@ const initChat = (io) => {
                     .skip((page - 1) * limit)
                     .limit(limit)
                     .lean();
-
-                console.log(`✅ Found ${messages.length} messages for conversation ${conversationId}`);
 
                 // Format messages
                 const formattedMessages = messages.map(msg => formatMessage(msg));
@@ -387,8 +378,6 @@ const initChat = (io) => {
                     'User is offline'
             };
 
-            console.log(`🔗 Connection test from ${fullName} to ${targetUserId}:`, response);
-
             socket.emit('test-connection-result', response);
 
             // If target is online, also notify them
@@ -449,14 +438,12 @@ const initChat = (io) => {
                         filename: attachment.filename || attachment.fileName || `file_${Date.now()}`,
                         mimeType: attachment.mimeType || 'application/octet-stream'
                     };
-                    console.log('📎 Using pre-uploaded attachment:', attachmentData.url);
                 }
                 // ============================================================
                 // Case 2: Base64 image needs uploading (legacy fallback)
                 // ============================================================
                 else if (attachment && attachment.type === 'image' && attachment.base64) {
                     try {
-                        console.log(`📤 ${fullName} uploading image for ${toUserId}`);
                         const uploadResult = await uploadBase64ToCloudinary(attachment.base64, {
                             folder: 'chat_images',
                             resource_type: 'image'
@@ -506,7 +493,6 @@ const initChat = (io) => {
                     });
                     await conversation.save();
 
-                    console.log(`💬 New conversation created between ${sender.id} and ${toUserId}`);
 
                     // Notify both users about new conversation
                     io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('new-conversation', {
@@ -560,12 +546,17 @@ const initChat = (io) => {
                 conversation.updatedAt = new Date();
                 await conversation.save();
 
-                // Format message for sending
-                const formattedMessage = formatMessage(message, sender);
-
                 // Check if recipient is online
                 const recipientSockets = activeUsers.get(toUserId);
                 const isRecipientOnline = recipientSockets?.size > 0;
+
+                // Mark delivered BEFORE formatting
+                if (isRecipientOnline) {
+                    message.deliveredAt = new Date();
+                    await message.save();
+                }
+
+                const formattedMessage = formatMessage(message, sender);   // moved down
 
                 logEntry.events.push({
                     type: 'MESSAGE_PROCESSED',
@@ -581,11 +572,6 @@ const initChat = (io) => {
                     // Mark as delivered
                     message.deliveredAt = new Date();
                     await message.save();
-
-                    console.log(`📨 Message from ${fullName} to ${toUserId} (online)`, {
-                        messageId: message._id,
-                        recipientSockets: Array.from(recipientSockets)
-                    });
 
                     // Emit to recipient
                     recipientSockets.forEach(sid => {
@@ -605,7 +591,6 @@ const initChat = (io) => {
                         recipientOnline: true
                     });
                 } else {
-                    console.log(`📨 Message from ${fullName} to ${toUserId} (offline - queued)`);
                     socket.emit('message-queued', {
                         messageId: message._id.toString(),
                         conversationId: conversation._id.toString(),
@@ -620,6 +605,34 @@ const initChat = (io) => {
                     conversationId: conversation._id.toString(),
                     sentAt: new Date().toISOString()
                 });
+
+                // Dispatch push notification to recipient (respects NotificationPreference: messages category, push switch, quiet hours)
+                try {
+                    const notificationService = require('../firebase/notificationService');
+                    const senderDisplayName = fullName || sender.name || 'Someone';
+                    const previewText = text || (attachmentData
+                        ? (attachmentData.type === 'image' ? '📷 Photo' : '📎 Attachment')
+                        : 'New message');
+
+                    notificationService.sendFcmToUsers({
+                        userIds: [toUserId],
+                        title: `💬 ${senderDisplayName}`,
+                        body: previewText,
+                        type: 'message',
+                        data: {
+                            type: 'message',
+                            conversationId: conversation._id.toString(),
+                            messageId: message._id.toString(),
+                            senderId: String(sender.id),
+                            senderName: senderDisplayName,
+                            click_action: 'FLUTTER_NOTIFICATION_CLICK',
+                        },
+                    }).catch(pushErr => {
+                        console.warn('[chat/push] direct message push error:', pushErr.message);
+                    });
+                } catch (pushErr) {
+                    console.warn('[chat/push] direct message push dispatch failed:', pushErr.message);
+                }
 
                 // Update conversation list for both users
                 io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('conversation-updated', {
@@ -649,7 +662,6 @@ const initChat = (io) => {
         // ==================== TYPING INDICATORS ====================
 
         socket.on('typing-start', ({ toUserId, conversationId }) => {
-            console.log(`✍️  ${fullName} typing to ${toUserId}`);
 
             const receiverSockets = activeUsers.get(toUserId);
             if (receiverSockets?.size) {
@@ -680,7 +692,6 @@ const initChat = (io) => {
         });
 
         socket.on('typing-stop', ({ toUserId }) => {
-            console.log(`✍️  ${fullName} stopped typing to ${toUserId}`);
 
             const receiverSockets = activeUsers.get(toUserId);
             if (receiverSockets?.size) {
@@ -700,7 +711,6 @@ const initChat = (io) => {
         // ==================== CONNECTION MONITORING ====================
 
         socket.on('get-online-status', ({ userIds }) => {
-            console.log(`👤 User ${fullName} requesting online status for: ${userIds}`);
 
             const statuses = {};
             userIds.forEach(userId => {
@@ -714,7 +724,6 @@ const initChat = (io) => {
         });
 
         socket.on('update-presence', ({ status }) => {
-            console.log(`👤 ${fullName} presence updated: ${status}`);
 
             // Emit presence change to relevant users
             Conversation.find({
@@ -742,12 +751,10 @@ const initChat = (io) => {
 
         // Add this event for loading conversations
         socket.on('load-conversations', () => {
-            console.log(`📋 Loading conversations for ${fullName}`);
             loadUserConversations(userId, socket);
         });
 
         socket.on('mark-conversation-read', ({ conversationId }) => {
-            console.log(`📖 Marking conversation ${conversationId} as read by ${fullName}`);
 
             // Update conversation unread count
             Conversation.findByIdAndUpdate(conversationId, {
@@ -757,7 +764,6 @@ const initChat = (io) => {
 
         socket.on('mark-as-read', async ({ messageId }) => {
             try {
-                console.log(`👁 Marking message ${messageId} as read by ${fullName}`);
 
                 const message = await Message.findById(messageId);
                 if (!message) return;
@@ -955,6 +961,43 @@ const initChat = (io) => {
                     }
                 }
 
+                // Dispatch push notification to group members (except sender)
+                try {
+                    const recipientIds = group.participants
+                        .map(p => p.user?.toString())
+                        .filter(uid => uid && uid !== String(sender.id));
+
+                    if (recipientIds.length > 0) {
+                        const notificationService = require('../firebase/notificationService');
+                        const senderDisplayName = fullName || sender.name || 'Someone';
+                        const groupTitle = group.name ? `💬 ${group.name} (${senderDisplayName})` : `💬 ${senderDisplayName}`;
+                        const previewText = text || (attachmentData
+                            ? (attachmentData.type === 'image' ? '📷 Photo' : '📎 Attachment')
+                            : 'New message');
+
+                        notificationService.sendFcmToUsers({
+                            userIds: recipientIds,
+                            title: groupTitle,
+                            body: previewText,
+                            type: 'message',
+                            data: {
+                                type: 'message',
+                                conversationId: groupId.toString(),
+                                groupId: groupId.toString(),
+                                messageId: message._id.toString(),
+                                senderId: String(sender.id),
+                                senderName: senderDisplayName,
+                                groupName: group.name || '',
+                                click_action: 'FLUTTER_NOTIFICATION_CLICK',
+                            },
+                        }).catch(pushErr => {
+                            console.warn('[chat/push] group message push error:', pushErr.message);
+                        });
+                    }
+                } catch (pushErr) {
+                    console.warn('[chat/push] group message push dispatch failed:', pushErr.message);
+                }
+
             } catch (err) {
                 console.error('💥 send-group-message error:', err);
                 socket.emit('error', {
@@ -1045,12 +1088,6 @@ const initChat = (io) => {
             // Get userId from socketToUser map before anything else
             const userId = socketToUser.get(socket.id);
             const userName = userId ? (onlineUsers.get(userId)?.fullName || 'Unknown user') : 'Unknown user';
-
-            console.log(`❌ ${userName} disconnected: ${socket.id}`, {
-                reason,
-                userId,
-                connectedFor: Date.now() - new Date(logEntry.connectedAt).getTime()
-            });
 
             logEntry.events.push({
                 type: 'DISCONNECTED',
@@ -1169,6 +1206,44 @@ async function validateCommunication(senderId, receiverId) {
     } catch (err) {
         console.error('❌ Validation error:', err);
         return false;
+    }
+}
+
+
+async function deliverPendingMessages(userId, io) {
+    try {
+        // Direct messages sent to this user that were never delivered
+        const pending = await Message.find({ to: userId, deliveredAt: null })
+            .select('_id sender conversationId')
+            .lean();
+
+        if (!pending.length) return;
+
+        const deliveredAt = new Date();
+
+        await Message.updateMany(
+            { _id: { $in: pending.map(m => m._id) }, deliveredAt: null },
+            { $set: { deliveredAt } }
+        );
+
+        // Tell each sender (all their open sockets) that it was delivered
+        pending.forEach(m => {
+            const senderSockets = activeUsers.get(m.sender.toString());
+            if (!senderSockets?.size) return;
+
+            senderSockets.forEach(sid => {
+                io.to(sid).emit('message-delivered', {
+                    messageId: m._id.toString(),
+                    deliveredAt: deliveredAt.toISOString(),
+                    conversationId: m.conversationId.toString(),
+                    recipientOnline: true
+                });
+            });
+        });
+
+        console.log(`📬 Delivered ${pending.length} pending message(s) to ${userId}`);
+    } catch (err) {
+        console.error('❌ deliverPendingMessages error:', err);
     }
 }
 

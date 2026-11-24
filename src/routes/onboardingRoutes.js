@@ -25,6 +25,7 @@ router.use(protect);
 
 // ── Collection ─────────────────────────────
 router.get('/', getOnboardings);
+router.post('/', hrAdminAndAbove, initiateOnboarding);
 router.post('/:userId', hrAdminAndAbove, initiateOnboarding);
 
 // ── Self ───────────────────────────────────

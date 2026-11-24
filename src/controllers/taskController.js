@@ -2,6 +2,7 @@
 const mongoose = require('mongoose');
 const Task = require('../models/Task');
 const User = require('../models/User');
+const Onboarding = require('../models/Onboarding');
 const { ACCESS_ROLES } = require('../constants/roles');
 const {
   notifyTaskAssigned,
@@ -81,6 +82,27 @@ const parsePagination = (query) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 20));
   return { page, limit };
+};
+
+const syncOnboardingChecklist = async (taskId, isCompleted, actorId) => {
+  try {
+    const onboarding = await Onboarding.findOne({
+      $or: [{ 'checklist.taskId': taskId }, { taskIds: taskId }],
+    });
+    if (!onboarding) return;
+    const item = onboarding.checklist.find(
+      (c) => c.taskId && c.taskId.toString() === taskId.toString()
+    );
+    if (item && item.completed !== isCompleted) {
+      item.completed = isCompleted;
+      item.completedAt = isCompleted ? new Date() : null;
+      item.completedBy = isCompleted ? actorId : null;
+      onboarding.recomputeStatus();
+      await onboarding.save();
+    }
+  } catch (err) {
+    console.error('❌ syncOnboardingChecklist failed:', err.message);
+  }
 };
 
 // ===========================================
@@ -290,6 +312,8 @@ exports.updateTask = async (req, res) => {
     await task.save();
     await task.populate('assignee assigner');
 
+    syncOnboardingChecklist(task._id, task.status === 'completed', req.user._id);
+
     await notifyTaskUpdated(task.assignee._id, task);
 
     res.json({ success: true, data: task });
@@ -330,6 +354,8 @@ exports.completeTask = async (req, res) => {
 
     await task.save();
     await task.populate('assignee assigner');
+
+    syncOnboardingChecklist(task._id, true, req.user._id);
 
     await notifyTaskCompleted(task.assignee._id, task);
 

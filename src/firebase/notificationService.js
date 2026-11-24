@@ -6,7 +6,6 @@ const NotificationPreference = require('../models/NotificationPreference');
 const User = require('../models/User');
 const EmployeeInteraction = require('../models/EmployeeInteraction');
 const { ACCESS_ROLES, NOTIFICATION_TARGET_MATRIX, normalizeRoleName } = require('../constants/roles');
-
 const { TYPE_TO_CATEGORY, blockReason } = NotificationPreference;
 
 // ============================================================================
@@ -583,7 +582,9 @@ class NotificationService {
   // ── RBAC ────────────────────────────────────────────────────────────────
 
   buildVisibilityFilter(user) {
-    const userId = user._id.toString();
+    const rawId = user._id ? (user._id._id || user._id) : null;
+    const userId = rawId ? rawId.toString() : '';
+    const userObjId = rawId && mongoose.Types.ObjectId.isValid(rawId) ? new mongoose.Types.ObjectId(rawId) : null;
     const role = normalizeRoleName(user.role);
     if (role === ACCESS_ROLES.SUPER_ADMIN) return { deleted: false };
 
@@ -591,7 +592,12 @@ class NotificationService {
     const visible = this._visibleRoles(role).filter((r) => r !== role);
     return {
       deleted: false,
-      $or: [{ user: userId }, { isGlobal: true }, ...visible.map((r) => ({ role: r }))],
+      $or: [
+        ...(userObjId ? [{ user: userObjId }] : []),
+        { user: userId },
+        { isGlobal: true },
+        ...visible.map((r) => ({ role: r })),
+      ],
     };
   }
 

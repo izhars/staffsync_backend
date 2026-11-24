@@ -28,7 +28,11 @@ const {
   getEmployeeWorkHoursChart,
   getWorkHoursChartMonthly,
   exportMonthlyAttendanceExcel,
-  exportEmployeeAttendanceExcel
+  exportEmployeeAttendanceExcel,
+  requestRegularization,
+  getMyRegularizations,
+  getAllRegularizations,
+  reviewRegularization,
 } = require('../controllers/attendanceController');
 
 // Protect all routes
@@ -44,29 +48,29 @@ router.get('/today', getTodayAttendance);
 router.get('/status', getAttendanceStatus);
 router.get('/work-hours-chart', getEmployeeWorkHoursChart);
 router.get('/work-hours-chart-monthly', getWorkHoursChartMonthly);
+router.post('/regularization', requestRegularization);
+router.get('/regularization/my', getMyRegularizations);
 
 // ─────────────────────────────────────────────
 // Manager / HR / Admin
 // ─────────────────────────────────────────────
 router.get('/employee/:employeeId', managerAndAbove, getEmployeeAttendance);
 router.get('/summary', managerAndAbove, getAttendanceSummary);
-
-// ─────────────────────────────────────────────
-// HR / Admin only
-// ─────────────────────────────────────────────
-router.get('/today-all', hrAdminAndAbove, getTodayAllEmployeesAttendance);
-router.get('/attendance-all', hrAdminAndAbove, getAllEmployeesAttendance);
-router.get('/report', hrAdminAndAbove, getAttendanceReport);
+router.get('/today-all', managerAndAbove, getTodayAllEmployeesAttendance);
+router.get('/attendance-all', managerAndAbove, getAllEmployeesAttendance);
+router.get('/regularization/all', managerAndAbove, getAllRegularizations);
+router.put('/regularization/:id/status', managerAndAbove, reviewRegularization);
+router.get('/report', managerAndAbove, getAttendanceReport);
 router.get(
   '/employee-attendance/:employeeId',
-  hrAdminAndAbove,
+  managerAndAbove,
   getEmployeeAttendancWithCalender
 );
 router.post('/mark-status', hrAdminAndAbove, markStatus);
 router.post('/bulk-upload', hrAdminAndAbove, bulkUploadAttendance);
-router.get('/export', hrAdminAndAbove, exportAttendance);
-router.get('/export-monthly', hrAdminAndAbove, exportMonthlyAttendanceExcel);
-router.get('/export-employee/:employeeId',hrAdminAndAbove,exportEmployeeAttendanceExcel);
+router.get('/export', managerAndAbove, exportAttendance);
+router.get('/export-monthly', managerAndAbove, exportMonthlyAttendanceExcel);
+router.get('/export-employee/:employeeId', managerAndAbove, exportEmployeeAttendanceExcel);
 
 // Parameterized routes — keep LAST so they don't shadow static paths
 router.put('/:attendanceId', hrAdminAndAbove, updateAttendance);

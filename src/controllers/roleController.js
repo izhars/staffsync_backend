@@ -8,20 +8,23 @@ const Project = require('../models/Project');
 // @access  Private/Admin
 exports.createRole = async (req, res, next) => {
   try {
-    const { name, code, description, level, permissions, defaultResponsibilities } = req.body;
+    const { name, code, description, level, reportsTo, permissions, defaultResponsibilities } = req.body;
 
-    const existingRole = await ProjectRole.findOne({ code });
+    const formattedCode = (code || name?.substring(0, 4) || 'ROLE').toUpperCase().trim();
+
+    const existingRole = await ProjectRole.findOne({ code: formattedCode });
     if (existingRole) {
       return res.status(400).json({ message: 'Role code already exists' });
     }
 
     const role = await ProjectRole.create({
-      name,
-      code,
-      description,
-      level,
+      name: name?.trim(),
+      code: formattedCode,
+      description: description?.trim() || '',
+      level: level || 3,
+      reportsTo: reportsTo || 'Project Manager',
       permissions: permissions || {},
-      defaultResponsibilities,
+      defaultResponsibilities: defaultResponsibilities || [],
       createdBy: req.user.id
     });
 

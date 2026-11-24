@@ -1,17 +1,76 @@
 // controllers/employeeController.js
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Department = require('../models/Department');
 const { isUserOnline, debugUserConnection } = require('../socket/chat');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
+const {
+  ACCESS_ROLES,
+  normalizeRoleName,
+  isSuperAdmin,
+  isHrAdminOrAbove,
+  ROLE_CREATION_MATRIX,
+} = require('../constants/roles');
 
-// @desc    Get all employees
-// @route   GET /api/employees
-// @access  Private (HR, Manager, Admin)
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
+
+const assertValidObjectId = (id, label = 'id') => {
+  if (!isValidObjectId(id)) {
+    throw new AppError(`Invalid ${label}`, 400, { code: 'INVALID_ID' });
+  }
+};
+
+const parsePagination = (page, limit, defaultLimit = 10) => {
+  const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+  const limitNum = Math.min(Math.max(parseInt(limit, 10) || defaultLimit, 1), 100);
+  return { pageNum, limitNum, skip: (pageNum - 1) * limitNum };
+};
+
+const buildSearchFilter = (search) => {
+  if (!search) return null;
+  const rx = { $regex: search, $options: 'i' };
+  return [
+    { firstName: rx },
+    { lastName: rx },
+    { email: rx },
+    { employeeId: rx },
+  ];
+};
+
+/**
+ * Who can edit a given employee record?
+ *  - superadmin / hr_admin: anyone
+ *  - manager: anyone whose rank is strictly below them (enforced loosely here)
+ *  - everyone else: only themselves
+ */
+const canManageEmployee = (actor, targetEmployee) => {
+  const actorRole = normalizeRoleName(actor.role);
+  const targetRole = normalizeRoleName(targetEmployee.role);
+
+  if (isHrAdminOrAbove(actorRole)) return true;
+
+  // managers can manage their reports / non-privileged users
+  if (actorRole === ACCESS_ROLES.MANAGER) {
+    return targetRole !== ACCESS_ROLES.SUPER_ADMIN &&
+           targetRole !== ACCESS_ROLES.HR_ADMIN;
+  }
+
+  // self
+  return actor.id === String(targetEmployee._id);
+};
+
+// ---------------------------------------------------------------------------
+// GET /api/employees
+// ---------------------------------------------------------------------------
+
 exports.getAllEmployees = asyncHandler(async (req, res) => {
   const {
-    page = 1,
-    limit = 10,
+    page,
+    limit,
     search,
     department,
     isActive,
@@ -19,185 +78,252 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
     order = 'desc',
   } = req.query;
 
-  // ✅ Build query to include both employee and manager
-  const query = { role: { $in: ['employee', 'manager', 'hr_admin'] } };
+  const { pageNum, limitNum, skip } = parsePagination(page, limit, 10);
 
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } },
-      { employeeId: { $regex: search, $options: 'i' } },
-    ];
+  const query = {
+    role: {
+      $in: [
+        ACCESS_ROLES.EMPLOYEE,
+        ACCESS_ROLES.TEAM_LEAD,
+        ACCESS_ROLES.MANAGER,
+        ACCESS_ROLES.HR_ADMIN,
+        ACCESS_ROLES.FINANCE,
+      ],
+    },
+  };
+
+  // Hide logged-in user's own profile for employee-level roles
+  const restrictedRoles = [
+    ACCESS_ROLES.EMPLOYEE,
+    ACCESS_ROLES.TEAM_LEAD,
+    ACCESS_ROLES.MANAGER,
+  ];
+
+  if (restrictedRoles.includes(req.user.role)) {
+    query._id = { $ne: req.user._id };
   }
 
-  if (department) query.department = department;
-  if (isActive !== undefined) query.isActive = isActive === 'true';
+  const searchFilter = buildSearchFilter(search);
+  if (searchFilter) query.$or = searchFilter;
 
-  // Sort object
+  if (department) {
+    assertValidObjectId(department, 'department');
+    query.department = department;
+  }
+
+  if (isActive !== undefined) {
+    query.isActive = isActive === 'true';
+  }
+
   const sort = {};
   sort[sortBy] = order === 'asc' ? 1 : -1;
 
-  // Execute query with pagination
-  const employees = await User.find(query)
-    .populate('department', 'name code')
-    .populate('reportingManager', 'firstName lastName email employeeId')
-    .sort(sort)
-    .limit(Number(limit))
-    .skip((page - 1) * limit)
-    .select('-password');
+  const [employees, count] = await Promise.all([
+    User.find(query)
+      .populate('department', 'name code')
+      .populate(
+        'reportingManager',
+        'firstName lastName email employeeId'
+      )
+      .sort(sort)
+      .limit(limitNum)
+      .skip(skip)
+      .select('-password')
+      .lean(),
 
-  // Get total count
-  const count = await User.countDocuments(query);
+    User.countDocuments(query),
+  ]);
 
   res.status(200).json({
     success: true,
     count: employees.length,
-    totalPages: Math.ceil(count / limit),
-    currentPage: Number(page),
+    totalPages: Math.ceil(count / limitNum),
+    currentPage: pageNum,
     totalEmployees: count,
     employees,
   });
 });
 
-// @desc    Get employee list (with online status)
-// @route   GET /api/employees/list
-// @access  Private
+// ---------------------------------------------------------------------------
+// GET /api/employees/list
+// ---------------------------------------------------------------------------
 exports.getEmployeeList = asyncHandler(async (req, res) => {
-  const page = parseInt(req.query.page) || 1;
-  const limit = parseInt(req.query.limit) || 20;
-  const skip = (page - 1) * limit;
+  const { pageNum, limitNum, skip } = parsePagination(
+    req.query.page,
+    req.query.limit,
+    20
+  );
 
-  // 🔥 Exclude superadmin
-  const filter = { role: { $ne: 'superadmin' } };
+  const filter = { role: { $ne: ACCESS_ROLES.SUPER_ADMIN } };
 
-  // Total count (WITHOUT superadmin)
-  const totalEmployees = await User.countDocuments(filter);
+  const [totalEmployees, employees] = await Promise.all([
+    User.countDocuments(filter),
+    User.find(filter)
+      .populate('department', 'name code description head')
+      .populate(
+        'reportingManager',
+        'firstName lastName email employeeId profilePicture designation'
+      )
+      .select('-password')
+      .sort({ firstName: 1 })
+      .skip(skip)
+      .limit(limitNum)
+      .lean(),
+  ]);
 
-  // Fetch employees
-  const employees = await User.find(filter)
-    .populate('department', 'name code description head')
-    .populate(
-      'reportingManager',
-      'firstName lastName email employeeId profilePicture designation'
-    )
-    .select('-password')
-    .sort({ firstName: 1 })
-    .skip(skip)
-    .limit(limit);
+  // Base URL used to resolve relative profile-picture paths.
+  // Prefer an explicit env var; fall back to the request's own host.
+  const baseUrl =
+    process.env.API_PUBLIC_URL ||
+    `${req.protocol}://${req.get('host')}`;
+
+  const resolvePicture = (raw) => {
+    if (!raw || typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (trimmed === '') return '';
+    // Already an absolute URL (http:// or https:// or data:)
+    if (/^(https?:)?\/\//i.test(trimmed) || trimmed.startsWith('data:')) {
+      return trimmed;
+    }
+    // Relative path → make absolute
+    return trimmed.startsWith('/')
+      ? `${baseUrl}${trimmed}`
+      : `${baseUrl}/${trimmed}`;
+  };
 
   const employeeList = employees.map((emp) => {
-    const userId = emp._id.toString();
+    const userId = String(emp._id);
     const online = isUserOnline(userId);
-    const connectionInfo = debugUserConnection(userId);
+    const connectionInfo = debugUserConnection(userId) || {};
 
     let lastSeen = emp.lastSeen;
     if (online) lastSeen = 'Now';
     else if (!lastSeen) lastSeen = 'Never';
 
+    const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+
     return {
+      // IDs
       id: userId,
-      name: `${emp.firstName} ${emp.lastName}`,
+      _id: userId, // keep both for safety (User.fromJson checks both)
+
+      // Names (needed by Flutter's User.fromJson to build initials / title)
+      name: fullName,
+      firstName: emp.firstName || '',
+      lastName: emp.lastName || '',
+      fullName,
+
+      // Core fields
       email: emp.email,
       employeeId: emp.employeeId,
       role: emp.role,
+      designation: emp.designation || null,
+
+      // 👇 THE FIX: profile picture was missing before
+      profilePicture: resolvePicture(emp.profilePicture),
+
+      // Relations
       department: emp.department,
       reportingManager: emp.reportingManager,
+
+      // Presence
       isOnline: online,
       lastSeen,
-      socketConnections: connectionInfo.socketIds,
-      currentConnections: connectionInfo.currentConnections,
+      socketConnections: connectionInfo.socketIds || [],
+      currentConnections: connectionInfo.currentConnections || 0,
     };
   });
 
   res.status(200).json({
     success: true,
-    page,
-    limit,
+    page: pageNum,
+    limit: limitNum,
     totalEmployees,
-    totalPages: Math.ceil(totalEmployees / limit),
+    totalPages: Math.ceil(totalEmployees / limitNum),
     employees: employeeList,
   });
 });
 
-// @desc    Get all HR employees
-// @route   GET /api/employees/hr
-// @access  Private (HR, Manager, Admin)
+// ---------------------------------------------------------------------------
+// GET /api/employees/hr
+// ---------------------------------------------------------------------------
 exports.getAllHRs = asyncHandler(async (req, res) => {
   const {
-    page = 1,
-    limit = 10,
+    page,
+    limit,
     search,
     department,
     isActive,
-    isAvailable, // ✅ Filter by availability
+    isAvailable,
     sortBy = 'createdAt',
     order = 'desc',
   } = req.query;
 
-  // ✅ Only HR employees
-  const query = { role: 'hr' };
+  const { pageNum, limitNum, skip } = parsePagination(page, limit, 10);
 
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } },
-      { employeeId: { $regex: search, $options: 'i' } },
-    ];
+  // ✅ CORRECT role constant (was 'hr')
+  const query = { role: ACCESS_ROLES.HR_ADMIN };
+
+  const searchFilter = buildSearchFilter(search);
+  if (searchFilter) query.$or = searchFilter;
+
+  if (department) {
+    assertValidObjectId(department, 'department');
+    query.department = department;
   }
-
-  if (department) query.department = department;
   if (isActive !== undefined) query.isActive = isActive === 'true';
+  if (isAvailable !== undefined) query.isAvailable = isAvailable === 'true';
 
-  // ✅ Filter by availability
-  if (isAvailable !== undefined) {
-    query.isAvailable = isAvailable === 'true';
-  }
-
-  // Sorting logic - default by availability status
   const sort = {};
-
-  // If sortBy is availability-related, handle specially
   if (sortBy === 'isAvailable' || sortBy === 'nextAvailableAt') {
     sort[sortBy] = order === 'asc' ? 1 : -1;
-    // Secondary sort by name for better organization
     sort.firstName = 1;
   } else {
     sort[sortBy] = order === 'asc' ? 1 : -1;
   }
 
-  // Fetch HRs
-  const hrs = await User.find(query)
-    .populate('department', 'name code')
-    .populate('reportingManager', 'firstName lastName email employeeId')
-    .sort(sort)
-    .limit(Number(limit))
-    .skip((page - 1) * limit)
-    .select('-password')
-    .select('+availabilityStatus +nextAvailableAt +availabilityLastChanged');
+  const [hrs, count, stats] = await Promise.all([
+    User.find(query)
+      .populate('department', 'name code')
+      .populate('reportingManager', 'firstName lastName email employeeId')
+      .sort(sort)
+      .limit(limitNum)
+      .skip(skip)
+      .select(
+        '-password +availabilityStatus +nextAvailableAt +availabilityLastChanged'
+      )
+      .lean(),
+    User.countDocuments(query),
+    User.aggregate([
+      { $match: { role: ACCESS_ROLES.HR_ADMIN, isActive: true } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          available: {
+            $sum: { $cond: [{ $eq: ['$isAvailable', true] }, 1, 0] },
+          },
+        },
+      },
+    ]),
+  ]);
 
-  // Count total
-  const count = await User.countDocuments(query);
-
-  // ✅ Calculate availability statistics
-  const allHRs = await User.find({ role: 'hr', isActive: true });
-  const availableHRs = allHRs.filter((hr) => hr.isAvailable).length;
-  const unavailableHRs = allHRs.filter((hr) => !hr.isAvailable).length;
+  const statsRaw = stats[0] || { total: 0, available: 0 };
+  const unavailable = statsRaw.total - statsRaw.available;
 
   res.status(200).json({
     success: true,
     count: hrs.length,
-    totalPages: Math.ceil(count / limit),
-    currentPage: Number(page),
+    totalPages: Math.ceil(count / limitNum),
+    currentPage: pageNum,
     totalHRs: count,
     availabilityStats: {
-      total: allHRs.length,
-      available: availableHRs,
-      unavailable: unavailableHRs,
+      total: statsRaw.total,
+      available: statsRaw.available,
+      unavailable,
       availabilityRate:
-        allHRs.length > 0
-          ? Math.round((availableHRs / allHRs.length) * 100)
+        statsRaw.total > 0
+          ? Math.round((statsRaw.available / statsRaw.total) * 100)
           : 0,
     },
     hrs: hrs.map((hr) => ({
@@ -210,12 +336,10 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
       designation: hr.designation,
       department: hr.department,
       isActive: hr.isActive,
-      // ✅ Include availability information
       isAvailable: hr.isAvailable,
       availabilityStatus: hr.availabilityStatus,
       nextAvailableAt: hr.nextAvailableAt,
       availabilityLastChanged: hr.availabilityLastChanged,
-      // Additional useful info
       phone: hr.phone,
       location: hr.location,
       joiningDate: hr.joiningDate,
@@ -223,110 +347,144 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Get single employee
-// @route   GET /api/employees/:id
-// @access  Private
+// ---------------------------------------------------------------------------
+// GET /api/employees/:id
+// ---------------------------------------------------------------------------
 exports.getEmployee = asyncHandler(async (req, res) => {
-  const employee = await User.findById(req.params.id)
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+
+  const employee = await User.findById(id)
     .populate('department', 'name code description head')
     .populate(
       'reportingManager',
       'firstName lastName email employeeId profilePicture designation'
     )
-    .select('-password');
+    .select('-password')
+    .lean();
 
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Check if user has permission to view this employee
-  if (req.user.role === 'employee' && req.user.id !== employee.id) {
+  // Employees may only view themselves; team_lead+ and above may view others.
+  if (
+    normalizeRoleName(req.user.role) === ACCESS_ROLES.EMPLOYEE &&
+    String(req.user.id) !== String(employee._id)
+  ) {
     throw new AppError('Not authorized to view this employee', 403, {
       code: 'NOT_AUTHORIZED',
     });
   }
 
-  res.status(200).json({
-    success: true,
-    employee,
-  });
+  res.status(200).json({ success: true, employee });
 });
 
-// @desc    Create employee
-// @route   POST /api/employees
-// @access  Private (HR, Admin)
+// ---------------------------------------------------------------------------
+// POST /api/employees
+// ---------------------------------------------------------------------------
 exports.createEmployee = asyncHandler(async (req, res) => {
-  const employeeData = req.body;
+  const employeeData = { ...req.body };
 
-  // Check if email or employeeId already exists
-  const existingEmployee = await User.findOne({
+  // Enforce role creation matrix
+  const actorRole = normalizeRoleName(req.user.role);
+  const requestedRole = normalizeRoleName(employeeData.role);
+  const allowedRoles = ROLE_CREATION_MATRIX[actorRole] || [];
+  if (!allowedRoles.includes(requestedRole)) {
+    throw new AppError(
+      `Role '${actorRole}' is not allowed to create '${requestedRole}'`,
+      403,
+      { code: 'ROLE_CREATION_FORBIDDEN' }
+    );
+  }
+
+  const existing = await User.findOne({
     $or: [
       { email: employeeData.email },
       { employeeId: employeeData.employeeId },
     ],
-  });
+  }).lean();
 
-  if (existingEmployee) {
+  if (existing) {
     throw new AppError('Email or Employee ID already exists', 400, {
       code: 'DUPLICATE_EMPLOYEE',
     });
   }
 
-  // Create employee
+  // Model should hash password. If not, hash here before create.
   const employee = await User.create(employeeData);
 
-  // Update department employee count
   if (employee.department) {
     await Department.findByIdAndUpdate(employee.department, {
       $inc: { employeeCount: 1 },
     });
   }
 
+  const safe = employee.toObject();
+  delete safe.password;
+
   res.status(201).json({
     success: true,
     message: 'Employee created successfully',
-    employee,
+    employee: safe,
   });
 });
 
-// @desc    Update employee
-// @route   PUT /api/employees/:id
-// @access  Private (HR, Admin)
+// ---------------------------------------------------------------------------
+// PUT /api/employees/:id
+// ---------------------------------------------------------------------------
 exports.updateEmployee = asyncHandler(async (req, res) => {
-  const employee = await User.findById(req.params.id);
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
 
+  const employee = await User.findById(id);
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Don't allow updating password through this route
-  if (req.body.password) {
-    delete req.body.password;
+  if (!canManageEmployee(req.user, employee)) {
+    throw new AppError('Not authorized to update this employee', 403, {
+      code: 'NOT_AUTHORIZED',
+    });
   }
 
-  // Handle department change
-  const oldDepartment = employee.department;
-  const newDepartment = req.body.department;
+  // Never allow password / role escalation via this route
+  const updateData = { ...req.body };
+  delete updateData.password;
+  if (updateData.role) {
+    const actorRole = normalizeRoleName(req.user.role);
+    const allowedRoles = ROLE_CREATION_MATRIX[actorRole] || [];
+    if (!allowedRoles.includes(normalizeRoleName(updateData.role))) {
+      throw new AppError('Not allowed to change role to that value', 403, {
+        code: 'ROLE_UPDATE_FORBIDDEN',
+      });
+    }
+  }
 
-  // Update employee
-  const updatedEmployee = await User.findByIdAndUpdate(
-    req.params.id,
-    req.body,
-    { new: true, runValidators: true }
-  ).populate('department reportingManager');
+  const oldDepartment = employee.department
+    ? String(employee.department)
+    : null;
+  const newDepartment = updateData.department
+    ? String(updateData.department)
+    : null;
 
-  // Update department counts if department changed
-  if (
-    oldDepartment &&
-    newDepartment &&
-    oldDepartment.toString() !== newDepartment.toString()
-  ) {
-    await Department.findByIdAndUpdate(oldDepartment, {
-      $inc: { employeeCount: -1 },
-    });
-    await Department.findByIdAndUpdate(newDepartment, {
-      $inc: { employeeCount: 1 },
-    });
+  const updatedEmployee = await User.findByIdAndUpdate(id, updateData, {
+    new: true,
+    runValidators: true,
+  })
+    .populate('department reportingManager')
+    .select('-password');
+
+  // Sync department employeeCount
+  if (oldDepartment && newDepartment && oldDepartment !== newDepartment) {
+    await Promise.all([
+      Department.findByIdAndUpdate(oldDepartment, {
+        $inc: { employeeCount: -1 },
+      }),
+      Department.findByIdAndUpdate(newDepartment, {
+        $inc: { employeeCount: 1 },
+      }),
+    ]);
   }
 
   res.status(200).json({
@@ -336,22 +494,34 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Delete employee (soft delete)
-// @route   DELETE /api/employees/:id
-// @access  Private (Admin only)
+// ---------------------------------------------------------------------------
+// DELETE /api/employees/:id  (soft delete)
+// ---------------------------------------------------------------------------
 exports.deleteEmployee = asyncHandler(async (req, res) => {
-  const employee = await User.findById(req.params.id);
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
 
+  const employee = await User.findById(id);
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Soft delete - deactivate account
+  if (String(req.user.id) === String(employee._id)) {
+    throw new AppError('You cannot deactivate your own account', 400, {
+      code: 'CANNOT_DELETE_SELF',
+    });
+  }
+
+  if (!isHrAdminOrAbove(req.user.role)) {
+    throw new AppError('Only HR admins or above can deactivate employees', 403, {
+      code: 'NOT_AUTHORIZED',
+    });
+  }
+
   employee.isActive = false;
-  employee.dateOfLeaving = Date.now();
+  employee.dateOfLeaving = new Date();
   await employee.save();
 
-  // Update department count
   if (employee.department) {
     await Department.findByIdAndUpdate(employee.department, {
       $inc: { employeeCount: -1 },
@@ -364,27 +534,34 @@ exports.deleteEmployee = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Upload employee document
-// @route   POST /api/employees/:id/documents
-// @access  Private
+// ---------------------------------------------------------------------------
+// POST /api/employees/:id/documents
+// ---------------------------------------------------------------------------
 exports.uploadDocument = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+
   if (!req.file) {
     throw new AppError('Please upload a file', 400, { code: 'NO_FILE' });
   }
 
-  const employee = await User.findById(req.params.id);
-
+  const employee = await User.findById(id);
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Add document to employee
+  // Only self, manager (of the employee), or hr_admin+ may upload documents
+  if (!canManageEmployee(req.user, employee)) {
+    throw new AppError('Not authorized to upload documents for this employee', 403, {
+      code: 'NOT_AUTHORIZED',
+    });
+  }
+
   employee.documents.push({
     type: req.body.type || 'other',
     fileName: req.file.originalname,
     fileUrl: `/uploads/${req.file.filename}`,
   });
-
   await employee.save();
 
   res.status(200).json({
@@ -394,21 +571,30 @@ exports.uploadDocument = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Update profile picture
-// @route   PUT /api/employees/:id/profile-picture
-// @access  Private
+// ---------------------------------------------------------------------------
+// PUT /api/employees/:id/profile-picture
+// ---------------------------------------------------------------------------
 exports.updateProfilePicture = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+
   if (!req.file) {
     throw new AppError('Please upload an image', 400, { code: 'NO_FILE' });
   }
 
-  const employee = await User.findById(req.params.id);
-
+  const employee = await User.findById(id);
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Update profile picture
+  // Only self or hr_admin+ may change a profile picture
+  const self = String(req.user.id) === String(employee._id);
+  if (!self && !isHrAdminOrAbove(req.user.role)) {
+    throw new AppError('Not authorized to change this profile picture', 403, {
+      code: 'NOT_AUTHORIZED',
+    });
+  }
+
   employee.profilePicture = `/uploads/${req.file.filename}`;
   await employee.save();
 
@@ -419,77 +605,63 @@ exports.updateProfilePicture = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Toggle HR availability
-// @route   PUT /api/employees/:id/availability
-// @access  Private (HR themselves, Admin)
+// ---------------------------------------------------------------------------
+// PUT /api/employees/:id/availability
+// ---------------------------------------------------------------------------
 exports.toggleHRAvailability = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+
   const { isAvailable, availabilityStatus, nextAvailableAt } = req.body;
 
-  // Find the employee
   const employee = await User.findById(id);
-
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  // Check if user is HR
-  if (employee.role !== 'hr') {
+  // ✅ CORRECT role constant (was 'hr')
+  if (normalizeRoleName(employee.role) !== ACCESS_ROLES.HR_ADMIN) {
     throw new AppError('This endpoint is only for HR staff', 400, {
       code: 'NOT_HR_STAFF',
     });
   }
 
-  // Check authorization - HR can update their own status, admin can update any HR
-  if (req.user.role !== 'superadmin' && req.user.id !== id) {
+  // Self OR hr_admin+
+  const self = String(req.user.id) === String(employee._id);
+  if (!self && !isHrAdminOrAbove(req.user.role)) {
     throw new AppError('Not authorized to update this HR availability', 403, {
       code: 'NOT_AUTHORIZED',
     });
   }
 
-  // Prepare update data
   const updateData = {};
 
-  // Handle isAvailable flag
-  if (isAvailable !== undefined) {
-    updateData.isAvailable = isAvailable;
-  }
-
-  // Handle availability status message
+  if (isAvailable !== undefined) updateData.isAvailable = isAvailable;
   if (availabilityStatus !== undefined) {
     updateData.availabilityStatus = availabilityStatus;
   }
-
-  // Handle next available time
   if (nextAvailableAt !== undefined) {
     updateData.nextAvailableAt = nextAvailableAt;
   }
 
-  // If setting to unavailable without nextAvailableAt, set to 1 hour from now
   if (isAvailable === false && !nextAvailableAt) {
     const oneHourLater = new Date();
     oneHourLater.setHours(oneHourLater.getHours() + 1);
     updateData.nextAvailableAt = oneHourLater;
   }
 
-  // If setting to available, clear nextAvailableAt
   if (isAvailable === true) {
     updateData.nextAvailableAt = null;
-    if (!availabilityStatus) {
-      updateData.availabilityStatus = 'Available';
-    }
+    if (!availabilityStatus) updateData.availabilityStatus = 'Available';
   }
 
-  // Update availability last changed timestamp
-  updateData.availabilityLastChanged = Date.now();
+  updateData.availabilityLastChanged = new Date();
 
-  // Apply the updates
   const updatedEmployee = await User.findByIdAndUpdate(id, updateData, {
     new: true,
     runValidators: true,
   }).select('-password');
 
-  // Log the availability change
   await User.findByIdAndUpdate(id, {
     $push: {
       availabilityLogs: {
@@ -515,21 +687,25 @@ exports.toggleHRAvailability = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Get HR availability status
-// @route   GET /api/employees/:id/availability-status
-// @access  Private
+// ---------------------------------------------------------------------------
+// GET /api/employees/:id/availability-status
+// ---------------------------------------------------------------------------
 exports.getAvailabilityStatus = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
 
-  const hr = await User.findById(id).select(
-    'firstName lastName isAvailable availabilityStatus nextAvailableAt availabilityLastChanged role'
-  );
+  const hr = await User.findById(id)
+    .select(
+      'firstName lastName isAvailable availabilityStatus nextAvailableAt availabilityLastChanged role'
+    )
+    .lean();
 
   if (!hr) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
 
-  if (hr.role !== 'hr') {
+  // ✅ CORRECT role constant (was 'hr_admin' in your latest file but 'hr' elsewhere)
+  if (normalizeRoleName(hr.role) !== ACCESS_ROLES.HR_ADMIN) {
     throw new AppError('This feature is only for HR', 400, {
       code: 'NOT_HR_STAFF',
     });
@@ -541,7 +717,7 @@ exports.getAvailabilityStatus = asyncHandler(async (req, res) => {
     name: `${hr.firstName} ${hr.lastName}`,
     isAvailable: hr.isAvailable,
     availabilityStatus: hr.availabilityStatus,
-    nextAvailableAt: hr.nextAvailableAt,
+    nextAvailableAt: hr.isAvailable ? null : hr.nextAvailableAt,
     lastUpdated: hr.availabilityLastChanged,
   });
 });

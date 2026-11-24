@@ -7,7 +7,6 @@ const notificationSchema = new mongoose.Schema(
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      index: true,
     },
 
     // Role-based or system-wide target
@@ -53,6 +52,8 @@ const notificationSchema = new mongoose.Schema(
         'schedule_update',
         'message',
         'onboarding',
+        'ticket',
+        'policy',
       ],
       default: 'general',     // ✅ default bhi 'general' karo
       index: true,
