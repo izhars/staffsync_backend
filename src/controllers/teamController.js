@@ -1,6 +1,7 @@
 // src/controllers/teamController.js
 const Project = require('../models/Project');
 const ProjectResponsibility = require('../models/ProjectResponsibility');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // @desc    Add team member to project
 // @route   POST /api/v1/projects/:projectId/team-members
@@ -9,8 +10,10 @@ exports.addTeamMember = async (req, res, next) => {
   try {
     const { projectId } = req.params;
     const { employee, role, allocation, responsibilities, startDate } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
-    const project = await Project.findById(projectId);
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter });
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
     }
@@ -42,6 +45,7 @@ exports.addTeamMember = async (req, res, next) => {
         description: resp.description,
         category: resp.category || 'technical',
         priority: resp.priority || 'medium',
+        organization: orgId,
         createdBy: req.user.id
       }));
 
@@ -69,8 +73,9 @@ exports.updateTeamMember = async (req, res, next) => {
   try {
     const { projectId, memberId } = req.params;
     const { allocation, role, endDate, isActive } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
-    const project = await Project.findById(projectId);
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter });
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
     }
@@ -109,8 +114,9 @@ exports.updateTeamMember = async (req, res, next) => {
 exports.removeTeamMember = async (req, res, next) => {
   try {
     const { projectId, memberId } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const project = await Project.findById(projectId);
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter });
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
     }
@@ -125,8 +131,7 @@ exports.removeTeamMember = async (req, res, next) => {
       teamMember.employee.toString() === req.user.id
     ) {
       return res.status(400).json({
-        message:
-          'Project manager cannot remove himself. Delete the project instead.',
+        message: 'Project manager cannot remove himself. Delete the project instead.',
       });
     }
 
@@ -135,18 +140,18 @@ exports.removeTeamMember = async (req, res, next) => {
     teamMember.endDate = new Date();
 
     // Put active responsibilities on hold
-    const updateResult = await ProjectResponsibility.updateMany(
+    await ProjectResponsibility.updateMany(
       {
         project: projectId,
         assignedTo: teamMember.employee,
         status: { $in: ['pending', 'in-progress'] },
+        ...tenantFilter,
       },
       {
         status: 'on-hold',
         $push: {
           comments: {
-            comment:
-              'Responsibility put on hold as team member was removed from project',
+            comment: 'Responsibility put on hold as team member was removed from project',
             commentedBy: req.user.id,
           },
         },
@@ -161,8 +166,6 @@ exports.removeTeamMember = async (req, res, next) => {
   }
 };
 
-
-
 // @desc    Get project team members
 // @route   GET /api/v1/projects/:projectId/team-members
 // @access  Private
@@ -170,8 +173,9 @@ exports.getTeamMembers = async (req, res, next) => {
   try {
     const { projectId } = req.params;
     const { activeOnly = 'true' } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const project = await Project.findById(projectId)
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter })
       .populate({
         path: 'teamMembers.employee',
         select: 'firstName lastName email position department employeeId',
@@ -198,7 +202,8 @@ exports.getTeamMembers = async (req, res, next) => {
         const responsibilities = await ProjectResponsibility.find({
           project: projectId,
           assignedTo: member.employee._id,
-          status: { $ne: 'completed' }
+          status: { $ne: 'completed' },
+          ...tenantFilter,
         }).select('title description status progress priority');
 
         return {

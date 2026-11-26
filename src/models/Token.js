@@ -2,11 +2,16 @@ const mongoose = require('mongoose');
 
 const tokenSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
+
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
-      index: true,
     },
 
     token: {
@@ -40,5 +45,6 @@ const tokenSchema = new mongoose.Schema(
 
 // ⚡ One active token per user
 tokenSchema.index({ user: 1 }, { unique: true });
+tokenSchema.index({ organization: 1, role: 1 });
 
 module.exports = mongoose.model('Token', tokenSchema);

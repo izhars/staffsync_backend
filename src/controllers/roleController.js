@@ -2,6 +2,7 @@
 const ProjectRole = require('../models/ProjectRole');
 const ProjectResponsibility = require('../models/ProjectResponsibility');
 const Project = require('../models/Project');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // @desc    Create a new project role
 // @route   POST /api/v1/project-roles
@@ -9,15 +10,18 @@ const Project = require('../models/Project');
 exports.createRole = async (req, res, next) => {
   try {
     const { name, code, description, level, reportsTo, permissions, defaultResponsibilities } = req.body;
+    const orgId = getTenantId(req);
+    const tenantFilter = getTenantFilter(req);
 
     const formattedCode = (code || name?.substring(0, 4) || 'ROLE').toUpperCase().trim();
 
-    const existingRole = await ProjectRole.findOne({ code: formattedCode });
+    const existingRole = await ProjectRole.findOne({ code: formattedCode, ...tenantFilter });
     if (existingRole) {
       return res.status(400).json({ message: 'Role code already exists' });
     }
 
     const role = await ProjectRole.create({
+      organization: orgId || null,
       name: name?.trim(),
       code: formattedCode,
       description: description?.trim() || '',
@@ -43,8 +47,9 @@ exports.createRole = async (req, res, next) => {
 exports.getAllRoles = async (req, res, next) => {
   try {
     const { isActive = 'true', search } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    let query = {};
+    let query = { ...tenantFilter };
 
     if (isActive !== 'all') {
       query.isActive = isActive === 'true';

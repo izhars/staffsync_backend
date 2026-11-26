@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
 const projectResponsibilitySchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     project: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Project',

@@ -1,0 +1,199 @@
+﻿✅ GitHub PROJECT_DIR resolved: C:\Users\noor\staffsync-backend
+node : (node:32176) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland 
+alternative instead.
+At line:1 char:168
++ ... tion c:\Users\noor\staffsync-backend; node src/server.js *>&1 | Out-F ...
++                                           ~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ((node:32176) [D...native instead.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+(Use `node --trace-deprecation ...` to show where the warning was created)
+(node:32176) [MONGOOSE] Warning: Duplicate schema index on {"user":1} found. This is often due to declaring an index 
+using both "index: true" and "schema.index()". Please remove the duplicate index definition.
+(node:32176) [MONGOOSE] Warning: Duplicate schema index on {"title":1} found. This is often due to declaring an index 
+using both "index: true" and "schema.index()". Please remove the duplicate index definition.
+MongoDB Connected: ac-uklofas-shard-00-00.wml0yzc.mongodb.net
+✅ MongoDB connected
+✅ Cron jobs started (8 active)
+✅ Cron jobs started
+🚀 Step 1: Seeding Default SaaS Plans...
+   * Updated Plan: Starter Plan (STARTER)
+   * Updated Plan: Professional Plan (PRO)
+   * Updated Plan: Enterprise Plan (ENTERPRISE)
+🏢 Step 2: Creating Default Organization (StaffSync Prime)...
+   * Default Organization exists: StaffSync Prime (STAFFSYNC)
+💳 Step 3: Ensuring Subscription for Default Organization...
+🔄 Step 4: Backfilling organizationId across existing collections...
+🔧 Step 5: Safely Rebuilding User Indexes...
+   + Ensuring compound unique index: { organization: 1, employeeId: 1 }...
+   ✓ Compound index active
+🔧 Step 6: Safely Rebuilding Department Indexes...
+   ✓ Department compound indexes active
+
+🎉 Multi-Tenant Migration Completed Successfully!
+
+✅ Administration department already exists.
+✅ Super admin ready
+✅ Email service ready
+🚀 Initializing Socket.IO server...
+✅ Socket.IO server initialized
+✅ Chat socket handler initialized
+🔊 Initializing Call Socket Handler...
+📞 Call namespace created: /call
+✅ Call socket handler initialized on namespace: /call
+🔔 Initializing notification namespace...
+✅ Notification socket handler initialized on /notifications
+✅ Socket.IO ready
+✅ Firebase bucket: staffsync-23b9b.appspot.com
+
+┌─────────────────────────────────────────────┐
+│  🚀 HRMS Server                             │
+├─────────────────────────────────────────────┤
+│  Env    : development
+│  API    : http://localhost:7000/api
+│  Socket : http://localhost:7000
+│  Debug  : http://localhost:7000/api/debug/socket-status
+└─────────────────────────────────────────────┘
+
+➡️  [2026-11-25T07:35:40.548Z] GET /api/platform/overview | IP: ::1
+⚠️ [2026-11-25T07:35:40.709Z] GET /api/platform/overview | Status: 401 | 161ms
+➡️  [2026-11-25T07:35:59.786Z] GET /api/platform/overview | IP: ::1
+⚠️ [2026-11-25T07:35:59.961Z] GET /api/platform/overview | Status: 403 | 175ms
+➡️  [2026-11-25T07:36:57.690Z] POST /api/auth/login | IP: ::1
+✅ [2026-11-25T07:36:58.382Z] POST /api/auth/login | Status: 200 | 692ms
+➡️  [2026-11-25T07:36:58.390Z] GET /api/platform/organizations?limit=5 | IP: ::1
+✅ [2026-11-25T07:36:58.879Z] GET /api/platform/organizations?limit=5 | Status: 200 | 489ms
+➡️  [2026-11-25T07:37:12.942Z] POST /api/auth/login | IP: ::1
+✅ [2026-11-25T07:37:13.595Z] POST /api/auth/login | Status: 200 | 653ms
+➡️  [2026-11-25T07:37:13.600Z] GET /api/platform/organizations?limit=5 | IP: ::1
+✅ [2026-11-25T07:37:14.054Z] GET /api/platform/organizations?limit=5 | Status: 200 | 454ms
+➡️  [2026-11-25T07:37:14.056Z] POST /api/platform/organizations/6b067c40321920fc33744fc0/extend-trial | IP: ::1
+✅ [2026-11-25T07:37:14.354Z] POST /api/platform/organizations/6b067c40321920fc33744fc0/extend-trial | Status: 200 | 298ms
+➡️  [2026-11-25T07:37:14.356Z] PUT /api/platform/organizations/6b067c40321920fc33744fc0/limits | IP: ::1
+✅ [2026-11-25T07:37:14.594Z] PUT /api/platform/organizations/6b067c40321920fc33744fc0/limits | Status: 200 | 238ms
+➡️  [2026-11-25T07:37:14.597Z] GET /api/platform/audit-logs?limit=5 | IP: ::1
+✅ [2026-11-25T07:37:14.808Z] GET /api/platform/audit-logs?limit=5 | Status: 200 | 211ms
+➡️  [2026-11-25T07:44:01.382Z] POST /api/auth/login | IP: ::1
+✅ [2026-11-25T07:44:02.487Z] POST /api/auth/login | Status: 200 | 1105ms
+➡️  [2026-11-25T07:44:02.590Z] GET /api/platform/overview | IP: ::1
+✅ [2026-11-25T07:44:03.099Z] GET /api/platform/overview | Status: 200 | 509ms
+➡️  [2026-11-25T07:44:03.101Z] GET /api/platform/overview | IP: ::1
+✅ [2026-11-25T07:44:03.628Z] GET /api/platform/overview | Status: 304 | 527ms
+➡️  [2026-11-25T07:44:09.357Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:09.632Z] GET /api/platform/organizations?limit=100 | Status: 200 | 275ms
+➡️  [2026-11-25T07:44:09.636Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:09.889Z] GET /api/platform/organizations?limit=100 | Status: 304 | 253ms
+➡️  [2026-11-25T07:44:10.120Z] GET /api/platform/subscriptions?limit=100 | IP: ::1
+➡️  [2026-11-25T07:44:10.124Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:10.350Z] GET /api/platform/subscriptions?limit=100 | Status: 200 | 230ms
+➡️  [2026-11-25T07:44:10.359Z] GET /api/platform/subscriptions?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:10.385Z] GET /api/platform/plans | Status: 200 | 261ms
+➡️  [2026-11-25T07:44:10.387Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:10.583Z] GET /api/platform/subscriptions?limit=100 | Status: 304 | 224ms
+✅ [2026-11-25T07:44:10.637Z] GET /api/platform/plans | Status: 304 | 250ms
+➡️  [2026-11-25T07:44:10.638Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:10.889Z] GET /api/platform/plans | Status: 304 | 251ms
+➡️  [2026-11-25T07:44:10.891Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:11.152Z] GET /api/platform/plans | Status: 304 | 261ms
+➡️  [2026-11-25T07:44:14.019Z] GET /api/platform/organizations?limit=100 | IP: ::1
+➡️  [2026-11-25T07:44:14.024Z] GET /api/platform/revenue/analytics | IP: ::1
+➡️  [2026-11-25T07:44:14.026Z] GET /api/platform/invoices | IP: ::1
+✅ [2026-11-25T07:44:14.209Z] GET /api/platform/invoices | Status: 200 | 183ms
+➡️  [2026-11-25T07:44:14.211Z] GET /api/platform/invoices | IP: ::1
+✅ [2026-11-25T07:44:14.246Z] GET /api/platform/revenue/analytics | Status: 200 | 222ms
+➡️  [2026-11-25T07:44:14.250Z] GET /api/platform/revenue/analytics | IP: ::1
+✅ [2026-11-25T07:44:14.429Z] GET /api/platform/invoices | Status: 304 | 218ms
+✅ [2026-11-25T07:44:14.485Z] GET /api/platform/revenue/analytics | Status: 304 | 234ms
+✅ [2026-11-25T07:44:14.517Z] GET /api/platform/organizations?limit=100 | Status: 304 | 498ms
+➡️  [2026-11-25T07:44:14.520Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:14.790Z] GET /api/platform/organizations?limit=100 | Status: 304 | 269ms
+➡️  [2026-11-25T07:44:14.881Z] GET /api/platform/analytics/employees | IP: ::1
+✅ [2026-11-25T07:44:15.137Z] GET /api/platform/analytics/employees | Status: 200 | 256ms
+➡️  [2026-11-25T07:44:15.138Z] GET /api/platform/analytics/employees | IP: ::1
+✅ [2026-11-25T07:44:15.410Z] GET /api/platform/analytics/employees | Status: 304 | 272ms
+➡️  [2026-11-25T07:44:16.572Z] GET /api/platform/analytics/usage | IP: ::1
+✅ [2026-11-25T07:44:16.807Z] GET /api/platform/analytics/usage | Status: 200 | 235ms
+➡️  [2026-11-25T07:44:16.808Z] GET /api/platform/analytics/usage | IP: ::1
+✅ [2026-11-25T07:44:17.039Z] GET /api/platform/analytics/usage | Status: 304 | 231ms
+➡️  [2026-11-25T07:44:17.821Z] GET /api/platform/support/tickets | IP: ::1
+✅ [2026-11-25T07:44:18.097Z] GET /api/platform/support/tickets | Status: 200 | 276ms
+➡️  [2026-11-25T07:44:18.099Z] GET /api/platform/support/tickets | IP: ::1
+✅ [2026-11-25T07:44:18.321Z] GET /api/platform/support/tickets | Status: 304 | 222ms
+➡️  [2026-11-25T07:44:20.740Z] GET /api/platform/overview | IP: ::1
+✅ [2026-11-25T07:44:21.218Z] GET /api/platform/overview | Status: 304 | 478ms
+➡️  [2026-11-25T07:44:21.220Z] GET /api/platform/overview | IP: ::1
+✅ [2026-11-25T07:44:21.763Z] GET /api/platform/overview | Status: 304 | 543ms
+➡️  [2026-11-25T07:44:23.211Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:23.474Z] GET /api/platform/organizations?limit=100 | Status: 304 | 263ms
+➡️  [2026-11-25T07:44:23.477Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:23.746Z] GET /api/platform/organizations?limit=100 | Status: 304 | 269ms
+➡️  [2026-11-25T07:44:25.098Z] GET /api/platform/subscriptions?limit=100 | IP: ::1
+➡️  [2026-11-25T07:44:25.103Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:25.323Z] GET /api/platform/subscriptions?limit=100 | Status: 304 | 225ms
+➡️  [2026-11-25T07:44:25.328Z] GET /api/platform/subscriptions?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:25.357Z] GET /api/platform/plans | Status: 304 | 254ms
+➡️  [2026-11-25T07:44:25.359Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:25.567Z] GET /api/platform/subscriptions?limit=100 | Status: 304 | 239ms
+✅ [2026-11-25T07:44:25.626Z] GET /api/platform/plans | Status: 304 | 267ms
+➡️  [2026-11-25T07:44:28.448Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:28.702Z] GET /api/platform/plans | Status: 304 | 254ms
+➡️  [2026-11-25T07:44:28.704Z] GET /api/platform/plans | IP: ::1
+✅ [2026-11-25T07:44:28.965Z] GET /api/platform/plans | Status: 304 | 262ms
+➡️  [2026-11-25T07:44:36.738Z] GET /api/platform/revenue/analytics | IP: ::1
+➡️  [2026-11-25T07:44:36.741Z] GET /api/platform/invoices | IP: ::1
+➡️  [2026-11-25T07:44:36.743Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:36.934Z] GET /api/platform/invoices | Status: 304 | 193ms
+➡️  [2026-11-25T07:44:36.935Z] GET /api/platform/invoices | IP: ::1
+✅ [2026-11-25T07:44:36.969Z] GET /api/platform/revenue/analytics | Status: 304 | 231ms
+➡️  [2026-11-25T07:44:36.974Z] GET /api/platform/revenue/analytics | IP: ::1
+✅ [2026-11-25T07:44:37.008Z] GET /api/platform/organizations?limit=100 | Status: 304 | 265ms
+➡️  [2026-11-25T07:44:37.009Z] GET /api/platform/organizations?limit=100 | IP: ::1
+✅ [2026-11-25T07:44:37.170Z] GET /api/platform/revenue/analytics | Status: 304 | 196ms
+✅ [2026-11-25T07:44:37.172Z] GET /api/platform/invoices | Status: 304 | 237ms
+✅ [2026-11-25T07:44:37.278Z] GET /api/platform/organizations?limit=100 | Status: 304 | 269ms
+➡️  [2026-11-25T07:46:24.678Z] POST /api/auth/login | IP: ::1
+✅ [2026-11-25T07:46:25.952Z] POST /api/auth/login | Status: 200 | 1274ms
+🔌 Raw engine connection: uiDVlElzD77kD_vcAAAA
+➡️  [2026-11-25T07:46:26.024Z] GET /api/notifications/me?page=1&limit=6 | IP: ::1
+➡️  [2026-11-25T07:46:26.030Z] GET /api/dashboard/stats | IP: ::1
+🔌 Raw engine connection: lcY_knACyWTMY5ozAAAB
+✅ [2026-11-25T07:46:26.482Z] GET /api/notifications/me?page=1&limit=6 | Status: 200 | 458ms
+➡️  [2026-11-25T07:46:26.485Z] GET /api/notifications/me?page=1&limit=6 | IP: ::1
+✅ [2026-11-25T07:46:26.505Z] GET /api/dashboard/stats | Status: 304 | 475ms
+➡️  [2026-11-25T07:46:26.507Z] GET /api/dashboard/stats | IP: ::1
+➡️  [2026-11-25T07:46:26.513Z] GET /api/attendance/today | IP: ::1
+✅ [2026-11-25T07:46:26.700Z] GET /api/notifications/me?page=1&limit=6 | Status: 304 | 215ms
+✅ [2026-11-25T07:46:26.757Z] GET /api/attendance/today | Status: 304 | 244ms
+➡️  [2026-11-25T07:46:26.774Z] GET /api/dashboard/recent-activity?limit=12 | IP: ::1
+➡️  [2026-11-25T07:46:26.777Z] GET /api/dashboard/department-stats | IP: ::1
+➡️  [2026-11-25T07:46:26.781Z] GET /api/dashboard/attendance-overview?month=11&year=2026 | IP: ::1
+➡️  [2026-11-25T07:46:26.786Z] GET /api/employees/6aabc3d19bcbc0ccb3dd01b9/availability-status | IP: ::1
+➡️  [2026-11-25T07:46:26.791Z] GET /api/dashboard/leave-overview?year=2026 | IP: ::1
+✅ [2026-11-25T07:46:26.998Z] GET /api/employees/6aabc3d19bcbc0ccb3dd01b9/availability-status | Status: 304 | 212ms
+➡️  [2026-11-25T07:46:27.000Z] GET /api/dashboard/employee-growth?year=2026 | IP: ::1
+✅ [2026-11-25T07:46:27.005Z] GET /api/dashboard/leave-overview?year=2026 | Status: 304 | 214ms
+➡️  [2026-11-25T07:46:27.007Z] GET /api/dashboard/celebrations?page=1&limit=5 | IP: ::1
+✅ [2026-11-25T07:46:27.016Z] GET /api/dashboard/recent-activity?limit=12 | Status: 304 | 242ms
+✅ [2026-11-25T07:46:27.018Z] GET /api/dashboard/department-stats | Status: 304 | 241ms
+✅ [2026-11-25T07:46:27.208Z] GET /api/dashboard/celebrations?page=1&limit=5 | Status: 304 | 201ms
+✅ [2026-11-25T07:46:27.245Z] GET /api/dashboard/attendance-overview?month=11&year=2026 | Status: 304 | 464ms
+✅ [2026-11-25T07:46:27.304Z] GET /api/dashboard/stats | Status: 304 | 797ms
+➡️  [2026-11-25T07:46:27.313Z] GET /api/attendance/today | IP: ::1
+✅ [2026-11-25T07:46:27.537Z] GET /api/attendance/today | Status: 304 | 224ms
+➡️  [2026-11-25T07:46:27.543Z] GET /api/dashboard/recent-activity?limit=12 | IP: ::1
+➡️  [2026-11-25T07:46:27.545Z] GET /api/dashboard/department-stats | IP: ::1
+➡️  [2026-11-25T07:46:27.547Z] GET /api/employees/6aabc3d19bcbc0ccb3dd01b9/availability-status | IP: ::1
+➡️  [2026-11-25T07:46:27.551Z] GET /api/dashboard/attendance-overview?month=11&year=2026 | IP: ::1
+➡️  [2026-11-25T07:46:27.553Z] GET /api/dashboard/leave-overview?year=2026 | IP: ::1
+✅ [2026-11-25T07:46:27.874Z] GET /api/dashboard/employee-growth?year=2026 | Status: 304 | 874ms
+➡️  [2026-11-25T07:46:27.883Z] GET /api/dashboard/celebrations?page=1&limit=5 | IP: ::1
+✅ [2026-11-25T07:46:27.984Z] GET /api/dashboard/leave-overview?year=2026 | Status: 304 | 431ms
+✅ [2026-11-25T07:46:27.985Z] GET /api/employees/6aabc3d19bcbc0ccb3dd01b9/availability-status | Status: 304 | 438ms
+➡️  [2026-11-25T07:46:27.986Z] GET /api/dashboard/employee-growth?year=2026 | IP: ::1
+✅ [2026-11-25T07:46:27.998Z] GET /api/dashboard/attendance-overview?month=11&year=2026 | Status: 304 | 447ms
+✅ [2026-11-25T07:46:28.033Z] GET /api/dashboard/department-stats | Status: 304 | 488ms
+✅ [2026-11-25T07:46:28.357Z] GET /api/dashboard/recent-activity?limit=12 | Status: 304 | 814ms
+✅ [2026-11-25T07:46:28.363Z] GET /api/dashboard/celebrations?page=1&limit=5 | Status: 304 | 480ms
+✅ [2026-11-25T07:46:28.585Z] GET /api/dashboard/employee-growth?year=2026 | Status: 304 | 599ms
+➡️  [2026-11-25T07:46:42.487Z] POST /api/attendance/check-in | IP: ::1
+⚠️ [2026-11-25T07:46:43.010Z] POST /api/attendance/check-in | Status: 403 | 523ms

@@ -3,6 +3,11 @@ const mongoose = require('mongoose');
 
 const policyAcknowledgementSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     policy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'CompanyPolicy',

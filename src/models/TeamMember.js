@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const teamMemberSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   name: { type: String, required: true, trim: true },
   role: { type: String, required: true },
   bio: String,

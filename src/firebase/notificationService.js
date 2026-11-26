@@ -36,13 +36,13 @@ const CALL_TEMPLATES = {
 };
 
 const INTERACTION_TEMPLATES = {
-  viewed_profile:    (n) => ({ title: '👀 Profile Viewed',    body: `${n} viewed your profile`,      action: 'VIEW_PROFILE' }),
-  viewed_contact:    (n) => ({ title: '📞 Contact Viewed',    body: `${n} viewed your contact info`, action: 'VIEW_CONTACT' }),
-  messaged:          (n, msg) => ({ title: '💬 New Message',  body: msg || `${n} sent you a message`, action: 'VIEW_MESSAGES' }),
-  shared_profile:    (n) => ({ title: '📤 Profile Shared',    body: `${n} shared your profile`,      action: 'VIEW_PROFILE' }),
-  saved_contact:     (n) => ({ title: '⭐ Contact Saved',     body: `${n} saved your contact`,       action: 'VIEW_CONTACT' }),
-  downloaded_resume: (n) => ({ title: '📥 Resume Downloaded', body: `${n} downloaded your resume`,   action: 'VIEW_RESUME' }),
-  started_call:      (n) => ({ title: '📞 Call Initiated',    body: `${n} started a call with you`,  action: 'VIEW_CALL' }),
+  viewed_profile: (n) => ({ title: '👀 Profile Viewed', body: `${n} viewed your profile`, action: 'VIEW_PROFILE' }),
+  viewed_contact: (n) => ({ title: '📞 Contact Viewed', body: `${n} viewed your contact info`, action: 'VIEW_CONTACT' }),
+  messaged: (n, msg) => ({ title: '💬 New Message', body: msg || `${n} sent you a message`, action: 'VIEW_MESSAGES' }),
+  shared_profile: (n) => ({ title: '📤 Profile Shared', body: `${n} shared your profile`, action: 'VIEW_PROFILE' }),
+  saved_contact: (n) => ({ title: '⭐ Contact Saved', body: `${n} saved your contact`, action: 'VIEW_CONTACT' }),
+  downloaded_resume: (n) => ({ title: '📥 Resume Downloaded', body: `${n} downloaded your resume`, action: 'VIEW_RESUME' }),
+  started_call: (n) => ({ title: '📞 Call Initiated', body: `${n} started a call with you`, action: 'VIEW_CALL' }),
 };
 
 // ============================================================================
@@ -316,20 +316,21 @@ class NotificationService {
     const { userIds = [], roles = [], title, message, type = 'general', link, meta = {}, isGlobal = false } = payload;
     const { skipFcm = false, skipSocket = false, urgent = false } = opts;
 
+    const orgId = actor?.organization?._id || actor?.organization || payload.organization || null;
     const targets = new Map();
     for (const id of userIds) {
       const uid = id.toString();
       targets.set(uid, { userId: uid, role: null, isGlobal });
     }
     if (roles.length) {
-      for (const r of await this.resolveRecipientsForRoles(roles)) {
+      for (const r of await this.resolveRecipientsForRoles(roles, orgId)) {
         const uid = r.userId.toString();
         if (!targets.has(uid)) targets.set(uid, { userId: uid, role: r.role, isGlobal: r.isGlobal || isGlobal });
       }
     }
     if (!targets.size) return { docs: [], recipientIds: [], fcm: null };
 
-    const base = { title, message, type, link, meta, createdBy: actor?._id };
+    const base = { title, message, type, link, meta, createdBy: actor?._id, organization: orgId };
     const docs = [...targets.values()].map((t) => ({ ...base, user: t.userId, role: t.role, isGlobal: t.isGlobal }));
     const inserted = await Notification.insertMany(docs);
     const recipientIds = [...targets.keys()];
@@ -397,8 +398,16 @@ class NotificationService {
     meta = {},
     createdBy,
     isGlobal = false,
+    organization = null,
   }) {
     if (!createdBy) throw new Error('sendRoleBasedNotification: createdBy is required');
+
+    let orgId = organization;
+    if (!orgId) {
+      const creator = await User.findById(createdBy).select('organization').lean();
+      orgId = creator?.organization || null;
+    }
+    const orgFilter = orgId ? { organization: orgId } : {};
 
     const rows = [];
     const seen = new Set();
@@ -406,20 +415,20 @@ class NotificationService {
       const id = toStr(u._id);
       if (seen.has(id)) return;
       seen.add(id);
-      rows.push({ title, message, type, user: u._id, role: u.role, isGlobal, meta, createdBy, ...extra });
+      rows.push({ title, message, type, user: u._id, role: u.role, isGlobal, meta, createdBy, organization: orgId, ...extra });
     };
 
     if (targetUsers?.length) {
-      (await User.find({ _id: { $in: targetUsers } }).select('_id role').lean()).forEach((u) => add(u));
+      (await User.find({ _id: { $in: targetUsers }, ...orgFilter }).select('_id role').lean()).forEach((u) => add(u));
     }
 
     if (targetRoles?.length) {
       if (targetRoles.includes('all')) {
-        for await (const u of User.find({ isActive: true }).select('_id role').lean().cursor()) {
+        for await (const u of User.find({ isActive: true, ...orgFilter }).select('_id role').lean().cursor()) {
           add(u, { isGlobal: true });
         }
       } else {
-        (await User.find({ role: { $in: targetRoles }, isActive: true }).select('_id role').lean()).forEach((u) => add(u));
+        (await User.find({ role: { $in: targetRoles }, isActive: true, ...orgFilter }).select('_id role').lean()).forEach((u) => add(u));
       }
     }
 
@@ -586,12 +595,23 @@ class NotificationService {
     const userId = rawId ? rawId.toString() : '';
     const userObjId = rawId && mongoose.Types.ObjectId.isValid(rawId) ? new mongoose.Types.ObjectId(rawId) : null;
     const role = normalizeRoleName(user.role);
-    if (role === ACCESS_ROLES.SUPER_ADMIN) return { deleted: false };
+    const orgId = user.organization?._id || user.organization || null;
+
+    if (role === 'platform_superadmin' || role === 'platform_admin') {
+      return { deleted: false };
+    }
+
+    const orgFilter = orgId ? { organization: orgId } : {};
+
+    if (role === ACCESS_ROLES.SUPER_ADMIN) {
+      return { deleted: false, ...orgFilter };
+    }
 
     // Own tier is covered by `user: userId`; only lower tiers (and 'all') are visible role-wide.
     const visible = this._visibleRoles(role).filter((r) => r !== role);
     return {
       deleted: false,
+      ...orgFilter,
       $or: [
         ...(userObjId ? [{ user: userObjId }] : []),
         { user: userId },
@@ -603,6 +623,10 @@ class NotificationService {
 
   canUserActOnNotification(user, notification) {
     const role = normalizeRoleName(user.role);
+    if (role === 'platform_superadmin' || role === 'platform_admin') return true;
+    const userOrg = (user.organization?._id || user.organization || '').toString();
+    const notifOrg = (notification.organization?._id || notification.organization || '').toString();
+    if (userOrg && notifOrg && userOrg !== notifOrg) return false;
     if (role === ACCESS_ROLES.SUPER_ADMIN) return true;
     if (notification.user && notification.user.toString() === user._id.toString()) return true;
     if (notification.isGlobal) return true;
@@ -616,15 +640,16 @@ class NotificationService {
     return tiers[role] ? [...tiers[role], 'all'] : [];
   }
 
-  async resolveRecipientsForRoles(roles) {
+  async resolveRecipientsForRoles(roles, organization = null) {
     const recipients = [];
+    const orgFilter = organization ? { organization } : {};
     if (roles.includes('all')) {
-      const users = await User.find({ isActive: true }).select('_id').lean();
+      const users = await User.find({ isActive: true, ...orgFilter }).select('_id').lean();
       recipients.push(...users.map((u) => ({ userId: u._id, role: 'all', isGlobal: true })));
     }
     const specific = roles.filter((r) => r !== 'all');
     if (specific.length) {
-      const users = await User.find({ role: { $in: specific }, isActive: true }).select('_id role').lean();
+      const users = await User.find({ role: { $in: specific }, isActive: true, ...orgFilter }).select('_id role').lean();
       recipients.push(...users.map((u) => ({ userId: u._id, role: u.role })));
     }
     return recipients;

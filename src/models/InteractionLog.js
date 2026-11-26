@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const interactionLogSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   senderId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

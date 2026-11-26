@@ -77,8 +77,19 @@ function distanceToPolylineMeters(pLat, pLon, points) {
  * Returns:
  *   { allowed, reason, matchedLocation, nearestLocation, allLocations, message }
  */
-async function isWithinAnyGeoFence(latitude, longitude, userId, departmentId, gpsAccuracyMeters = 0) {
-  const locations = await GeoFenceLocation.find({ isActive: true }).lean();
+async function isWithinAnyGeoFence(latitude, longitude, userId, departmentId, gpsAccuracyMeters = 0, organization = null, preloadedLocations = null) {
+  let locations = preloadedLocations;
+  if (!locations) {
+    let org = organization;
+    if (!org && userId) {
+      const User = require('../models/User');
+      const u = await User.findById(userId).select('organization').lean();
+      if (u?.organization) org = u.organization;
+    }
+    const query = { isActive: true };
+    if (org) query.organization = org;
+    locations = await GeoFenceLocation.find(query).lean();
+  }
 
   // Filter by department/employee access
   const accessible = locations.filter((loc) => {

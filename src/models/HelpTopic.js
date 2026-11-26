@@ -2,10 +2,14 @@
 const mongoose = require('mongoose');
 
 const helpTopicSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   title: {
     type: String,
     required: [true, 'Title is required'],
-    unique: true,
     trim: true,
     minlength: [2, 'Title must be at least 2 characters'],
     maxlength: [100, 'Title cannot exceed 100 characters']
@@ -26,6 +30,8 @@ const helpTopicSchema = new mongoose.Schema({
 });
 
 // Ensure unique index
-helpTopicSchema.index({ title: 1 }, { unique: true });
+
+
+helpTopicSchema.index({ organization: 1, title: 1 }, { unique: true });
 
 module.exports = mongoose.model('HelpTopic', helpTopicSchema);

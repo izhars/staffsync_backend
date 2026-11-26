@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const faqSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   question: { type: String, required: true, trim: true },
   answer:   { type: String, required: true },
   category: {

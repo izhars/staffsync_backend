@@ -1,7 +1,8 @@
 // controllers/pollController.js
 const Poll = require('../models/Poll');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
-// ✅ Helper to format poll response for frontend
+// Helper to format poll response for frontend
 const formatPollForUser = (poll, userId) => {
   const totalVotes = poll.options.reduce((sum, opt) => sum + opt.votes, 0);
   return {
@@ -19,15 +20,17 @@ const formatPollForUser = (poll, userId) => {
     totalVotes,
     options: poll.options.map(opt => ({
       text: opt.text,
+      votes: opt.votes,
       _id: opt._id
     }))
   };
 };
 
-// ✅ CREATE a new poll
+// CREATE a new poll
 exports.create = async (req, res) => {
   try {
     const { q, opts, exp, multi, anon } = req.body;
+    const orgId = getTenantId(req);
 
     if (!q || !opts || opts.length < 2) {
       return res.status(400).json({
@@ -42,6 +45,7 @@ exports.create = async (req, res) => {
       expiresAt: exp || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       allowMultiple: multi || false,
       isAnonymous: anon !== false,
+      organization: orgId,
       createdBy: req.user.id
     });
 
@@ -59,92 +63,72 @@ exports.create = async (req, res) => {
   }
 };
 
-// ✅ LIST all polls (auto-close expired)
+// LIST all polls (scoped to tenant)
 exports.list = async (req, res) => {
   try {
     const now = new Date();
+    const tenantFilter = getTenantFilter(req);
 
-    // Auto-update expired polls
     await Poll.updateMany(
-      { expiresAt: { $lt: now }, isClosed: false },
+      { ...tenantFilter, expiresAt: { $lt: now }, isClosed: false },
       { $set: { isClosed: true } }
     );
 
-    const polls = await Poll.find({}).sort('-createdAt').lean();
+    const polls = await Poll.find(tenantFilter).sort('-createdAt').lean();
     const formattedPolls = polls.map(p => formatPollForUser(p, req.user.id));
 
     res.json({
       success: true,
+      count: formattedPolls.length,
       polls: formattedPolls
     });
   } catch (error) {
     console.error('List polls error:', error);
     res.status(500).json({
       success: false,
-      message: 'Failed to fetch polls',
-      polls: []
+      message: 'Failed to fetch polls'
     });
   }
 };
 
-
-// ✅ VOTE (supports multi-select)
+// VOTE
 exports.vote = async (req, res) => {
   try {
     const { id } = req.params;
     const opts = Array.isArray(req.body.opts) ? req.body.opts : [req.body.opts];
+    const tenantFilter = getTenantFilter(req);
 
-    const poll = await Poll.findById(id);
+    const poll = await Poll.findOne({ _id: id, ...tenantFilter });
 
     if (!poll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Poll not found'
-      });
+      return res.status(404).json({ success: false, message: 'Poll not found' });
     }
 
-    if (poll.isClosed) {
-      return res.status(400).json({
-        success: false,
-        message: 'Poll is closed'
-      });
+    if (poll.isClosed || new Date() > poll.expiresAt) {
+      return res.status(400).json({ success: false, message: 'Poll has ended' });
     }
 
-    if (new Date(poll.expiresAt) < new Date()) {
-      return res.status(400).json({
-        success: false,
-        message: 'Poll has expired'
-      });
-    }
+    const userId = req.user.id.toString();
+    const hasVoted = poll.votedUsers && poll.votedUsers.some(u => u.toString() === userId);
 
-    if (poll.votedUsers.map(u => u.toString()).includes(req.user.id.toString())) {
-      return res.status(400).json({
-        success: false,
-        message: 'You have already voted'
-      });
+    if (hasVoted) {
+      return res.status(400).json({ success: false, message: 'You have already voted' });
     }
 
     if (!poll.allowMultiple && opts.length > 1) {
-      return res.status(400).json({
-        success: false,
-        message: 'This poll allows only one choice'
-      });
+      return res.status(400).json({ success: false, message: 'This poll allows only one choice' });
     }
 
-    // Validate option indices
-    const invalidOpts = opts.filter(i => i < 0 || i >= poll.options.length);
-    if (invalidOpts.length > 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid option selected'
-      });
-    }
-
-    // Increment votes for selected options
     opts.forEach(i => {
-      poll.options[i].votes += 1;
+      if (typeof i === 'number' && poll.options[i]) {
+        poll.options[i].votes += 1;
+      } else {
+        const opt = poll.options.id(i);
+        if (opt) opt.votes += 1;
+      }
     });
 
+    poll.votedUsers = poll.votedUsers || [];
     poll.votedUsers.push(req.user.id);
     await poll.save();
 
@@ -155,56 +139,48 @@ exports.vote = async (req, res) => {
     });
   } catch (error) {
     console.error('Vote error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to record vote'
-    });
+    res.status(500).json({ success: false, message: 'Failed to record vote' });
   }
 };
 
-// ✅ RESULTS (with chart data)
+// RESULTS
 exports.results = async (req, res) => {
   try {
-    const poll = await Poll.findById(req.params.id).lean();
+    const tenantFilter = getTenantFilter(req);
+    const poll = await Poll.findOne({ _id: req.params.id, ...tenantFilter }).lean();
 
     if (!poll) {
-      return res.status(404).json({
-        success: false,
-        message: 'Poll not found'
-      });
+      return res.status(404).json({ success: false, message: 'Poll not found' });
     }
 
     const total = poll.options.reduce((s, o) => s + o.votes, 0) || 1;
-
     const chartData = poll.options.map((o, i) => ({
       label: o.text,
       value: o.votes,
       percent: Math.round((o.votes / total) * 100),
-      color: `hsl(${(i * 360) / poll.options.length}, 70%, 50%)`
+      color: `hsl(${(i * 360) / (poll.options.length || 1)}, 70%, 50%)`
     }));
 
     res.json({
       success: true,
       poll: {
         ...poll,
-        totalVotes: total,
+        totalVotes: poll.options.reduce((s, o) => s + o.votes, 0),
         chartData
       }
     });
   } catch (error) {
     console.error('Results error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch results'
-    });
+    res.status(500).json({ success: false, message: 'Failed to fetch results' });
   }
 };
 
-// ✅ EDIT poll
+// EDIT poll
 exports.edit = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const poll = await Poll.findOneAndUpdate(
-      { _id: req.params.id, createdBy: req.user.id },
+      { _id: req.params.id, ...tenantFilter },
       req.body,
       { new: true }
     );
@@ -212,7 +188,7 @@ exports.edit = async (req, res) => {
     if (!poll) {
       return res.status(404).json({
         success: false,
-        message: 'Poll not found or unauthorized'
+        message: 'Poll not found'
       });
     }
 
@@ -230,11 +206,12 @@ exports.edit = async (req, res) => {
   }
 };
 
-// ✅ CLOSE poll
+// CLOSE poll
 exports.close = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const poll = await Poll.findOneAndUpdate(
-      { _id: req.params.id, createdBy: req.user.id },
+      { _id: req.params.id, ...tenantFilter },
       { isClosed: true },
       { new: true }
     );
@@ -242,7 +219,7 @@ exports.close = async (req, res) => {
     if (!poll) {
       return res.status(404).json({
         success: false,
-        message: 'Poll not found or unauthorized'
+        message: 'Poll not found'
       });
     }
 
@@ -260,18 +237,19 @@ exports.close = async (req, res) => {
   }
 };
 
-// ✅ DELETE poll
+// DELETE poll
 exports.remove = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const result = await Poll.deleteOne({
       _id: req.params.id,
-      createdBy: req.user.id
+      ...tenantFilter
     });
 
     if (result.deletedCount === 0) {
       return res.status(404).json({
         success: false,
-        message: 'Poll not found or unauthorized'
+        message: 'Poll not found'
       });
     }
 

@@ -5,10 +5,13 @@ const Department = require('../models/Department');
 const Holiday = require('../models/Holiday');
 const Leave = require('../models/Leave');
 const ComboOff = require('../models/ComboOff');
+const Shift = require('../models/Shift');
+const GeoFenceLocation = require('../models/GeoFenceLocation');
 const moment = require('moment-timezone');
 const RestrictedHolidayUsage = require('../models/RestrictedHolidayUsage');
 const { isWithinAnyGeoFence } = require('../utils/geoFence');
 const { ACCESS_ROLES, NON_ADMIN_ROLES } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { onPunchIn, onPunchOut } = require('../utils/attendanceNotifications');
 const { sendNotification } = require('../firebase/notificationService');
 const {
@@ -51,16 +54,17 @@ exports.checkIn = async (req, res) => {
   try {
     const { latitude, longitude, address, deviceInfo, faceEmbedding } = req.body;
 
-    // ── 0. Fetch user ─────────────────────────────────────────────────
-    const user = await User.findById(req.user.id).select(
-      'weekendType department role'
-    );
+    // ── 0. Fetch user with shift & organization in ONE query ────────────────
+    const user = await User.findById(req.user.id)
+      .select('weekendType department role organization shift')
+      .populate('shift')
+      .lean();
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
     // ── 0b. Resolve shift + shift date (overnight-aware) ──────────────
-    const shiftDoc = await resolveUserShift(req.user.id);
+    const shiftDoc = user.shift?.isActive ? user.shift : await Shift.getDefaultShift();
     const snap = snapshotShift(shiftDoc);
     const checkInTime = getISTDate();
     const nowIST = moment(checkInTime).tz(TZ);
@@ -96,17 +100,42 @@ exports.checkIn = async (req, res) => {
       });
     }
 
-    // ── 1b. Face verification (mobile, non-privileged employees) ──────
     const requiresFace =
       verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
 
+    // ── 1b. Parallel pre-fetch for all independent database queries ───
+    const tenantFilter = getTenantFilter(req);
+    const orgId = user.organization || getTenantId(req);
+
+    const [faceRecord, geoLocations, holiday, leave, existingAttendance] = await Promise.all([
+      requiresFace ? FaceEmbedding.findOne({ employee: req.user.id, isActive: true }).lean() : Promise.resolve(null),
+      hasCoords ? GeoFenceLocation.find({ isActive: true, ...(orgId ? { organization: orgId } : {}) }).lean() : Promise.resolve([]),
+      Holiday.findOne({
+        ...tenantFilter,
+        date: { $gte: todayStart, $lt: tomorrowStart },
+        isActive: true,
+      }).lean(),
+      Leave.findOne({
+        employee: req.user.id,
+        status: 'approved',
+        startDate: { $lt: tomorrowStart },
+        endDate: { $gte: todayStart },
+      }).lean(),
+      Attendance.findOne({
+        employee: req.user.id,
+        date: { $gte: todayStart, $lt: tomorrowStart },
+      }),
+    ]);
+
+    // ── 1c. Face verification (in-memory with pre-loaded record) ───────
     let faceResult = null;
     if (requiresFace) {
       faceResult = await verifyEmployeeFace(
         FaceEmbedding,
         req.user.id,
         faceEmbedding,
-        FACE_MATCH_THRESHOLD
+        FACE_MATCH_THRESHOLD,
+        faceRecord
       );
       if (!faceResult.ok) {
         return res.status(faceResult.status).json({
@@ -118,7 +147,7 @@ exports.checkIn = async (req, res) => {
       }
     }
 
-    // ── 2. Geo-fence (only if GPS present) ────────────────────────────
+    // ── 2. Geo-fence (in-memory with pre-loaded locations) ─────────────
     let geoCheck = {
       allowed: true,
       reason: 'SKIPPED_NO_GPS',
@@ -130,7 +159,10 @@ exports.checkIn = async (req, res) => {
         parseFloat(latitude),
         parseFloat(longitude),
         req.user.id,
-        user?.department
+        user?.department,
+        0,
+        orgId,
+        geoLocations
       );
 
       if (!geoCheck.allowed && PRIVILEGED_ROLES.includes(user.role)) {
@@ -161,11 +193,6 @@ exports.checkIn = async (req, res) => {
 
     const startOfDay = todayStart;
     const endOfDay = tomorrowStart;
-
-    const holiday = await Holiday.findOne({
-      date: { $gte: startOfDay, $lt: endOfDay },
-      isActive: true,
-    });
 
     let comboOff = null;
     let isRestrictedHoliday = false;
@@ -248,16 +275,7 @@ exports.checkIn = async (req, res) => {
       }
     }
 
-    // ── 4. Leave check (FIXED) ────────────────────────────────────────
-    // Matches a leave if TODAY (in IST) falls within [startDate, endDate] inclusive,
-    // regardless of whether endDate is stored as midnight, end-of-day, or next-day-start.
-    const leave = await Leave.findOne({
-      employee: req.user.id,
-      status: 'approved',
-      startDate: { $lt: tomorrowStart },     // leave starts before tomorrow
-      endDate: { $gte: todayStart },         // leave ends on/after today start
-    });
-
+    // ── 4. Leave check (pre-fetched) ──────────────────────────────────
     if (leave) {
       if (leave.leaveDuration === 'full') {
         return res.status(400).json({
@@ -302,12 +320,7 @@ exports.checkIn = async (req, res) => {
     }
     const { isLate, lateBy, isHalfDay } = shiftEval;
 
-    // ── 6. Already checked in? ────────────────────────────────────────
-    const existingAttendance = await Attendance.findOne({
-      employee: req.user.id,
-      date: { $gte: todayStart, $lt: tomorrowStart },
-    });
-
+    // ── 6. Already checked in? (pre-fetched) ──────────────────────────
     if (existingAttendance?.checkIn?.time) {
       return res.status(400).json({
         success: false,
@@ -348,25 +361,45 @@ exports.checkIn = async (req, res) => {
     const status = isHalfDay ? 'half-day' : 'present';
 
     let attendance;
-    if (existingAttendance) {
-      existingAttendance.checkIn = punchPayload;
-      existingAttendance.status = status;
-      existingAttendance.isLate = isLate;
-      existingAttendance.lateBy = lateBy;
-      existingAttendance.shift = shiftDoc?._id ?? null;
-      existingAttendance.shiftSnapshot = snap;
-      attendance = await existingAttendance.save();
-    } else {
-      attendance = await Attendance.create({
-        employee: req.user.id,
-        date: todayStart,                 // store normalized start of IST day
-        checkIn: punchPayload,
-        status,
-        isLate,
-        lateBy,
-        shift: shiftDoc?._id ?? null,
-        shiftSnapshot: snap,
-      });
+    try {
+      if (existingAttendance) {
+        if (!existingAttendance.organization) {
+          existingAttendance.organization = getTenantId(req);
+        }
+        existingAttendance.checkIn = punchPayload;
+        existingAttendance.status = status;
+        existingAttendance.isLate = isLate;
+        existingAttendance.lateBy = lateBy;
+        existingAttendance.shift = shiftDoc?._id ?? null;
+        existingAttendance.shiftSnapshot = snap;
+        attendance = await existingAttendance.save();
+      } else {
+        attendance = await Attendance.create({
+          organization: getTenantId(req),
+          employee: req.user.id,
+          date: todayStart,                 // store normalized start of IST day
+          checkIn: punchPayload,
+          status,
+          isLate,
+          lateBy,
+          shift: shiftDoc?._id ?? null,
+          shiftSnapshot: snap,
+        });
+      }
+    } catch (saveErr) {
+      if (saveErr.code === 11000) {
+        // Race condition: another concurrent punch-in succeeded
+        const existing = await Attendance.findOne({
+          employee: req.user.id,
+          date: { $gte: todayStart, $lt: tomorrowStart },
+        });
+        return res.status(400).json({
+          success: false,
+          message: 'Already checked in today',
+          checkInTime: existing?.checkIn?.time ? formatISTTime(existing.checkIn.time) : null,
+        });
+      }
+      throw saveErr;
     }
 
     // ── 8. Mark Combo Off as earned ───────────────────────────────────
@@ -451,8 +484,11 @@ exports.checkOut = async (req, res) => {
   try {
     const { latitude, longitude, address, deviceInfo, faceEmbedding } = req.body;
 
-    // ── 0. Fetch user ─────────────────────────────────────────────────
-    const user = await User.findById(req.user.id).select('department role');
+    // ── 0. Fetch user with department, role, organization, shift in ONE query ─
+    const user = await User.findById(req.user.id)
+      .select('department role organization shift')
+      .populate('shift')
+      .lean();
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
@@ -480,17 +516,40 @@ exports.checkOut = async (req, res) => {
       });
     }
 
-    // ── 1b. Face verification (mobile, non-privileged employees) ──────
     const requiresFace =
       verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
 
+    // ── 1b. Dates & Parallel Pre-fetch ────────────────────────────────
+    const nowIST = moment(getISTDate()).tz(TZ);
+    const todayStart = nowIST.clone().startOf('day').toDate();
+    const tomorrowStart = nowIST.clone().add(1, 'day').startOf('day').toDate();
+    const yesterdayStart = nowIST.clone().subtract(1, 'day').startOf('day').toDate();
+    const orgId = user.organization || getTenantId(req);
+
+    const [faceRecord, geoLocations, todayAttendance, prevNightAttendance] = await Promise.all([
+      requiresFace ? FaceEmbedding.findOne({ employee: req.user.id, isActive: true }).lean() : Promise.resolve(null),
+      hasCoords ? GeoFenceLocation.find({ isActive: true, ...(orgId ? { organization: orgId } : {}) }).lean() : Promise.resolve([]),
+      Attendance.findOne({
+        employee: req.user.id,
+        date: { $gte: todayStart, $lt: tomorrowStart },
+      }),
+      Attendance.findOne({
+        employee: req.user.id,
+        date: { $gte: yesterdayStart, $lt: todayStart },
+        'checkIn.time': { $ne: null },
+        'checkOut.time': null,
+      }),
+    ]);
+
+    // ── 1c. Face verification (in-memory with pre-loaded record) ───────
     let faceResult = null;
     if (requiresFace) {
       faceResult = await verifyEmployeeFace(
         FaceEmbedding,
         req.user.id,
         faceEmbedding,
-        FACE_MATCH_THRESHOLD
+        FACE_MATCH_THRESHOLD,
+        faceRecord
       );
       if (!faceResult.ok) {
         return res.status(faceResult.status).json({
@@ -502,7 +561,7 @@ exports.checkOut = async (req, res) => {
       }
     }
 
-    // ── 2. Geo-fence (only if GPS) ────────────────────────────────────
+    // ── 2. Geo-fence (in-memory with pre-loaded locations) ─────────────
     let geoCheck = {
       allowed: true,
       reason: 'SKIPPED_NO_GPS',
@@ -514,7 +573,10 @@ exports.checkOut = async (req, res) => {
         parseFloat(latitude),
         parseFloat(longitude),
         req.user.id,
-        user?.department
+        user?.department,
+        0,
+        orgId,
+        geoLocations
       );
 
       if (!geoCheck.allowed && PRIVILEGED_ROLES.includes(user.role)) {
@@ -536,26 +598,13 @@ exports.checkOut = async (req, res) => {
       }
     }
 
-    // ── 3. Load attendance (today, or yesterday's open night shift) ───
-    const nowIST = moment(getISTDate()).tz(TZ);
-
-    const todayStart = nowIST.clone().startOf('day').toDate();
-    const tomorrowStart = nowIST.clone().add(1, 'day').startOf('day').toDate();
-    const yesterdayStart = nowIST.clone().subtract(1, 'day').startOf('day').toDate();
-
-    let attendance = await Attendance.findOne({
-      employee: req.user.id,
-      date: { $gte: todayStart, $lt: tomorrowStart },
-    });
+    // ── 3. Resolve attendance (today, or yesterday's open night shift) ──
+    let attendance = todayAttendance;
 
     if (!attendance?.checkIn?.time) {
-      const prev = await Attendance.findOne({
-        employee: req.user.id,
-        date: { $gte: yesterdayStart, $lt: todayStart },
-        'checkIn.time': { $ne: null },
-        'checkOut.time': null,
-      });
-      if (prev?.shiftSnapshot?.isNightShift) attendance = prev;
+      if (prevNightAttendance?.shiftSnapshot?.isNightShift) {
+        attendance = prevNightAttendance;
+      }
     }
 
     if (!attendance || !attendance.checkIn?.time) {
@@ -652,6 +701,7 @@ exports.checkOut = async (req, res) => {
     let restrictedHolidayInfo = null;
     try {
       const holiday = await Holiday.findOne({
+        ...getTenantFilter(req),
         date: { $gte: dayStart, $lt: dayEnd },
         isActive: true,
         category: 'Restricted',
@@ -833,6 +883,7 @@ exports.getMyAttendance = async (req, res) => {
         .lean(),
 
       Holiday.find({
+        ...getTenantFilter(req),
         date: { $gte: startUTC, $lte: endUTC },
         isActive: true,
       }).lean(),
@@ -1066,7 +1117,8 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
       });
     }
 
-    const user = await User.findById(employeeId).select(
+    const tenantFilter = getTenantFilter(req);
+    const user = await User.findOne({ _id: employeeId, ...tenantFilter }).select(
       'name email employeeId department designation weekendType dateOfJoining createdAt'
     );
 
@@ -1163,6 +1215,7 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
         .lean(),
 
       Holiday.find({
+        ...tenantFilter,
         date: { $gte: startUTC, $lte: endUTC },
         isActive: true,
       })
@@ -1524,8 +1577,10 @@ exports.getAttendanceReport = async (req, res) => {
       endDate = moment.tz(getMonthEnd(selectedYear, selectedMonth), TIMEZONE);
     }
 
+    const tenantFilter = getTenantFilter(req);
+
     // Role-based scoping: Manager can only view their own department
-    const employeeQuery = { isActive: true };
+    const employeeQuery = { isActive: true, role: { $in: NON_ADMIN_ROLES }, ...tenantFilter };
     if (req.user && req.user.role === 'manager' && req.user.department) {
       employeeQuery.department = req.user.department;
     } else if (department) {
@@ -1572,19 +1627,23 @@ exports.getAttendanceReport = async (req, res) => {
     // Fetch related attendance documents in batch
     const [attendances, holidays, comboOffs, leaves] = await Promise.all([
       Attendance.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
       }).lean(),
       Holiday.find({
+        ...tenantFilter,
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
         isActive: true,
       }).lean(),
       ComboOff.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
         status: { $in: ['approved', 'earned', 'used'] },
       }).lean(),
       Leave.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         $or: [
           { startDate: { $lte: endDate.toDate() }, endDate: { $gte: startDate.toDate() } },
@@ -1923,7 +1982,8 @@ exports.getAttendanceReport = async (req, res) => {
 exports.updateAttendance = async (req, res) => {
   try {
     const { checkIn, checkOut, status, notes } = req.body;
-    const attendance = await Attendance.findById(req.params.attendanceId);
+    const tenantFilter = getTenantFilter(req);
+    const attendance = await Attendance.findOne({ _id: req.params.attendanceId, ...tenantFilter });
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found' });
     }
@@ -1958,13 +2018,15 @@ exports.markStatus = async (req, res) => {
   try {
     const { employeeId, date, status, notes } = req.body;
     const istDate = moment.tz(date, 'Asia/Kolkata').startOf('day').toDate();
-    let attendance = await Attendance.findOne({ employee: employeeId, date: istDate });
+    const tenantFilter = getTenantFilter(req);
+    let attendance = await Attendance.findOne({ employee: employeeId, date: istDate, ...tenantFilter });
     if (attendance) {
       attendance.status = status;
       attendance.notes = notes;
       await attendance.save();
     } else {
       attendance = await Attendance.create({
+        organization: getTenantId(req),
         employee: employeeId,
         date: istDate,
         status,
@@ -1993,15 +2055,18 @@ exports.markStatus = async (req, res) => {
 exports.bulkUploadAttendance = async (req, res) => {
   try {
     const { records } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const tenantOrgId = getTenantId(req);
     const results = [];
     for (const record of records) {
       const istDate = moment.tz(record.date, 'Asia/Kolkata').startOf('day').toDate();
-      const existing = await Attendance.findOne({ employee: record.employeeId, date: istDate });
+      const existing = await Attendance.findOne({ employee: record.employeeId, date: istDate, ...tenantFilter });
       if (existing) {
         results.push({ employeeId: record.employeeId, date: record.date, status: 'skipped', reason: 'Record exists' });
         continue;
       }
       const attendance = await Attendance.create({
+        organization: tenantOrgId,
         employee: record.employeeId,
         date: istDate,
         checkIn: record.checkIn ? { time: new Date(record.checkIn) } : null,
@@ -2023,18 +2088,21 @@ exports.bulkUploadAttendance = async (req, res) => {
 exports.getAttendanceSummary = async (req, res) => {
   try {
     const { department, startDate, endDate, month, year } = req.query;
+    const tenantFilter = getTenantFilter(req);
     const start = startDate
       ? moment.tz(startDate, 'Asia/Kolkata').startOf('day').toDate()
       : moment.tz({ year: Number(year) || moment().year(), month: (Number(month) || moment().month() + 1) - 1, day: 1 }, 'Asia/Kolkata').startOf('day').toDate();
     const end = endDate ? moment.tz(endDate, 'Asia/Kolkata').endOf('day').toDate() : moment(start).endOf('month').toDate();
-    const query = { date: { $gte: start, $lte: end } };
+    const query = { date: { $gte: start, $lte: end }, ...tenantFilter };
     if (department) {
-      const employees = await User.find({ department }).select('_id');
+      const employees = await User.find({ department, ...tenantFilter }).select('_id');
       query.employee = { $in: employees.map((e) => e._id) };
     }
     const attendance = await Attendance.find(query);
     const summary = {
-      totalEmployees: department ? await User.countDocuments({ department }) : await User.countDocuments(),
+      totalEmployees: department
+        ? await User.countDocuments({ department, ...tenantFilter })
+        : await User.countDocuments({ isActive: true, ...tenantFilter }),
       presentDays: attendance.filter((a) => a.status === 'present').length,
       absentDays: attendance.filter((a) => a.status === 'absent').length,
       totalWorkHours: attendance.reduce((sum, a) => sum + (a.workHours || 0), 0),
@@ -2053,7 +2121,8 @@ exports.getAttendanceSummary = async (req, res) => {
 exports.cancelAction = async (req, res) => {
   try {
     const { action } = req.query;
-    const attendance = await Attendance.findById(req.params.attendanceId);
+    const tenantFilter = getTenantFilter(req);
+    const attendance = await Attendance.findOne({ _id: req.params.attendanceId, ...tenantFilter });
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found' });
     }
@@ -2121,6 +2190,7 @@ exports.getAttendanceStatus = async (req, res) => {
 
     // 2. Holiday
     const holiday = await Holiday.findOne({
+      ...getTenantFilter(req),
       date: { $gte: today, $lt: new Date(today.getTime() + 86400000) },
       isActive: true,
     }).lean();
@@ -2173,8 +2243,9 @@ exports.getEmployeeAttendance = async (req, res) => {
   try {
     const { startDate, endDate, month, year } = req.query;
     const employeeId = req.params.employeeId;
+    const tenantFilter = getTenantFilter(req);
 
-    const user = await User.findById(employeeId).select(
+    const user = await User.findOne({ _id: employeeId, ...tenantFilter }).select(
       'firstName lastName fullName email employeeId weekendType dateOfJoining createdAt'
     );
 
@@ -2249,6 +2320,7 @@ exports.getEmployeeAttendance = async (req, res) => {
         .sort({ date: -1 })
         .lean(),
       Holiday.find({
+        ...getTenantFilter(req),
         date: { $gte: startUTC, $lte: endUTC },
         isActive: true,
       }).lean(),
@@ -2459,14 +2531,16 @@ exports.getEmployeeAttendance = async (req, res) => {
 exports.exportAttendance = async (req, res) => {
   try {
     const { department, startDate, endDate, format = 'json' } = req.query;
+    const tenantFilter = getTenantFilter(req);
     const query = {
+      ...tenantFilter,
       date: {
         $gte: moment.tz(startDate, 'Asia/Kolkata').startOf('day').toDate(),
         $lte: moment.tz(endDate, 'Asia/Kolkata').endOf('day').toDate(),
       },
     };
     if (department) {
-      const employees = await User.find({ department }).select('_id');
+      const employees = await User.find({ department, ...tenantFilter }).select('_id');
       query.employee = { $in: employees.map((e) => e._id) };
     }
     const attendance = await Attendance.find(query).populate('employee', 'firstName lastName employeeId');
@@ -2505,8 +2579,10 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
     const todayStart = moment().tz('Asia/Kolkata').startOf('day').toDate();
     const todayEnd = moment().tz('Asia/Kolkata').endOf('day').toDate();
     const { department } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
     const employeeQuery = {
+      ...tenantFilter,
       isActive: true,
       role: { $in: NON_ADMIN_ROLES }
     };
@@ -2533,6 +2609,7 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
 
     // Holiday — DO NOT early-return; use it as context
     const holiday = await Holiday.findOne({
+      ...tenantFilter,
       date: { $gte: todayStart, $lte: todayEnd },
       isActive: true,
     }).lean();
@@ -2541,11 +2618,13 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
 
     const [attendanceRecords, leaves, comboOffs] = await Promise.all([
       Attendance.find({
+        ...tenantFilter,
         date: { $gte: todayStart, $lte: todayEnd },
         employee: { $in: employeeIds },
       }).lean(),
 
       Leave.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         $or: [
           { startDate: { $lte: todayEnd }, endDate: { $gte: todayStart } },
@@ -2555,6 +2634,7 @@ exports.getTodayAllEmployeesAttendance = async (req, res) => {
       }).lean(),
 
       ComboOff.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         date: { $gte: todayStart, $lte: todayEnd },
         status: { $in: ['approved', 'used', 'earned'] },
@@ -2728,8 +2808,10 @@ exports.getAllEmployeesAttendance = async (req, res) => {
 
     const startOfDay = moment(targetDate).tz('Asia/Kolkata').startOf('day').toDate();
     const endOfDay = moment(targetDate).tz('Asia/Kolkata').endOf('day').toDate();
+    const tenantFilter = getTenantFilter(req);
 
     const employeeQuery = {
+      ...tenantFilter,
       isActive: true,
       role: { $in: NON_ADMIN_ROLES }
     };
@@ -2758,17 +2840,20 @@ exports.getAllEmployeesAttendance = async (req, res) => {
 
     // Holiday — no early return, treat as context
     const holiday = await Holiday.findOne({
+      ...tenantFilter,
       date: { $gte: startOfDay, $lte: endOfDay },
       isActive: true,
     }).lean();
 
     const [attendanceRecords, leaves, comboOffs] = await Promise.all([
       Attendance.find({
+        ...tenantFilter,
         date: { $gte: startOfDay, $lte: endOfDay },
         employee: { $in: employeeIds },
       }).lean(),
 
       Leave.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         $or: [
           { startDate: { $lte: endOfDay }, endDate: { $gte: startOfDay } },
@@ -2778,6 +2863,7 @@ exports.getAllEmployeesAttendance = async (req, res) => {
       }).lean(),
 
       ComboOff.find({
+        ...tenantFilter,
         employee: { $in: employeeIds },
         date: { $gte: startOfDay, $lte: endOfDay },
         status: { $in: ['approved', 'used', 'earned'] },
@@ -3161,7 +3247,9 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     );
 
     // ── Employees ───────────────────────────────────────────────────────
+    const tenantFilter = getTenantFilter(req);
     const employeeQuery = {
+      ...tenantFilter,
       isActive: true,
       role: { $nin: ["admin", "superadmin"] },
     };
@@ -3187,20 +3275,29 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
         .json({ success: false, message: "No employees found" });
     }
 
+    const employeeIds = employees.map((e) => e._id);
+
     // ── Fetch related data ──────────────────────────────────────────────
     const [attendances, holidays, comboOffs, leaves] = await Promise.all([
       Attendance.find({
+        ...tenantFilter,
+        employee: { $in: employeeIds },
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
       }).lean(),
       Holiday.find({
+        ...tenantFilter,
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
         isActive: true,
       }).lean(),
       ComboOff.find({
+        ...tenantFilter,
+        employee: { $in: employeeIds },
         date: { $gte: startDate.toDate(), $lte: endDate.toDate() },
         status: { $in: ["approved", "earned", "used"] },
       }).lean(),
       Leave.find({
+        ...tenantFilter,
+        employee: { $in: employeeIds },
         $or: [
           { startDate: { $lte: endDate.toDate() }, endDate: { $gte: startDate.toDate() } },
           { fromDate: { $lte: endDate.toDate() }, toDate: { $gte: startDate.toDate() } },
@@ -3521,7 +3618,8 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
     }
 
     // ── 1. Resolve employee ─────────────────────────────────────────────
-    const employee = await User.findById(employeeId)
+    const tenantFilter = getTenantFilter(req);
+    const employee = await User.findOne({ _id: employeeId, ...tenantFilter })
       .select(
         'firstName lastName employeeId email department designation weekendType role dateOfJoining isActive'
       )
@@ -3585,6 +3683,7 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
         .lean(),
 
       Holiday.find({
+        ...tenantFilter,
         date: { $gte: rangeStart.toDate(), $lte: rangeEnd.toDate() },
         isActive: true,
       }).lean(),
@@ -4160,6 +4259,7 @@ exports.requestRegularization = async (req, res) => {
     }
 
     const regularization = await AttendanceRegularization.create({
+      organization: getTenantId(req),
       employee: req.user.id,
       date: regDate.toDate(),
       requestedCheckIn: checkInDate,
@@ -4215,7 +4315,8 @@ exports.getMyRegularizations = async (req, res) => {
 exports.getAllRegularizations = async (req, res) => {
   try {
     const { status, department, employeeId, month, year } = req.query;
-    const userQuery = { isActive: true };
+    const tenantFilter = getTenantFilter(req);
+    const userQuery = { isActive: true, ...tenantFilter };
 
     if (req.user.role === 'manager' && req.user.department) {
       userQuery.department = req.user.department;
@@ -4227,7 +4328,7 @@ exports.getAllRegularizations = async (req, res) => {
     const targetUsers = await User.find(userQuery).select('_id').lean();
     const userIds = targetUsers.map((u) => u._id);
 
-    const query = { employee: { $in: userIds } };
+    const query = { employee: { $in: userIds }, ...tenantFilter };
     if (status) query.status = status;
 
     if (month && year) {
@@ -4265,7 +4366,8 @@ exports.reviewRegularization = async (req, res) => {
       });
     }
 
-    const regularization = await AttendanceRegularization.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const regularization = await AttendanceRegularization.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('employee', 'firstName lastName email department role');
 
     if (!regularization) {

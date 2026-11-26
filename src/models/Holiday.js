@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const HolidaySchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   name: { 
     type: String, 
     required: [true, 'Holiday name is required'],
@@ -11,7 +16,6 @@ const HolidaySchema = new mongoose.Schema({
   date: { 
     type: Date, 
     required: [true, 'Date is required'],
-    unique: true,
     validate: {
       validator: function(v) {
         return v instanceof Date && !isNaN(v.getTime());
@@ -157,6 +161,8 @@ HolidaySchema.virtual('isMandatory').get(function() {
 HolidaySchema.virtual('isRestricted').get(function() {
   return this.category === 'Restricted';
 });
+
+HolidaySchema.index({ organization: 1, date: 1 }, { unique: true });
 
 const Holiday = mongoose.model('Holiday', HolidaySchema);
 module.exports = Holiday;

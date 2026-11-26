@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const optionSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   text: {
     type: String,
     required: true,

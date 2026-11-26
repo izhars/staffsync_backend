@@ -5,17 +5,18 @@ const cloudinary = require('cloudinary').v2;
 const fs = require('fs').promises; // To delete temp files
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ======================
-// PUBLIC
+// PUBLIC / USER
 // ======================
 exports.getAboutInfo = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
   const [about, team] = await Promise.all([
-    About.findOne(),
-    TeamMember.find({ isActive: true }).sort({ order: 1, createdAt: -1 })
+    About.findOne(tenantFilter),
+    TeamMember.find({ isActive: true, ...tenantFilter }).sort({ order: 1, createdAt: -1 })
   ]);
 
-  // If no About document yet, return empty but valid structure
   if (!about) {
     return res.status(200).json({
       success: true,
@@ -47,12 +48,15 @@ exports.getAboutInfo = asyncHandler(async (req, res) => {
 // ADMIN: MAIN CONTENT
 // ======================
 exports.createOrUpdateAbout = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
+  const orgId = getTenantId(req);
+
   const updatedAbout = await About.findOneAndUpdate(
-    {}, // Match the single document
-    { ...req.body, updatedAt: Date.now() },
+    tenantFilter,
+    { ...req.body, organization: orgId, updatedAt: Date.now() },
     {
       new: true,
-      upsert: true,              // Create if doesn't exist
+      upsert: true,
       runValidators: true,
       setDefaultsOnInsert: true
     }
@@ -68,7 +72,8 @@ exports.createOrUpdateAbout = asyncHandler(async (req, res) => {
 // TIMELINE CRUD
 // ======================
 exports.addTimelineItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('Create main about content first', 400, {
       code: 'ABOUT_NOT_INITIALIZED',
@@ -87,7 +92,8 @@ exports.addTimelineItem = asyncHandler(async (req, res) => {
 });
 
 exports.updateTimelineItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('About content not found', 404, {
       code: 'ABOUT_NOT_FOUND',
@@ -101,7 +107,6 @@ exports.updateTimelineItem = asyncHandler(async (req, res) => {
     });
   }
 
-  // Update only provided fields
   Object.assign(item, req.body);
   await about.save();
 
@@ -112,7 +117,8 @@ exports.updateTimelineItem = asyncHandler(async (req, res) => {
 });
 
 exports.deleteTimelineItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('About content not found', 404, {
       code: 'ABOUT_NOT_FOUND',
@@ -139,7 +145,8 @@ exports.deleteTimelineItem = asyncHandler(async (req, res) => {
 // STATS CRUD
 // ======================
 exports.addStatItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('Create main about content first', 400, {
       code: 'ABOUT_NOT_INITIALIZED',
@@ -158,7 +165,8 @@ exports.addStatItem = asyncHandler(async (req, res) => {
 });
 
 exports.updateStatItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('About content not found', 404, {
       code: 'ABOUT_NOT_FOUND',
@@ -182,7 +190,8 @@ exports.updateStatItem = asyncHandler(async (req, res) => {
 });
 
 exports.deleteStatItem = asyncHandler(async (req, res) => {
-  const about = await About.findOne();
+  const tenantFilter = getTenantFilter(req);
+  const about = await About.findOne(tenantFilter);
   if (!about) {
     throw new AppError('About content not found', 404, {
       code: 'ABOUT_NOT_FOUND',
@@ -209,6 +218,7 @@ exports.deleteStatItem = asyncHandler(async (req, res) => {
 // TEAM MEMBERS
 // ======================
 exports.addTeamMember = asyncHandler(async (req, res) => {
+  const orgId = getTenantId(req);
   let imageUrl = req.body.imageUrl || null;
 
   if (req.file) {
@@ -217,16 +227,16 @@ exports.addTeamMember = asyncHandler(async (req, res) => {
       width: 400,
       height: 400,
       crop: 'fill',
-      gravity: 'face' // Better for portraits
+      gravity: 'face'
     });
     imageUrl = result.secure_url;
 
-    // Delete temp file
     await fs.unlink(req.file.path).catch(() => {});
   }
 
   const member = await TeamMember.create({
     ...req.body,
+    organization: orgId,
     imageUrl
   });
 
@@ -237,10 +247,10 @@ exports.addTeamMember = asyncHandler(async (req, res) => {
 });
 
 exports.updateTeamMember = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
   const updates = { ...req.body };
 
   if (req.file) {
-    // Upload new image
     const result = await cloudinary.uploader.upload(req.file.path, {
       folder: 'team',
       width: 400,
@@ -252,8 +262,8 @@ exports.updateTeamMember = asyncHandler(async (req, res) => {
     await fs.unlink(req.file.path).catch(() => {});
   }
 
-  const member = await TeamMember.findByIdAndUpdate(
-    req.params.id,
+  const member = await TeamMember.findOneAndUpdate(
+    { _id: req.params.id, ...tenantFilter },
     updates,
     { new: true, runValidators: true }
   );
@@ -271,16 +281,16 @@ exports.updateTeamMember = asyncHandler(async (req, res) => {
 });
 
 exports.deleteTeamMember = asyncHandler(async (req, res) => {
-  const member = await TeamMember.findById(req.params.id);
+  const tenantFilter = getTenantFilter(req);
+  const member = await TeamMember.findOne({ _id: req.params.id, ...tenantFilter });
   if (!member) {
     throw new AppError('Team member not found', 404, {
       code: 'TEAM_MEMBER_NOT_FOUND',
     });
   }
 
-  // Delete image from Cloudinary if exists
   if (member.imageUrl && member.imageUrl.includes('cloudinary')) {
-    const publicId = member.imageUrl.split('/').slice(-2).join('/').split('.')[0]; // team/abc123
+    const publicId = member.imageUrl.split('/').slice(-2).join('/').split('.')[0];
     await cloudinary.uploader.destroy(publicId).catch(() => {});
   }
 

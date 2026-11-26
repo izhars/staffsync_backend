@@ -3,17 +3,20 @@ const mongoose = require('mongoose');
 
 const shiftSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     name: {
       type: String,
       required: [true, 'Shift name is required'],
       trim: true,
-      unique: true,
       maxlength: 50,
     },
     code: {
       type: String,
       required: true,
-      unique: true,
       uppercase: true,
       trim: true,
       maxlength: 20,
@@ -139,17 +142,23 @@ shiftSchema.virtual('displayTiming').get(function () {
 // ── Pre-save: ensure only one default ──────────────────────────
 shiftSchema.pre('save', async function (next) {
   if (this.isDefault && this.isModified('isDefault')) {
+    const orgFilter = this.organization ? { organization: this.organization } : {};
     await this.constructor.updateMany(
-      { _id: { $ne: this._id }, isDefault: true },
+      { ...orgFilter, _id: { $ne: this._id }, isDefault: true },
       { $set: { isDefault: false } }
     );
   }
   next();
 });
 
+shiftSchema.index({ organization: 1, name: 1 }, { unique: true });
+shiftSchema.index({ organization: 1, code: 1 }, { unique: true });
+
 // ── Static: get default shift ──────────────────────────────────
-shiftSchema.statics.getDefaultShift = function () {
-  return this.findOne({ isDefault: true, isActive: true });
+shiftSchema.statics.getDefaultShift = function (orgId) {
+  const filter = { isDefault: true, isActive: true };
+  if (orgId) filter.organization = orgId;
+  return this.findOne(filter);
 };
 
 module.exports = mongoose.model('Shift', shiftSchema);

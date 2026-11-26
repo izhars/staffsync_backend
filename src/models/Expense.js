@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const expenseSchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   employee: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -73,5 +78,6 @@ const expenseSchema = new mongoose.Schema({
 expenseSchema.index({ employee: 1, status: 1, createdAt: -1 });
 expenseSchema.index({ status: 1, submittedAt: -1 });
 expenseSchema.index({ reimbursement: 1 });
+expenseSchema.index({ organization: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Expense', expenseSchema);

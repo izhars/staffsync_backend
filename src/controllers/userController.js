@@ -1,11 +1,14 @@
 const User = require('../models/User');
+const { getTenantFilter } = require('../utils/tenantFilter');
 
 exports.getUsersByRole = async (req, res) => {
   try {
     const { role } = req.query;
+    const tenantFilter = getTenantFilter(req);
     const users = await User.find({ 
       role, 
-      isActive: true 
+      isActive: true,
+      ...tenantFilter,
     }).select('userId name email department lastSeen');
 
     res.json(users);

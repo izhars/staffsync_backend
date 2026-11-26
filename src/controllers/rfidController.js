@@ -1,20 +1,18 @@
 // src/controllers/rfidController.js
+const mongoose = require('mongoose');
 const RfidScan = require('../models/RfidScan');
 const { uploadRfidImage, deleteRfidImage } = require('../middleware/upload');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 const createRfidScan = async (req, res) => {
   try {
-    console.log('📥 Incoming RFID Scan Request');
-    console.log('🧾 Raw req.body:', req.body);
-
     let rfidData;
 
-    // Parse RFID data (required)
     try {
-      rfidData = JSON.parse(req.body.rfid_data);
-      console.log('✅ Parsed rfid_data:', rfidData);
+      rfidData = typeof req.body.rfid_data === 'string'
+        ? JSON.parse(req.body.rfid_data)
+        : (req.body.rfid_data || req.body);
     } catch (err) {
-      console.error('❌ Failed to parse rfid_data:', err);
       return res.status(400).json({
         success: false,
         message: 'Invalid rfid_data JSON',
@@ -33,31 +31,22 @@ const createRfidScan = async (req, res) => {
       reader_name
     } = rfidData;
 
-    // Validate required fields
     const requiredFields = ['epc', 'rssi', 'count', 'total_reads', 'timestamp'];
     const missingFields = requiredFields.filter(field => !rfidData[field]);
 
     if (missingFields.length > 0) {
-      console.warn('⚠️ Missing RFID fields:', missingFields);
       return res.status(400).json({
         success: false,
         message: `Missing RFID fields: ${missingFields.join(', ')}`,
       });
     }
 
-    // Handle optional images
     const photos = [];
 
     if (req.files && Array.isArray(req.files) && req.files.length > 0) {
-      console.log(`🖼️ ${req.files.length} image(s) received for EPC: ${epc}`);
-      
       for (const file of req.files) {
         try {
-          if (!file.buffer) {
-            console.warn('⚠️ File missing buffer, skipping:', file.originalname);
-            continue;
-          }
-
+          if (!file.buffer) continue;
           const uploaded = await uploadRfidImage(file.buffer, epc, {
             originalName: file.originalname,
           });
@@ -73,15 +62,13 @@ const createRfidScan = async (req, res) => {
             size: uploaded.bytes,
             uploadDate: new Date(),
           });
-
-          console.log('☁️ Image uploaded:', uploaded.publicId);
         } catch (uploadErr) {
-          console.error('❌ Image upload failed:', uploadErr.message);
+          console.error('Image upload failed:', uploadErr.message);
         }
       }
-    } else {
-      console.log('ℹ️ No images uploaded');
     }
+
+    const orgId = getTenantId(req);
 
     const payload = {
       epc,
@@ -94,18 +81,11 @@ const createRfidScan = async (req, res) => {
       lane_name,
       reader_name,
       photos,
+      organization: orgId,
       scanReceivedAt: new Date(),
     };
 
-    console.log('🧩 Final DB payload:', {
-      ...payload,
-      photosCount: photos.length,
-      lane_info: lane_entry_id ? `Lane ${lane_entry_id} (${lane_name})` : 'No lane info'
-    });
-
     const scan = await RfidScan.create(payload);
-
-    console.log('✅ RFID scan saved:', scan._id);
 
     res.status(201).json({
       success: true,
@@ -130,7 +110,7 @@ const createRfidScan = async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('🔥 RFID scan creation error:', err);
+    console.error('RFID scan creation error:', err);
     res.status(500).json({
       success: false,
       message: 'Server error',
@@ -141,7 +121,8 @@ const createRfidScan = async (req, res) => {
 
 const getRecentScans = async (req, res) => {
   try {
-    const scans = await RfidScan.find()
+    const tenantFilter = getTenantFilter(req);
+    const scans = await RfidScan.find(tenantFilter)
       .sort({ createdAt: -1 })
       .limit(20)
       .select('epc rssi count timestamp lane_entry_id lane_name reader_name photos');
@@ -160,10 +141,16 @@ const getScansGroupedByDate = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(parseInt(req.query.limit) || 5, 20);
-
     const skip = (page - 1) * limit;
+    const orgId = getTenantId(req);
+
+    const matchStage = {};
+    if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+      matchStage.organization = new mongoose.Types.ObjectId(orgId);
+    }
 
     const pipeline = [
+      ...(Object.keys(matchStage).length ? [{ $match: matchStage }] : []),
       {
         $addFields: {
           scanDate: {
@@ -214,7 +201,7 @@ const getScansGroupedByDate = async (req, res) => {
 
     const result = await RfidScan.aggregate(pipeline);
 
-    const totalDates = result[0].meta[0]?.totalDates || 0;
+    const totalDates = result[0]?.meta[0]?.totalDates || 0;
     const totalPages = Math.ceil(totalDates / limit);
 
     res.json({
@@ -226,11 +213,11 @@ const getScansGroupedByDate = async (req, res) => {
         totalPages,
         hasNextPage: page < totalPages
       },
-      data: result[0].data
+      data: result[0]?.data || []
     });
 
   } catch (err) {
-    console.error('🔥 Date-wise pagination error:', err);
+    console.error('Date-wise pagination error:', err);
     res.status(500).json({
       success: false,
       message: 'Failed to fetch paginated date-wise RFID scans'
@@ -244,14 +231,17 @@ const getScansByLane = async (req, res) => {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(parseInt(req.query.limit) || 10, 50);
     const skip = (page - 1) * limit;
+    const tenantFilter = getTenantFilter(req);
 
-    const scans = await RfidScan.find({ lane_entry_id })
+    const query = { lane_entry_id, ...tenantFilter };
+
+    const scans = await RfidScan.find(query)
       .sort({ timestamp: -1 })
       .skip(skip)
       .limit(limit)
       .select('epc rssi count timestamp lane_entry_id lane_name reader_name photos');
 
-    const totalScans = await RfidScan.countDocuments({ lane_entry_id });
+    const totalScans = await RfidScan.countDocuments(query);
     const totalPages = Math.ceil(totalScans / limit);
 
     res.json({
@@ -272,11 +262,17 @@ const getScansByLane = async (req, res) => {
 
 const getLaneStatistics = async (req, res) => {
   try {
+    const orgId = getTenantId(req);
+    const matchStage = {
+      lane_entry_id: { $exists: true, $ne: null }
+    };
+    if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+      matchStage.organization = new mongoose.Types.ObjectId(orgId);
+    }
+
     const pipeline = [
       {
-        $match: {
-          lane_entry_id: { $exists: true, $ne: null }
-        }
+        $match: matchStage
       },
       {
         $group: {
@@ -310,14 +306,14 @@ const getLaneStatistics = async (req, res) => {
   }
 };
 
-
 const getOnlyMedia = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const scans = await RfidScan.find({
-      photos: { $exists: true, $ne: [] }
+      photos: { $exists: true, $ne: [] },
+      ...tenantFilter
     }).select('photos');
 
-    // Flatten all photos into one array
     const media = scans.flatMap(scan =>
       scan.photos.map(photo => ({
         url: photo.url,
@@ -335,7 +331,7 @@ const getOnlyMedia = async (req, res) => {
     });
 
   } catch (err) {
-    console.error('🔥 Media fetch error:', err);
+    console.error('Media fetch error:', err);
     res.status(500).json({
       success: false,
       message: 'Failed to fetch media'
@@ -343,12 +339,12 @@ const getOnlyMedia = async (req, res) => {
   }
 };
 
-
 const deleteRfidScan = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const scan = await RfidScan.findById(id);
+    const scan = await RfidScan.findOne({ _id: id, ...tenantFilter });
 
     if (!scan) {
       return res.status(404).json({
@@ -357,22 +353,19 @@ const deleteRfidScan = async (req, res) => {
       });
     }
 
-    // 🔥 Delete all images from Cloudinary first
     if (scan.photos && scan.photos.length > 0) {
       for (const photo of scan.photos) {
         if (photo.publicId) {
           try {
             await deleteRfidImage(photo.publicId);
-            console.log(`☁️ Deleted from Cloudinary: ${photo.publicId}`);
           } catch (err) {
-            console.error(`❌ Failed to delete ${photo.publicId}`);
+            console.error(`Failed to delete ${photo.publicId}`);
           }
         }
       }
     }
 
-    // 🗑 Delete document from MongoDB
-    await RfidScan.findByIdAndDelete(id);
+    await scan.deleteOne();
 
     res.json({
       success: true,
@@ -380,14 +373,13 @@ const deleteRfidScan = async (req, res) => {
     });
 
   } catch (err) {
-    console.error('🔥 Delete error:', err);
+    console.error('Delete error:', err);
     res.status(500).json({
       success: false,
       message: 'Failed to delete RFID scan'
     });
   }
 };
-
 
 module.exports = {
   createRfidScan,

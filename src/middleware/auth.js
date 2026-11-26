@@ -45,7 +45,17 @@ exports.protect = async (req, res, next) => {
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-    const user = await User.findById(decoded.id).select('-password');
+    if (decoded.type === 'refresh') {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_TOKEN_TYPE',
+        message: 'Refresh token cannot be used as an access token. Use /api/auth/refresh-token.',
+      });
+    }
+
+    const user = await User.findById(decoded.id)
+      .select('-password')
+      .populate({ path: 'organization', populate: { path: 'plan' } });
     if (!user) {
       return res.status(401).json({ success: false, message: 'User not found' });
     }
@@ -55,6 +65,17 @@ exports.protect = async (req, res, next) => {
         success: false,
         message: 'Account is deactivated. Please contact HR.',
       });
+    }
+
+    // Check organization active state if user belongs to an organization
+    if (user.organization && user.role !== ACCESS_ROLES.PLATFORM_ADMIN && user.role !== ACCESS_ROLES.PLATFORM_SUPERADMIN) {
+      if (!user.organization.isActive || user.organization.status === 'suspended') {
+        return res.status(403).json({
+          success: false,
+          code: 'ORGANIZATION_INACTIVE',
+          message: 'Your organization account is inactive or suspended. Please contact support.',
+        });
+      }
     }
 
     // ── SESSION CHECK ─────────────────────────────────────────
@@ -148,13 +169,26 @@ exports.protect = async (req, res, next) => {
       tokenType = user.role;
     }
 
-    await Token.findOneAndUpdate(
-      { user: user._id },
-      { token, role: user.role, tokenType, issuedAt, expiresAt },
-      { upsert: true, new: true }
-    );
+    const orgId = user.organization?._id || user.organization || null;
+
+    // Persist active token (throttled to once every 5 minutes per user to eliminate write amplification)
+    if (!global.__tokenSyncCache) global.__tokenSyncCache = new Map();
+    const lastSync = global.__tokenSyncCache.get(String(user._id));
+    if (!lastSync || (Date.now() - lastSync) > 5 * 60 * 1000) {
+      global.__tokenSyncCache.set(String(user._id), Date.now());
+      Token.findOneAndUpdate(
+        { user: user._id },
+        { organization: orgId, token, role: user.role, tokenType, issuedAt, expiresAt },
+        { upsert: true }
+      ).catch(() => {});
+    }
 
     req.user = user;
+    if (user.organization) {
+      req.organizationId = user.organization._id;
+      req.organization = user.organization;
+    }
+
     next();
   } catch (error) {
     if (error.name === 'TokenExpiredError') {
@@ -187,10 +221,13 @@ exports.authorize = (...roles) => {
   };
 };
 
-exports.superAdminOnly = exports.authorize(ACCESS_ROLES.SUPER_ADMIN);
-exports.hrAdminAndAbove = exports.authorize(ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN);
+exports.platformSuperAdminOnly = exports.authorize(ACCESS_ROLES.PLATFORM_SUPERADMIN, ACCESS_ROLES.PLATFORM_ADMIN);
+exports.platformAdminOnly = exports.platformSuperAdminOnly;
+exports.superAdminOnly = exports.authorize(ACCESS_ROLES.PLATFORM_ADMIN, ACCESS_ROLES.SUPER_ADMIN);
+exports.hrAdminAndAbove = exports.authorize(ACCESS_ROLES.PLATFORM_ADMIN, ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN);
 exports.hrAndAbove = exports.hrAdminAndAbove;
 exports.managerAndAbove = exports.authorize(
+  ACCESS_ROLES.PLATFORM_ADMIN,
   ACCESS_ROLES.SUPER_ADMIN,
   ACCESS_ROLES.HR_ADMIN,
   ACCESS_ROLES.MANAGER

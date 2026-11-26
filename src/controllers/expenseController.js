@@ -1,10 +1,12 @@
 // controllers/expenseController.js
+const mongoose = require('mongoose');
 const Expense = require('../models/Expense');
 const Category = require('../models/ExpenseCategory');
 const User = require('../models/User');
 const { validationResult } = require('express-validator');
 const AppError = require('../utils/appError');
 const { ACCESS_ROLES } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
     notifyExpenseSubmitted,
     notifyExpenseApproved,
@@ -19,15 +21,20 @@ const {
  */
 const resolveExpenseApprovers = async (employeeId) => {
     try {
-        const employee = await User.findById(employeeId).select('reportingManager').lean();
+        const employee = await User.findById(employeeId).select('reportingManager organization').lean();
         const ids = new Set();
 
         if (employee?.reportingManager) ids.add(String(employee.reportingManager));
 
-        const hrAdmins = await User.find({
+        const hrAdminQuery = {
             role: { $in: [ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN] },
             isActive: true,
-        }).select('_id').lean();
+        };
+        if (employee?.organization) {
+            hrAdminQuery.organization = employee.organization;
+        }
+
+        const hrAdmins = await User.find(hrAdminQuery).select('_id').lean();
 
         hrAdmins.forEach((u) => ids.add(String(u._id)));
         ids.delete(String(employeeId)); // never notify the submitter
@@ -91,8 +98,10 @@ exports.createExpense = async (req, res, next) => {
         }
 
         // Create expense as draft
+        const orgId = getTenantId(req);
         const expenseData = {
             ...req.body,
+            organization: orgId || null,
             employee: req.user.id,
             receipt: receiptUrl,
             receiptPublicId: receiptPublicId,
@@ -125,7 +134,8 @@ exports.updateExpense = async (req, res, next) => {
 
         const expense = await Expense.findOne({
             _id: req.params.id,
-            employee: req.user.id
+            employee: req.user.id,
+            ...getTenantFilter(req)
         });
 
         if (!expense) {
@@ -197,7 +207,8 @@ exports.deleteExpense = async (req, res, next) => {
 
         const expense = await Expense.findOne({
             _id: req.params.id,
-            employee: req.user.id
+            employee: req.user.id,
+            ...getTenantFilter(req)
         });
 
         if (!expense) {
@@ -234,7 +245,8 @@ exports.submitExpense = async (req, res, next) => {
     try {
         const expense = await Expense.findOne({
             _id: req.params.id,
-            employee: req.user.id
+            employee: req.user.id,
+            ...getTenantFilter(req)
         });
 
         if (!expense) {
@@ -277,6 +289,7 @@ exports.resubmitExpense = async (req, res, next) => {
     const expense = await Expense.findOne({
       _id: req.params.id,
       employee: req.user.id,
+      ...getTenantFilter(req),
     });
 
     if (!expense) throw new AppError('Expense not found', 404);
@@ -313,7 +326,7 @@ exports.getMyExpenses = async (req, res, next) => {
             page = 1
         } = req.query;
 
-        const query = { employee: req.user.id };
+        const query = { employee: req.user.id, ...getTenantFilter(req) };
 
         if (status) query.status = status;
         if (category) query.category = category;
@@ -356,7 +369,7 @@ exports.getExpensesForHR = async (req, res, next) => {
             page = 1
         } = req.query;
 
-        const query = { status: 'submitted' };
+        const query = { status: 'submitted', ...getTenantFilter(req) };
 
         // Filter by date range
         if (startDate || endDate) {
@@ -408,8 +421,10 @@ exports.hrApproveExpense = async (req, res, next) => {
             throw new AppError('Invalid approval status', 400);
         }
 
-        const expense = await Expense.findById(req.params.id)
-            .populate('employee', 'name email');
+        const expense = await Expense.findOne({
+            _id: req.params.id,
+            ...getTenantFilter(req)
+        }).populate('employee', 'name email');
 
         if (!expense) {
             throw new AppError('Expense not found', 404);
@@ -463,24 +478,16 @@ exports.getExpenseById = async (req, res, next) => {
         console.log(`[getExpenseById] Looking for expense with ID: ${expenseId}`);
         console.log(`[getExpenseById] User ID: ${req.user.id}, Roles: ${req.user.roles}`);
 
-        // First, try to find the expense without population to debug
-        const expenseExists = await Expense.findById(expenseId).lean();
-        console.log(`[getExpenseById] Raw expense found:`, expenseExists);
-
-        if (!expenseExists) {
-            console.log(`[getExpenseById] No expense found with ID: ${expenseId}`);
-            throw new AppError('Expense not found', 404);
-        }
-
+        const tenantFilter = getTenantFilter(req);
         // Now populate with all necessary data
-        const expense = await Expense.findById(expenseId)
+        const expense = await Expense.findOne({ _id: expenseId, ...tenantFilter })
             .populate('employee', 'name email department')
             .populate('category', 'name description')
             .populate('approvedBy', 'name email')
             .populate('rejectedBy', 'name email');
 
         if (!expense) {
-            console.log(`[getExpenseById] Expense population failed for ID: ${expenseId}`);
+            console.log(`[getExpenseById] Expense not found with ID: ${expenseId}`);
             throw new AppError('Expense not found', 404);
         }
 
@@ -533,7 +540,7 @@ exports.getAllExpensesForHR = async (req, res, next) => {
             sortBy = '-submittedAt'
         } = req.query;
 
-        const query = {};
+        const query = { ...getTenantFilter(req) };
 
         // HR can see all non-draft expenses
         query.status = { $ne: 'draft' };
@@ -624,7 +631,7 @@ exports.getExpensesByStatus = async (req, res, next) => {
         } = req.query;
 
         const status = req.params.status;
-        const query = { status };
+        const query = { status, ...getTenantFilter(req) };
 
         // Date range filter
         if (startDate || endDate) {
@@ -670,7 +677,11 @@ exports.getExpenseStats = async (req, res, next) => {
     try {
         const { startDate, endDate, department } = req.query;
 
+        const orgId = getTenantId(req);
         const matchStage = { status: { $ne: 'draft' } };
+        if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+            matchStage.organization = new mongoose.Types.ObjectId(orgId);
+        }
 
         // Date filter
         if (startDate || endDate) {
@@ -801,7 +812,7 @@ exports.getExpenseStats = async (req, res, next) => {
 // HR: GET EXPENSE DETAIL (with full access)
 exports.getExpenseDetailForHR = async (req, res, next) => {
     try {
-        const expense = await Expense.findById(req.params.id)
+        const expense = await Expense.findOne({ _id: req.params.id, ...getTenantFilter(req) })
             .populate('employee', 'name email department designation employeeId')
             .populate('category', 'name description maxAmount requiresApproval')
             .populate('approvedBy', 'name email role')
@@ -837,7 +848,7 @@ exports.bulkApproveExpenses = async (req, res, next) => {
 
         for (const expenseId of expenseIds) {
             try {
-                const expense = await Expense.findById(expenseId)
+                const expense = await Expense.findOne({ _id: expenseId, ...getTenantFilter(req) })
                     .populate('employee', 'name email');
 
                 if (!expense) {
@@ -903,7 +914,7 @@ exports.bulkApproveExpenses = async (req, res, next) => {
 exports.exportExpenses = async (req, res, next) => {
     try {
         // Get expenses with same filters as getAllExpensesForHR
-        const expenses = await Expense.find({ status: { $ne: 'draft' } })
+        const expenses = await Expense.find({ status: { $ne: 'draft' }, ...getTenantFilter(req) })
             .populate('employee', 'name email department designation employeeId')
             .populate('category', 'name')
             .populate('approvedBy', 'name')
@@ -957,7 +968,7 @@ exports.getDepartmentExpenses = async (req, res, next) => {
     try {
         const { department, startDate, endDate } = req.query;
 
-        const query = {};
+        const query = { ...getTenantFilter(req) };
 
         if (department) {
             // Get all expenses and filter by department after population

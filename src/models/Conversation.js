@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const conversationSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   // Basic info
   name: { type: String, trim: true },
   description: { type: String, trim: true },
@@ -90,6 +95,7 @@ const conversationSchema = new mongoose.Schema({
 });
 
 // Indexes
+conversationSchema.index({ organization: 1, updatedAt: -1 });
 conversationSchema.index({ 'participants.user': 1, updatedAt: -1 });
 conversationSchema.index({ type: 1, updatedAt: -1 });
 conversationSchema.index({ isDirect: 1, directParticipants: 1 });

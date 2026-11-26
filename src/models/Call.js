@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const callSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   callId: {
     type: String,
     required: true,

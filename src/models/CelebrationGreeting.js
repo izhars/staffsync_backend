@@ -2,6 +2,11 @@ const mongoose = require('mongoose');
 
 const CelebrationGreetingSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     from: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     to: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
 

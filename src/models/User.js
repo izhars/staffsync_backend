@@ -2,6 +2,7 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const Session = require('./Session');
+require('./Organization');
 const jwt = require('jsonwebtoken');
 const { ACCESS_ROLES, ADMIN_ROLES } = require('../constants/roles');
 
@@ -22,20 +23,25 @@ const ZERO_LEAVE_QUOTA = {
 // ────────────────────────────────────────────────────────────────
 const userSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      required: function () {
+        return this.role !== ACCESS_ROLES.PLATFORM_ADMIN && this.role !== ACCESS_ROLES.PLATFORM_SUPERADMIN;
+      },
+      index: true,
+    },
     employeeId: {
       type: String,
       required: true,
-      unique: true,
       uppercase: true,
       trim: true,
-      match: [/^[A-Z]+[0-9]+$/, 'Employee ID format: Letters followed by numbers, e.g., SCAIPLE001'],
     },
     firstName: { type: String, required: [true, 'First name is required'], trim: true },
     lastName: { type: String, required: [true, 'Last name is required'], trim: true },
     email: {
       type: String,
       required: true,
-      unique: true,
       lowercase: true,
       trim: true,
       match: [/^\S+@\S+\.\S+$/, 'Please enter a valid email address'],
@@ -77,7 +83,9 @@ const userSchema = new mongoose.Schema(
     department: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Department',
-      required: true,
+      required: function () {
+        return this.role !== ACCESS_ROLES.PLATFORM_ADMIN && this.role !== ACCESS_ROLES.PLATFORM_SUPERADMIN;
+      },
     },
     shift: {
       type: mongoose.Schema.Types.ObjectId,
@@ -226,10 +234,10 @@ const userSchema = new mongoose.Schema(
       type: String,
       uppercase: true,
       trim: true,
-      match: [
-        /^[A-Z]{5}[0-9]{4}[A-Z]$/,
-        'Invalid PAN Number format',
-      ],
+      // match: [
+      //   /^[A-Z]{5}[0-9]{4}[A-Z]$/,
+      //   'Invalid PAN Number format',
+      // ],
     },
     leaveBalance: {
       casual: { type: Number, default: 0, min: 0 },
@@ -352,6 +360,10 @@ const userSchema = new mongoose.Schema(
 // ────────────────────────────────────────────────────────────────
 // Indexes
 // ────────────────────────────────────────────────────────────────
+userSchema.index({ organization: 1, employeeId: 1 }, { unique: true, sparse: true });
+userSchema.index({ organization: 1, email: 1 });
+userSchema.index({ organization: 1, role: 1, isActive: 1 });
+userSchema.index({ organization: 1, department: 1 });
 userSchema.index({ department: 1 });
 userSchema.index({ role: 1, isActive: 1 });
 userSchema.index({ dateOfJoining: -1 });
@@ -737,7 +749,7 @@ userSchema.statics.getActiveProbations = function () {
  * @param {string} identifier - email (for admins) or employeeId (for others)
  * @returns {Promise<Object|null>} user document with password selected, or null
  */
-userSchema.statics.findForLogin = async function (identifier) {
+userSchema.statics.findForLogin = async function (identifier, organizationId = null) {
   if (!identifier) return null;
 
   const { ADMIN_ROLES } = require('../constants/roles');
@@ -745,11 +757,26 @@ userSchema.statics.findForLogin = async function (identifier) {
   // Normalize the input
   const normalized = String(identifier).trim();
 
+  const baseQuery = organizationId ? { organization: organizationId } : {};
+
+  // If no organizationId is provided, check for employeeId collisions across tenants
+  if (!organizationId) {
+    const matchingCount = await this.countDocuments({
+      employeeId: normalized.toUpperCase(),
+      isActive: true,
+    });
+    if (matchingCount > 1) {
+      return { user: null, error: 'ORGANIZATION_REQUIRED' };
+    }
+  }
+
   // First, try to find by employeeId (uppercase, matches schema)
   const byEmployeeId = await this.findOne({
+    ...baseQuery,
     employeeId: normalized.toUpperCase(),
   })
     .select('+password')
+    .populate('organization', 'name slug companyCode logo status plan limits')
     .populate('department', 'name code')
     .populate('reportingManager', 'firstName lastName email')
     .populate(
@@ -767,9 +794,11 @@ userSchema.statics.findForLogin = async function (identifier) {
 
   // Fall back to email lookup (for admins)
   const byEmail = await this.findOne({
+    ...baseQuery,
     email: normalized.toLowerCase(),
   })
     .select('+password')
+    .populate('organization', 'name slug companyCode logo status plan limits')
     .populate('department', 'name code')
     .populate('reportingManager', 'firstName lastName email')
     .populate(

@@ -192,7 +192,7 @@ const releaseRestrictedHolidayUsage = async ({ userId, leaveId }) => {
 };
 
 /** Marks attendance for every working day in an approved leave. */
-const markAttendanceForLeave = async (leave) => {
+const markAttendanceForLeave = async (leave, session = null) => {
   const cur = moment(leave.startDate).tz(TZ).startOf('day');
   const last = moment(leave.endDate).tz(TZ).startOf('day');
   const status = leave.leaveDuration === LEAVE_DURATION.HALF
@@ -214,6 +214,7 @@ const markAttendanceForLeave = async (leave) => {
             date: cur.toDate(),
             status,
             leave: leave._id,
+            ...(leave.organization ? { organization: leave.organization } : {}),
           },
         },
         upsert: true,
@@ -221,7 +222,11 @@ const markAttendanceForLeave = async (leave) => {
     });
     cur.add(1, 'day');
   }
-  if (ops.length) await Attendance.bulkWrite(ops, { ordered: false });
+  if (ops.length) {
+    const writeOptions = { ordered: false };
+    if (session) writeOptions.session = session;
+    await Attendance.bulkWrite(ops, writeOptions);
+  }
 };
 
 /** Consumes combo-off credits for a combo leave. Throws if insufficient. */

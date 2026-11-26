@@ -9,6 +9,7 @@ const Department = require('../models/Department');
 const notificationService = require('../firebase/notificationService');
 const { uploadToCloudinary } = require('../middleware/upload');
 const { ACCESS_ROLES, normalizeRoleName } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // Helper to check if actor is HR Admin or Super Admin
 const isHrOrSuperAdmin = (user) => {
@@ -19,6 +20,9 @@ const isHrOrSuperAdmin = (user) => {
 // Resolve list of user IDs who should receive/acknowledge this policy
 async function resolvePolicyAudience(policy) {
   const query = { isActive: true };
+  if (policy.organization) {
+    query.organization = policy.organization;
+  }
   if (!policy.visibility?.all) {
     const conditions = [];
     if (policy.visibility?.departments?.length) {
@@ -42,13 +46,13 @@ exports.getPolicies = async (req, res) => {
   try {
     const isAdmin = isHrOrSuperAdmin(req.user);
     const { category, status, search, mandatory, department, role } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = { deleted: false };
+    const filter = { ...tenantFilter, deleted: false };
 
     // Status filter: employees only see published
     if (!isAdmin) {
       filter.status = 'published';
-      // Visibility check for employee: either visibility.all is true OR matches department/role
       const userDept = req.user.department;
       const userRole = normalizeRoleName(req.user.role);
 
@@ -94,9 +98,9 @@ exports.getPolicies = async (req, res) => {
       .sort({ isMandatory: -1, createdAt: -1 })
       .lean();
 
-    // Check acknowledgements for current user & compute metrics for admin
     const policyIds = policies.map((p) => p._id);
     const userAcks = await PolicyAcknowledgement.find({
+      ...tenantFilter,
       policy: { $in: policyIds },
       user: req.user._id,
     }).lean();
@@ -109,7 +113,7 @@ exports.getPolicies = async (req, res) => {
     let ackCountsMap = new Map();
     if (isAdmin) {
       const ackCounts = await PolicyAcknowledgement.aggregate([
-        { $match: { policy: { $in: policyIds } } },
+        { $match: { ...tenantFilter, policy: { $in: policyIds } } },
         { $group: { _id: { policy: '$policy', version: '$policyVersion' }, count: { $sum: 1 } } },
       ]);
       ackCounts.forEach((ac) => {
@@ -118,40 +122,39 @@ exports.getPolicies = async (req, res) => {
       });
     }
 
-    const totalActiveUsers = await User.countDocuments({ isActive: true });
+    const targetUserCount = isAdmin
+      ? await User.countDocuments({ ...tenantFilter, isActive: true })
+      : 0;
 
-    const enrichedPolicies = policies.map((p) => {
-      const userAck = userAckMap.get(p._id.toString());
-      const isCurrentVersionAck = userAck && userAck.policyVersion === p.version;
+    const data = policies.map((policy) => {
+      const userAck = userAckMap.get(policy._id.toString());
+      const isAcknowledged = !!(userAck && userAck.policyVersion === policy.version);
 
-      let targetCount = totalActiveUsers;
-      if (!p.visibility?.all) {
-        // Will be accurately fetched in detail if needed, but provide an estimate
-        targetCount = totalActiveUsers;
+      let ackStats = null;
+      if (isAdmin) {
+        const key = `${policy._id.toString()}_${policy.version}`;
+        const acknowledgedCount = ackCountsMap.get(key) || 0;
+        const complianceRate =
+          targetUserCount > 0 ? Math.round((acknowledgedCount / targetUserCount) * 100) : 0;
+        ackStats = {
+          acknowledgedCount,
+          targetCount: targetUserCount,
+          complianceRate,
+        };
       }
 
-      const ackKey = `${p._id.toString()}_${p.version}`;
-      const ackCount = ackCountsMap.get(ackKey) || 0;
-      const complianceRate = targetCount > 0 ? Math.min(100, Math.round((ackCount / targetCount) * 100)) : 0;
-
       return {
-        ...p,
-        isAcknowledged: !!isCurrentVersionAck,
+        ...policy,
+        isAcknowledged,
         userAcknowledgement: userAck || null,
-        acknowledgementStats: isAdmin
-          ? {
-              acknowledgedCount: ackCount,
-              targetCount,
-              complianceRate,
-            }
-          : undefined,
+        ackStats,
       };
     });
 
     return res.json({
       success: true,
-      count: enrichedPolicies.length,
-      data: enrichedPolicies,
+      count: data.length,
+      data,
     });
   } catch (error) {
     console.error('getPolicies error:', error);
@@ -164,9 +167,11 @@ exports.getPolicies = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getPolicyById = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const policy = await CompanyPolicy.findOne({
       _id: req.params.id,
       deleted: false,
+      ...tenantFilter,
     })
       .populate('createdBy', 'firstName lastName profilePicture')
       .populate('updatedBy', 'firstName lastName profilePicture')
@@ -181,6 +186,7 @@ exports.getPolicyById = async (req, res) => {
     const userAck = await PolicyAcknowledgement.findOne({
       policy: policy._id,
       user: req.user._id,
+      ...tenantFilter,
     }).lean();
 
     return res.json({
@@ -200,23 +206,12 @@ exports.getPolicyById = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // 3. POST /api/policies (Create)
 // ─────────────────────────────────────────────────────────────
-
 exports.createPolicy = async (req, res) => {
   try {
-    console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Request received`, {
-      userId: req.user?._id,
-      role: req.user?.role,
-    });
-
     if (!isHrOrSuperAdmin(req.user)) {
-      console.warn(`[${new Date().toISOString()}] [CREATE_POLICY] Unauthorized access`, {
-        userId: req.user?._id,
-        role: req.user?.role,
-      });
-
       return res.status(403).json({
         success: false,
-        message: 'Only HR or Super Admin can create policies',
+        message: 'Only HR Admin or Super Admin can create company policies',
       });
     }
 
@@ -229,38 +224,33 @@ exports.createPolicy = async (req, res) => {
       documentName,
       fileSize,
       mimeType,
-      version = '1.0',
-      effectiveDate = new Date(),
-      isMandatory = true,
+      version,
+      effectiveDate,
+      isMandatory,
       status = 'published',
-      visibility = { all: true, departments: [], roles: [] },
+      visibility,
     } = req.body;
 
-    if (!title || !category) {
-      console.warn(`[${new Date().toISOString()}] [CREATE_POLICY] Validation failed`, {
-        userId: req.user?._id,
-        hasTitle: !!title,
-        hasCategory: !!category,
-      });
-
-      return res.status(400).json({
-        success: false,
-        message: 'Title and category are required',
-      });
+    if (!title || !title.trim()) {
+      return res.status(400).json({ success: false, message: 'Policy title is required' });
     }
 
-    console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Creating policy`, {
-      title,
-      category,
-      status,
-      isMandatory,
-    });
+    if (!category) {
+      return res.status(400).json({ success: false, message: 'Policy category is required' });
+    }
+
+    if (!documentUrl) {
+      return res.status(400).json({ success: false, message: 'Policy document file is required' });
+    }
+
+    const orgId = getTenantId(req);
 
     const policy = new CompanyPolicy({
+      organization: orgId || null,
       title: title.trim(),
       description: (description || '').trim(),
       category,
-      documentUrl: documentUrl || '',
+      documentUrl,
       documentPublicId: documentPublicId || '',
       documentName: documentName || '',
       fileSize: Number(fileSize) || 0,
@@ -280,31 +270,12 @@ exports.createPolicy = async (req, res) => {
 
     await policy.save();
 
-    console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Policy saved successfully`, {
-      policyId: policy._id,
-      title: policy.title,
-      category: policy.category,
-      status: policy.status,
-      createdBy: req.user._id,
-    });
-
     // Notify target audience if published immediately
     if (policy.status === 'published') {
       try {
-        console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Resolving notification audience`, {
-          policyId: policy._id,
-        });
-
         const userIds = await resolvePolicyAudience(policy);
-
-        console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Audience resolved`, {
-          policyId: policy._id,
-          recipientCount: userIds.length,
-        });
-
         if (userIds.length > 0) {
           const catLabel = policy.category.replace(/_/g, ' ').toUpperCase();
-
           await notificationService.createNotificationDirect({
             userIds,
             roles: [],
@@ -321,33 +292,11 @@ exports.createPolicy = async (req, res) => {
               isMandatory: policy.isMandatory,
             },
           });
-
-          console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Notifications sent successfully`, {
-            policyId: policy._id,
-            recipientCount: userIds.length,
-          });
-        } else {
-          console.log(`[${new Date().toISOString()}] [CREATE_POLICY] No notification recipients found`, {
-            policyId: policy._id,
-          });
         }
       } catch (notifErr) {
-        console.error(`[${new Date().toISOString()}] [CREATE_POLICY] Notification error`, {
-          policyId: policy._id,
-          error: notifErr.message,
-          stack: notifErr.stack,
-        });
+        console.error('[CREATE_POLICY] Notification error:', notifErr.message);
       }
-    } else {
-      console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Notification skipped - policy is not published`, {
-        policyId: policy._id,
-        status: policy.status,
-      });
     }
-
-    console.log(`[${new Date().toISOString()}] [CREATE_POLICY] Request completed successfully`, {
-      policyId: policy._id,
-    });
 
     return res.status(201).json({
       success: true,
@@ -355,22 +304,13 @@ exports.createPolicy = async (req, res) => {
       data: policy,
     });
   } catch (error) {
-    console.error(`[${new Date().toISOString()}] [CREATE_POLICY] Server error`, {
-      userId: req.user?._id,
-      error: error.message,
-      stack: error.stack,
-    });
-
-    return res.status(500).json({
-      success: false,
-      message: error.message || 'Server error',
-    });
+    console.error('createPolicy error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 };
 
-
 // ─────────────────────────────────────────────────────────────
-// 4. PUT /api/policies/:id (Update)
+// 4. PUT /api/policies/:id (Update metadata)
 // ─────────────────────────────────────────────────────────────
 exports.updatePolicy = async (req, res) => {
   try {
@@ -378,7 +318,8 @@ exports.updatePolicy = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only HR or Super Admin can edit policies' });
     }
 
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false });
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter });
     if (!policy) {
       return res.status(404).json({ success: false, message: 'Policy not found' });
     }
@@ -440,65 +381,69 @@ exports.publishNewVersion = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only HR or Super Admin can publish new policy versions' });
     }
 
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false });
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter });
     if (!policy) {
       return res.status(404).json({ success: false, message: 'Policy not found' });
     }
 
     const {
       newVersion,
-      summaryOfChanges,
       documentUrl,
       documentPublicId,
       documentName,
       fileSize,
       mimeType,
-      effectiveDate = new Date(),
-      notifyAudience = true,
+      summaryOfChanges,
+      effectiveDate,
+      notifyEmployees = true,
     } = req.body;
 
-    if (!newVersion) {
-      return res.status(400).json({ success: false, message: 'New version number is required (e.g. 1.1 or 2.0)' });
+    if (!newVersion || !newVersion.trim()) {
+      return res.status(400).json({ success: false, message: 'New version string is required' });
     }
 
-    // 1. Archive current version to versionHistory
+    if (!documentUrl) {
+      return res.status(400).json({ success: false, message: 'New version document URL is required' });
+    }
+
+    // Archive current version into history
     policy.versionHistory.push({
       version: policy.version,
       documentUrl: policy.documentUrl,
-      documentPublicId: policy.documentPublicId,
-      documentName: policy.documentName,
-      fileSize: policy.fileSize,
-      mimeType: policy.mimeType,
-      summaryOfChanges: summaryOfChanges || 'Previous active version',
+      documentPublicId: policy.documentPublicId || '',
+      documentName: policy.documentName || '',
+      fileSize: policy.fileSize || 0,
+      mimeType: policy.mimeType || 'application/pdf',
+      summaryOfChanges: summaryOfChanges || '',
       effectiveDate: policy.effectiveDate,
-      publishedAt: policy.publishedAt || policy.updatedAt || new Date(),
-      publishedBy: policy.updatedBy || policy.createdBy,
+      publishedAt: policy.publishedAt || new Date(),
+      publishedBy: req.user._id,
     });
 
-    // 2. Set new active version details
+    // Update to new version
     policy.version = newVersion.trim();
-    if (documentUrl) policy.documentUrl = documentUrl;
-    if (documentPublicId) policy.documentPublicId = documentPublicId;
-    if (documentName) policy.documentName = documentName;
-    if (fileSize) policy.fileSize = Number(fileSize);
-    if (mimeType) policy.mimeType = mimeType;
-    policy.effectiveDate = new Date(effectiveDate);
+    policy.documentUrl = documentUrl;
+    policy.documentPublicId = documentPublicId || '';
+    policy.documentName = documentName || '';
+    policy.fileSize = Number(fileSize) || 0;
+    policy.mimeType = mimeType || 'application/pdf';
+    policy.effectiveDate = effectiveDate ? new Date(effectiveDate) : new Date();
     policy.publishedAt = new Date();
-    policy.status = 'published';
     policy.updatedBy = req.user._id;
+    policy.status = 'published';
 
     await policy.save();
 
-    // 3. Notify employees about the new version and required acknowledgement
-    if (notifyAudience) {
+    if (notifyEmployees) {
       try {
         const userIds = await resolvePolicyAudience(policy);
         if (userIds.length > 0) {
           await notificationService.createNotificationDirect({
             userIds,
             roles: [],
-            title: `📜 Policy Updated: ${policy.title} (v${policy.version})`,
-            message: `Version ${policy.version} is now effective. Please review the updated policy and acknowledge.`,
+            title: `🔄 Policy Updated: ${policy.title} (v${policy.version})`,
+            message: `A new version of '${policy.title}' has been published. Please review the updated policy.`,
             type: 'policy',
             link: `/policies/${policy._id}`,
             meta: {
@@ -506,18 +451,17 @@ exports.publishNewVersion = async (req, res) => {
               category: policy.category,
               version: policy.version,
               isMandatory: policy.isMandatory,
-              isUpdate: true,
             },
           });
         }
       } catch (notifErr) {
-        console.warn('Policy version notification error:', notifErr.message);
+        console.error('[PUBLISH_VERSION] Notification error:', notifErr.message);
       }
     }
 
     return res.json({
       success: true,
-      message: `Policy updated to version ${policy.version} successfully`,
+      message: `Version ${newVersion} published successfully`,
       data: policy,
     });
   } catch (error) {
@@ -540,7 +484,8 @@ exports.updatePolicyStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
 
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false });
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter });
     if (!policy) {
       return res.status(404).json({ success: false, message: 'Policy not found' });
     }
@@ -572,7 +517,8 @@ exports.deletePolicy = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only HR or Super Admin can delete policies' });
     }
 
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false });
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter });
     if (!policy) {
       return res.status(404).json({ success: false, message: 'Policy not found' });
     }
@@ -597,7 +543,8 @@ exports.deletePolicy = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.acknowledgePolicy = async (req, res) => {
   try {
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false });
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter });
     if (!policy) {
       return res.status(404).json({ success: false, message: 'Policy not found' });
     }
@@ -609,8 +556,8 @@ exports.acknowledgePolicy = async (req, res) => {
     const { comments = '' } = req.body;
     const ipAddress = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || '';
     const userAgent = req.headers['user-agent'] || '';
+    const orgId = getTenantId(req);
 
-    // Upsert acknowledgement for this policy, user, and current version
     const ack = await PolicyAcknowledgement.findOneAndUpdate(
       {
         policy: policy._id,
@@ -619,6 +566,7 @@ exports.acknowledgePolicy = async (req, res) => {
       },
       {
         $set: {
+          organization: orgId || null,
           employeeId: req.user.employeeId || req.user.empId || '',
           acknowledgedAt: new Date(),
           ipAddress: String(ipAddress),
@@ -649,7 +597,8 @@ exports.getPolicyAcknowledgements = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false })
+    const tenantFilter = getTenantFilter(req);
+    const policy = await CompanyPolicy.findOne({ _id: req.params.id, deleted: false, ...tenantFilter })
       .populate('visibility.departments', 'name')
       .lean();
 
@@ -660,8 +609,8 @@ exports.getPolicyAcknowledgements = async (req, res) => {
     const { version, search } = req.query;
     const targetVersion = version || policy.version;
 
-    // 1. Resolve Target Audience
-    const userQuery = { isActive: true };
+    // 1. Resolve Target Audience within tenant
+    const userQuery = { isActive: true, ...tenantFilter };
     if (!policy.visibility?.all) {
       const orClauses = [];
       if (policy.visibility?.departments?.length) {
@@ -678,10 +627,11 @@ exports.getPolicyAcknowledgements = async (req, res) => {
       .populate('department', 'name')
       .lean();
 
-    // 2. Fetch all acknowledgements for target version
+    // 2. Fetch all acknowledgements for target version within tenant
     const acks = await PolicyAcknowledgement.find({
       policy: policy._id,
       policyVersion: targetVersion,
+      ...tenantFilter,
     }).lean();
 
     const ackUserMap = new Map();
@@ -777,19 +727,21 @@ exports.getPolicyStatsOverview = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
+    const tenantFilter = getTenantFilter(req);
+
     const [totalPolicies, publishedPolicies, mandatoryPolicies, categoryBreakdown, totalAcks] =
       await Promise.all([
-        CompanyPolicy.countDocuments({ deleted: false }),
-        CompanyPolicy.countDocuments({ deleted: false, status: 'published' }),
-        CompanyPolicy.countDocuments({ deleted: false, status: 'published', isMandatory: true }),
+        CompanyPolicy.countDocuments({ ...tenantFilter, deleted: false }),
+        CompanyPolicy.countDocuments({ ...tenantFilter, deleted: false, status: 'published' }),
+        CompanyPolicy.countDocuments({ ...tenantFilter, deleted: false, status: 'published', isMandatory: true }),
         CompanyPolicy.aggregate([
-          { $match: { deleted: false, status: 'published' } },
+          { $match: { ...tenantFilter, deleted: false, status: 'published' } },
           { $group: { _id: '$category', count: { $sum: 1 } } },
         ]),
-        PolicyAcknowledgement.countDocuments(),
+        PolicyAcknowledgement.countDocuments(tenantFilter),
       ]);
 
-    const activeUsers = await User.countDocuments({ isActive: true });
+    const activeUsers = await User.countDocuments({ ...tenantFilter, isActive: true });
     const expectedMandatoryAcks = activeUsers * mandatoryPolicies;
     const overallComplianceRate =
       expectedMandatoryAcks > 0 ? Math.min(100, Math.round((totalAcks / expectedMandatoryAcks) * 100)) : 100;
@@ -828,7 +780,6 @@ exports.uploadPolicyDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No document file provided' });
     }
 
-    // Try Cloudinary first
     try {
       const uploadResult = await uploadToCloudinary(req.file.buffer, 'policy', {
         folder: 'company_policies',
@@ -849,7 +800,6 @@ exports.uploadPolicyDocument = async (req, res) => {
     } catch (cloudErr) {
       console.warn('Cloudinary policy upload failed, saving to local uploads:', cloudErr.message);
 
-      // Local storage fallback
       const uploadDir = path.join(__dirname, '../../uploads/policies');
       if (!fs.existsSync(uploadDir)) {
         fs.mkdirSync(uploadDir, { recursive: true });

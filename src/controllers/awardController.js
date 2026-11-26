@@ -1,22 +1,23 @@
 const Award = require('../models/Award');
 const User = require('../models/User');
+const Badge = require('../models/Badge');
 const AppError = require('../utils/appError');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // @desc      Create new award
 // @route     POST /api/v1/awards
 // @access    Private (HR & above)
-// controllers/awardController.js  — createAward tweak
 exports.createAward = async (req, res, next) => {
   try {
     const { name, description, awardedTo, badge, badgeUrl } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
-    const recipient = await User.findById(awardedTo);
+    const recipient = await User.findOne({ _id: awardedTo, ...tenantFilter });
     if (!recipient) return next(new AppError('Recipient user not found', 404));
 
-    // If badge ObjectId was provided, validate it exists
     if (badge) {
-      const Badge = require('../models/Badge');
-      const badgeDoc = await Badge.findById(badge);
+      const badgeDoc = await Badge.findOne({ _id: badge, ...tenantFilter });
       if (!badgeDoc) return next(new AppError('Badge not found', 404));
     }
 
@@ -25,11 +26,11 @@ exports.createAward = async (req, res, next) => {
       description,
       awardedTo,
       awardedBy: req.user.id,
-      badge,         // 👈 new field (preferred)
-      badgeUrl,      // 👈 optional override / legacy
+      organization: orgId,
+      badge,
+      badgeUrl,
     });
 
-    // Push badge to user's badge list
     if (badge) {
       const alreadyHas = recipient.badges?.some(
         (b) => b.badge?.toString() === badge.toString()
@@ -63,7 +64,8 @@ exports.createAward = async (req, res, next) => {
 // @access    Private (HR & above)
 exports.getAwards = async (req, res, next) => {
   try {
-    let query = {};
+    const tenantFilter = getTenantFilter(req);
+    let query = { ...tenantFilter };
 
     if (req.query.awardedTo) {
       query.awardedTo = req.query.awardedTo;
@@ -92,7 +94,8 @@ exports.getAwards = async (req, res, next) => {
 // @access    Private (HR & above)
 exports.getAward = async (req, res, next) => {
   try {
-    const award = await Award.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const award = await Award.findOne({ _id: req.params.id, ...tenantFilter });
 
     if (!award) {
       return next(new AppError(`Award not found with id: ${req.params.id}`, 404));
@@ -112,7 +115,8 @@ exports.getAward = async (req, res, next) => {
 // @access    Private (HR & above)
 exports.updateAward = async (req, res, next) => {
   try {
-    let award = await Award.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    let award = await Award.findOne({ _id: req.params.id, ...tenantFilter });
 
     if (!award) {
       return next(new AppError(`Award not found with id: ${req.params.id}`, 404));
@@ -127,7 +131,7 @@ exports.updateAward = async (req, res, next) => {
       }
     });
 
-    award = await Award.findByIdAndUpdate(req.params.id, updates, {
+    award = await Award.findOneAndUpdate({ _id: req.params.id, ...tenantFilter }, updates, {
       new: true,
       runValidators: true,
     });
@@ -146,13 +150,14 @@ exports.updateAward = async (req, res, next) => {
 // @access    Private (Superadmin only)
 exports.deleteAward = async (req, res, next) => {
   try {
-    const award = await Award.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const award = await Award.findOne({ _id: req.params.id, ...tenantFilter });
 
     if (!award) {
       return next(new AppError(`Award not found with id: ${req.params.id}`, 404));
     }
 
-    await award.remove();
+    await award.deleteOne();
 
     res.status(200).json({
       success: true,
@@ -168,7 +173,8 @@ exports.deleteAward = async (req, res, next) => {
 // @access    Private
 exports.getMyAwards = async (req, res, next) => {
   try {
-    const awards = await Award.find({ awardedTo: req.user.id }).sort('-dateAwarded');
+    const tenantFilter = getTenantFilter(req);
+    const awards = await Award.find({ awardedTo: req.user.id, ...tenantFilter }).sort('-dateAwarded');
 
     res.status(200).json({
       success: true,

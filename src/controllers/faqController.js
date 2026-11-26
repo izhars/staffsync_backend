@@ -2,6 +2,7 @@
 const FAQCategory = require('../models/FaqCategory');
 const FAQ = require('../models/Faq');
 const AppError = require('../utils/appError');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   createCategorySchema,
   updateCategorySchema,
@@ -36,11 +37,12 @@ const paginate = async (Model, query, options = {}) => {
 exports.getAllCategories = async (req, res, next) => {
   try {
     const { includeInactive } = req.query;
-    const categories = await FAQCategory.find().sort({ order: 1 });
+    const tenantFilter = getTenantFilter(req);
+    const categories = await FAQCategory.find(tenantFilter).sort({ order: 1 });
 
     const populated = await Promise.all(
       categories.map(async (cat) => {
-        const faqFilter = { category: cat._id };
+        const faqFilter = { category: cat._id, ...tenantFilter };
         if (includeInactive !== 'true') {
           faqFilter.isActive = true;
         }
@@ -60,7 +62,6 @@ exports.getAllCategories = async (req, res, next) => {
       })
     );
 
-    // Only filter out empty categories for public requests; admin with includeInactive=true sees all
     const result = includeInactive === 'true'
       ? populated
       : populated.filter(cat => cat.faqs.length > 0);
@@ -71,10 +72,10 @@ exports.getAllCategories = async (req, res, next) => {
   }
 };
 
-
 exports.getCategoryList = async (req, res, next) => {
   try {
-    const categories = await FAQCategory.find()
+    const tenantFilter = getTenantFilter(req);
+    const categories = await FAQCategory.find(tenantFilter)
       .sort({ order: 1 })
       .select('_id name description order createdAt');
 
@@ -84,16 +85,17 @@ exports.getCategoryList = async (req, res, next) => {
   }
 };
 
-
 exports.addCategory = async (req, res, next) => {
   try {
     const { error, value } = createCategorySchema.validate(req.body);
     if (error) return next(new AppError(error.details[0].message, 400));
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
-    const existing = await FAQCategory.findOne({ name: value.name });
+    const existing = await FAQCategory.findOne({ name: value.name, ...tenantFilter });
     if (existing) return next(new AppError('Category already exists', 409));
 
-    const category = await FAQCategory.create(value);
+    const category = await FAQCategory.create({ ...value, organization: orgId });
     res.status(201).json(category);
   } catch (err) {
     next(err);
@@ -105,19 +107,22 @@ exports.updateCategory = async (req, res, next) => {
     const { categoryId } = req.params;
     const { error, value } = updateCategorySchema.validate(req.body);
     if (error) return next(new AppError(error.details[0].message, 400));
+    const tenantFilter = getTenantFilter(req);
 
     if (value.name) {
       const exists = await FAQCategory.findOne({
         name: value.name,
         _id: { $ne: categoryId },
+        ...tenantFilter,
       });
       if (exists) return next(new AppError('Category name already taken', 409));
     }
 
-    const category = await FAQCategory.findByIdAndUpdate(categoryId, value, {
-      new: true,
-      runValidators: true,
-    });
+    const category = await FAQCategory.findOneAndUpdate(
+      { _id: categoryId, ...tenantFilter },
+      value,
+      { new: true, runValidators: true }
+    );
 
     if (!category) return next(new AppError('Category not found', 404));
 
@@ -130,13 +135,13 @@ exports.updateCategory = async (req, res, next) => {
 exports.deleteCategory = async (req, res, next) => {
   try {
     const { categoryId } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const category = await FAQCategory.findById(categoryId);
+    const category = await FAQCategory.findOne({ _id: categoryId, ...tenantFilter });
     if (!category) return next(new AppError('Category not found', 404));
 
-    // Soft-delete FAQs or hard-delete?
-    await FAQ.deleteMany({ category: categoryId }); // or set isActive = false
-    await FAQCategory.findByIdAndDelete(categoryId);
+    await FAQ.deleteMany({ category: categoryId, ...tenantFilter });
+    await category.deleteOne();
 
     res.status(204).send();
   } catch (err) {
@@ -150,11 +155,13 @@ exports.addFaqToCategory = async (req, res, next) => {
     const { categoryId } = req.params;
     const { error, value } = createFaqSchema.validate(req.body);
     if (error) return next(new AppError(error.details[0].message, 400));
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
-    const category = await FAQCategory.findById(categoryId);
+    const category = await FAQCategory.findOne({ _id: categoryId, ...tenantFilter });
     if (!category) return next(new AppError('Category not found', 404));
 
-    const faq = await FAQ.create({ ...value, category: categoryId });
+    const faq = await FAQ.create({ ...value, category: categoryId, organization: orgId });
     res.status(201).json(faq);
   } catch (err) {
     next(err);
@@ -166,11 +173,13 @@ exports.updateFaq = async (req, res, next) => {
     const { faqId } = req.params;
     const { error, value } = updateFaqSchema.validate(req.body);
     if (error) return next(new AppError(error.details[0].message, 400));
+    const tenantFilter = getTenantFilter(req);
 
-    const faq = await FAQ.findByIdAndUpdate(faqId, value, {
-      new: true,
-      runValidators: true,
-    });
+    const faq = await FAQ.findOneAndUpdate(
+      { _id: faqId, ...tenantFilter },
+      value,
+      { new: true, runValidators: true }
+    );
 
     if (!faq) return next(new AppError('FAQ not found', 404));
 
@@ -184,13 +193,14 @@ exports.deleteFaq = async (req, res, next) => {
   try {
     const { faqId } = req.params;
     const { permanent } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
     let faq;
     if (permanent === 'true') {
-      faq = await FAQ.findByIdAndDelete(faqId);
+      faq = await FAQ.findOneAndDelete({ _id: faqId, ...tenantFilter });
     } else {
-      faq = await FAQ.findByIdAndUpdate(
-        faqId,
+      faq = await FAQ.findOneAndUpdate(
+        { _id: faqId, ...tenantFilter },
         { isActive: false },
         { new: true }
       );
@@ -208,18 +218,19 @@ exports.deleteFaq = async (req, res, next) => {
 exports.reorderFaqs = async (req, res, next) => {
   try {
     const { categoryId } = req.params;
-    const { order } = req.body; // Expect: [{ faqId: "...", order: 10 }, ...]
+    const { order } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!Array.isArray(order) || order.length === 0) {
       return next(new AppError('Invalid order array', 400));
     }
 
-    const category = await FAQCategory.findById(categoryId);
+    const category = await FAQCategory.findOne({ _id: categoryId, ...tenantFilter });
     if (!category) return next(new AppError('Category not found', 404));
 
     const updates = order.map(({ faqId, order: newOrder }) => ({
       updateOne: {
-        filter: { _id: faqId, category: categoryId },
+        filter: { _id: faqId, category: categoryId, ...tenantFilter },
         update: { order: newOrder },
       },
     }));
@@ -235,8 +246,9 @@ exports.reorderFaqs = async (req, res, next) => {
 exports.searchFaqs = async (req, res, next) => {
   try {
     const { q, category, tags, language, page, limit } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = { isActive: true };
+    const filter = { isActive: true, ...tenantFilter };
 
     if (category) filter.category = category;
     if (language) filter.language = language;
@@ -254,10 +266,9 @@ exports.searchFaqs = async (req, res, next) => {
       sort: { order: 1, createdAt: -1 },
     });
 
-    // Populate category name for convenience
     const populated = await Promise.all(
       data.map(async (faq) => {
-        const cat = await FAQCategory.findById(faq.category).select('name');
+        const cat = await FAQCategory.findOne({ _id: faq.category, ...tenantFilter }).select('name');
         return {
           ...faq.toObject(),
           category: cat ? { _id: cat._id, name: cat.name } : null,

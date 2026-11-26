@@ -4,6 +4,11 @@ const mongooseLeanVirtuals = require('mongoose-lean-virtuals');
 
 const documentSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     type: {
       type: String,
       enum: [

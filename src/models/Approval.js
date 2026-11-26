@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const ApprovalSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   expense: { 
     type: mongoose.Schema.Types.ObjectId, 
     ref: 'Expense', 

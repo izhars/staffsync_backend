@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const AdminResponseSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   message: { type: String },
   respondedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   respondedAt: { type: Date }

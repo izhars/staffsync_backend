@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const aboutSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   companyName: { type: String, required: true },
   slogan: String,
   description: { type: String, required: true },        // Supports HTML

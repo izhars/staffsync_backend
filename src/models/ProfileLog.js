@@ -3,6 +3,11 @@ const mongoose = require('mongoose');
 
 const profileLogSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     // Whose profile was changed
     user: {
       type: mongoose.Schema.Types.ObjectId,

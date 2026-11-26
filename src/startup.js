@@ -27,6 +27,16 @@ async function initializeServices(app, server) {
     console.warn('⚠️  Presence reset failed:', err.message);
   }
 
+  // 1c. Redis Caching & Distributed Background Queues
+  try {
+    const { initRedis } = require('./config/redis');
+    const { initQueues } = require('./queues/queueManager');
+    await initRedis();
+    initQueues();
+  } catch (err) {
+    console.warn('⚠️  Redis/Queues initialization deferred:', err.message);
+  }
+
   // 2. Cron jobs (fatal if fails)
   await cronJobs.startCronJobs();
   console.log('✅ Cron jobs started');

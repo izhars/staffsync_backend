@@ -134,6 +134,11 @@ const hhmm = (label) => ({
 
 const quietHoursSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     enabled: { type: Boolean, default: false },
     start: { ...hhmm('start'), default: '22:00' },
     end: { ...hhmm('end'), default: '07:00' },

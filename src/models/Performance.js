@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const performanceSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   employee: { 
     type: mongoose.Schema.Types.ObjectId, 
     ref: 'User', 

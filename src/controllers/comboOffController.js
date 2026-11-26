@@ -1,17 +1,19 @@
 // controllers/comboOffController.js
+const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const ComboOff = require("../models/ComboOff");
 const User = require("../models/User");
 const Holiday = require("../models/Holiday");
-const Leave = require("../models/Leave"); // moved to top-level
+const Leave = require("../models/Leave");
 
 const AppError = require("../utils/appError");
 const asyncHandler = require("../utils/asyncHandler");
+const { getTenantFilter, getTenantId } = require("../utils/tenantFilter");
 
 // ─────────────────────────────────────────────────────────────
 // Helper: Check if date is valid for Combo Off (weekend or holiday)
 // ─────────────────────────────────────────────────────────────
-const isValidComboOffDate = async (date, user) => {
+const isValidComboOffDate = async (date, user, tenantFilter = {}) => {
   const mDate = moment.tz(date, "Asia/Kolkata").startOf("day");
   const day = mDate.day(); // 0 = Sunday, 6 = Saturday
 
@@ -22,6 +24,7 @@ const isValidComboOffDate = async (date, user) => {
     (weekendType === "saturday_sunday" && (day === 0 || day === 6));
 
   const holiday = await Holiday.findOne({
+    ...tenantFilter,
     date: { $gte: mDate.toDate(), $lte: mDate.endOf("day").toDate() },
     isActive: true,
   });
@@ -35,6 +38,8 @@ const isValidComboOffDate = async (date, user) => {
 exports.applyComboOff = asyncHandler(async (req, res) => {
   const employeeId = req.user.id;
   const { workDate, reason } = req.body;
+  const tenantFilter = getTenantFilter(req);
+  const orgId = getTenantId(req);
 
   if (!workDate || !reason) {
     throw new AppError("Work date and reason are required", 400, {
@@ -44,15 +49,13 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
 
   const date = moment.tz(workDate, "Asia/Kolkata").startOf("day").toDate();
 
-  // ── Fetch user with probation fields ──
-  const user = await User.findById(employeeId).select(
+  const user = await User.findOne({ _id: employeeId, ...tenantFilter }).select(
     "weekendType probationEndDate isProbationCompleted isActive status"
   );
   if (!user) {
     throw new AppError("User not found", 404, { code: "USER_NOT_FOUND" });
   }
 
-  // ── Block combo off during probation ──
   const today = new Date();
   const onProbation =
     !user.isProbationCompleted &&
@@ -67,8 +70,7 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── Validate date is weekend/holiday ──
-  const isValid = await isValidComboOffDate(date, user);
+  const isValid = await isValidComboOffDate(date, user, tenantFilter);
   if (!isValid) {
     throw new AppError(
       "Combo Off can only be applied for weekends or holidays.",
@@ -77,10 +79,10 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
     );
   }
 
-  // ── Prevent duplicates ──
   const existing = await ComboOff.findOne({
     employee: employeeId,
     workDate: date,
+    ...tenantFilter,
   });
 
   if (existing) {
@@ -91,6 +93,7 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
 
   const comboOff = await ComboOff.create({
     employee: employeeId,
+    organization: orgId,
     workDate: date,
     reason,
     status: "pending",
@@ -109,8 +112,9 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
 exports.reviewComboOff = asyncHandler(async (req, res) => {
   const { comboOffId } = req.params;
   const { action } = req.body; // 'approve' or 'reject'
+  const tenantFilter = getTenantFilter(req);
 
-  const comboOff = await ComboOff.findById(comboOffId);
+  const comboOff = await ComboOff.findOne({ _id: comboOffId, ...tenantFilter });
   if (!comboOff) {
     throw new AppError("Combo Off not found", 404, {
       code: "COMBO_OFF_NOT_FOUND",
@@ -129,21 +133,16 @@ exports.reviewComboOff = asyncHandler(async (req, res) => {
     });
   }
 
-  if (action === "approve") {
-    comboOff.status = "approved";
-    comboOff.approvedBy = req.user.id;
-    comboOff.isCredited = true;
+  comboOff.status = action === "approve" ? "approved" : "rejected";
+  comboOff.approvedBy = req.user.id;
+  comboOff.reviewedAt = new Date();
+  await comboOff.save();
 
-    // Credit combo balance
+  if (action === "approve") {
     await User.findByIdAndUpdate(comboOff.employee, {
       $inc: { "leaveBalance.combo": 1 },
     });
-  } else {
-    comboOff.status = "rejected";
-    comboOff.approvedBy = req.user.id;
   }
-
-  await comboOff.save();
 
   res.status(200).json({
     success: true,
@@ -157,7 +156,9 @@ exports.reviewComboOff = asyncHandler(async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getAllComboOffs = asyncHandler(async (req, res) => {
   const { status } = req.query;
-  const query = status ? { status } : {};
+  const tenantFilter = getTenantFilter(req);
+  const query = { ...tenantFilter };
+  if (status) query.status = status;
 
   const comboOffs = await ComboOff.find(query)
     .populate("employee", "firstName lastName email employeeId")
@@ -175,7 +176,8 @@ exports.getAllComboOffs = asyncHandler(async (req, res) => {
 // Step 4 — Get my combo offs (Employee)
 // ─────────────────────────────────────────────────────────────
 exports.getMyComboOffs = asyncHandler(async (req, res) => {
-  const comboOffs = await ComboOff.find({ employee: req.user.id }).sort({
+  const tenantFilter = getTenantFilter(req);
+  const comboOffs = await ComboOff.find({ employee: req.user.id, ...tenantFilter }).sort({
     createdAt: -1,
   });
 
@@ -189,7 +191,8 @@ exports.getMyComboOffs = asyncHandler(async (req, res) => {
 // Step 5 — Get single combo off by ID
 // ─────────────────────────────────────────────────────────────
 exports.getComboOffById = asyncHandler(async (req, res) => {
-  const comboOff = await ComboOff.findById(req.params.id)
+  const tenantFilter = getTenantFilter(req);
+  const comboOff = await ComboOff.findOne({ _id: req.params.id, ...tenantFilter })
     .populate("employee", "firstName lastName email")
     .populate("approvedBy", "firstName lastName email");
 
@@ -206,7 +209,8 @@ exports.getComboOffById = asyncHandler(async (req, res) => {
 // Step 6 — Delete combo off (Employee only, pending status)
 // ─────────────────────────────────────────────────────────────
 exports.deleteComboOff = asyncHandler(async (req, res) => {
-  const comboOff = await ComboOff.findById(req.params.id);
+  const tenantFilter = getTenantFilter(req);
+  const comboOff = await ComboOff.findOne({ _id: req.params.id, ...tenantFilter });
 
   if (!comboOff) {
     throw new AppError("Combo Off not found", 404, {
@@ -239,6 +243,7 @@ exports.deleteComboOff = asyncHandler(async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getMonthlyComboOffSummary = asyncHandler(async (req, res) => {
   const { month, year } = req.query;
+  const orgId = getTenantId(req);
 
   if (!month || !year) {
     throw new AppError("Month and year are required", 400, {
@@ -270,12 +275,18 @@ exports.getMonthlyComboOffSummary = asyncHandler(async (req, res) => {
 
   const endDate = startDate.clone().endOf("month");
 
+  const matchStage = {
+    status: "approved",
+    workDate: { $gte: startDate.toDate(), $lte: endDate.toDate() },
+  };
+
+  if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+    matchStage.organization = new mongoose.Types.ObjectId(orgId);
+  }
+
   const summary = await ComboOff.aggregate([
     {
-      $match: {
-        status: "approved",
-        workDate: { $gte: startDate.toDate(), $lte: endDate.toDate() },
-      },
+      $match: matchStage,
     },
     { $group: { _id: "$employee", totalApproved: { $sum: 1 } } },
     {
@@ -313,8 +324,9 @@ exports.getMonthlyComboOffSummary = asyncHandler(async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getComboOffBalance = asyncHandler(async (req, res) => {
   const employeeId = req.user.id;
+  const tenantFilter = getTenantFilter(req);
 
-  const user = await User.findById(employeeId).select("leaveBalance");
+  const user = await User.findOne({ _id: employeeId, ...tenantFilter }).select("leaveBalance");
   if (!user) {
     throw new AppError("User not found", 404, { code: "USER_NOT_FOUND" });
   }
@@ -323,17 +335,18 @@ exports.getComboOffBalance = asyncHandler(async (req, res) => {
   const yearStart = moment(`${currentYear}-01-01`).toDate();
   const yearEnd = moment(`${currentYear}-12-31`).toDate();
 
-  // Used = approved combo leaves (via Leave model)
   const usedThisYear = await Leave.countDocuments({
     employee: employeeId,
     leaveType: "combo",
     status: "approved",
     startDate: { $gte: yearStart, $lte: yearEnd },
+    ...tenantFilter,
   });
 
   const pendingCount = await ComboOff.countDocuments({
     employee: employeeId,
     status: "pending",
+    ...tenantFilter,
   });
 
   res.status(200).json({

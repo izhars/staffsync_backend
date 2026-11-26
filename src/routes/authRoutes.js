@@ -28,6 +28,7 @@ const {
   adminRevokeSession,
   verifyTwoFactorLogin,
   resendTwoFactorCode,
+  refreshToken,
 } = require('../controllers/authController');
 
 const { protect, hrAndAbove } = require('../middleware/auth');
@@ -36,6 +37,7 @@ const { loginLimiter, registerLimiter } = require('../middleware/rateLimit');
 
 // ── Public ──────────────────────────────────────────────────────
 router.post('/login', loginValidator, loginLimiter, login);
+router.post('/refresh-token', refreshToken);
 router.post('/forgot-password', forgotPassword);
 router.post('/2fa/verify-login', loginLimiter, verifyTwoFactorLogin);   // ← NEW
 router.post('/2fa/resend', loginLimiter, resendTwoFactorCode);           // ← NEW

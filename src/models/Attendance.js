@@ -124,6 +124,11 @@ const shiftSnapshotSchema = new mongoose.Schema(
 // ─────────────────────────────────────────────────────────────
 const attendanceSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     employee: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -222,6 +227,8 @@ attendanceSchema.index(
   { employee: 1, date: 1 },
   { unique: true }
 );
+attendanceSchema.index({ organization: 1, date: -1 });
+attendanceSchema.index({ organization: 1, employee: 1, date: 1 });
 
 // ─────────────────────────────────────────────────────────────
 // Virtuals

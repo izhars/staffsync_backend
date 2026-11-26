@@ -1,10 +1,14 @@
 const mongoose = require('mongoose');
 
 const CategorySchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   name: { 
     type: String, 
     required: true, 
-    unique: true,
     trim: true,
     maxlength: 50
   },
@@ -31,6 +35,7 @@ const CategorySchema = new mongoose.Schema({
   }
 });
 
+CategorySchema.index({ organization: 1, name: 1 }, { unique: true });
 CategorySchema.index({ isActive: 1 });
 
 module.exports = mongoose.model('ExpenseCategory', CategorySchema);

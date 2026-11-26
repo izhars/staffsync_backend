@@ -1,4 +1,5 @@
 // controllers/payrollController.js
+const mongoose = require('mongoose');
 const Payroll = require('../models/Payroll');
 const User = require('../models/User');
 const Reimbursement = require('../models/Reimbursement');
@@ -10,6 +11,7 @@ const {
   notifyPayrollCorrected,
 } = require('../utils/payrollNotifications');
 const { ACCESS_ROLES, isFinance } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ─────────────────────────────────────────────
 // Helpers
@@ -78,10 +80,12 @@ exports.generatePayroll = async (req, res) => {
     }
 
     // ── 2. Duplicate check ───────────────────────────────────────
+    const tenantFilter = getTenantFilter(req);
     const existing = await Payroll.findOne({
       employee: employeeId,
       month: m,
       year: y,
+      ...tenantFilter,
     });
     if (existing) {
       return res.status(400).json({
@@ -91,7 +95,7 @@ exports.generatePayroll = async (req, res) => {
     }
 
     // ── 3. Load employee + validate salary ───────────────────────
-    const employee = await User.findById(employeeId);
+    const employee = await User.findOne({ _id: employeeId, ...tenantFilter });
     if (!employee) {
       return res.status(404).json({ success: false, message: 'Employee not found' });
     }
@@ -267,7 +271,9 @@ exports.generatePayroll = async (req, res) => {
     }
 
     // ── 11. Create payroll record ────────────────────────────────
+    const orgId = getTenantId(req) || (employee.organization ? (employee.organization._id || employee.organization) : null);
     const payroll = new Payroll({
+      organization: orgId || null,
       employee: employeeId,
       month: m,
       year: y,
@@ -368,13 +374,17 @@ exports.generatePayroll = async (req, res) => {
 // @access  Private (HR, Admin)
 // ─────────────────────────────────────────────
 exports.approvePayroll = async (req, res) => {
+  const session = await mongoose.startSession();
   try {
-    const payroll = await Payroll.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter }).session(session);
     if (!payroll) {
+      await session.endSession();
       return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
 
     if (payroll.status !== 'draft') {
+      await session.endSession();
       return res.status(400).json({
         success: false,
         message: `Cannot approve payroll in '${payroll.status}' state`,
@@ -388,27 +398,33 @@ exports.approvePayroll = async (req, res) => {
       payoutMethod: 'payroll',
       month: payroll.month,
       year: payroll.year,
+    }).session(session);
+
+    let attachedCount = 0;
+    await session.withTransaction(async () => {
+      if (pendingReimb.length > 0) {
+        const total = round2(pendingReimb.reduce((s, r) => s + r.totalAmount, 0));
+        payroll.reimbursements = {
+          linkedIds: pendingReimb.map((r) => r._id),
+          totalAmount: total,
+        };
+        payroll.markModified('reimbursements');
+        attachedCount = pendingReimb.length;
+
+        await Reimbursement.updateMany(
+          { _id: { $in: pendingReimb.map((r) => r._id) } },
+          { status: 'scheduled', payroll: payroll._id },
+          { session }
+        );
+      }
+
+      payroll.status = 'approved';
+      payroll.approvedBy = req.user.id;
+      payroll.approvedOn = new Date();
+      payroll.recalculate();
+      await payroll.save({ session });
     });
-
-    if (pendingReimb.length > 0) {
-      const total = round2(pendingReimb.reduce((s, r) => s + r.totalAmount, 0));
-      payroll.reimbursements = {
-        linkedIds: pendingReimb.map((r) => r._id),
-        totalAmount: total,
-      };
-      payroll.markModified('reimbursements');
-
-      await Reimbursement.updateMany(
-        { _id: { $in: pendingReimb.map((r) => r._id) } },
-        { status: 'scheduled', payroll: payroll._id }
-      );
-    }
-
-    payroll.status = 'approved';
-    payroll.approvedBy = req.user.id;
-    payroll.approvedOn = new Date();
-    payroll.recalculate();
-    await payroll.save();
+    await session.endSession();
 
     await payroll.populate([
       { path: 'employee', select: 'firstName lastName employeeId email department' },
@@ -418,12 +434,13 @@ exports.approvePayroll = async (req, res) => {
 
     return res.json({
       success: true,
-      message: pendingReimb.length > 0
-        ? `Payroll approved with ${pendingReimb.length} reimbursement(s) attached`
+      message: attachedCount > 0
+        ? `Payroll approved with ${attachedCount} reimbursement(s) attached`
         : 'Payroll approved',
       payroll,
     });
   } catch (err) {
+    await session.endSession().catch(() => {});
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -435,7 +452,8 @@ exports.approvePayroll = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.processPayroll = async (req, res) => {
   try {
-    const payroll = await Payroll.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter });
     if (!payroll) {
       return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
@@ -465,58 +483,69 @@ exports.processPayroll = async (req, res) => {
 // @access  Private (Finance)
 // ─────────────────────────────────────────────
 exports.markAsPaid = async (req, res) => {
+  const session = await mongoose.startSession();
   try {
     const { paymentMethod, transactionId } = req.body;
     if (!paymentMethod) {
+      await session.endSession();
       return res.status(400).json({ success: false, message: 'paymentMethod is required' });
     }
 
-    const payroll = await Payroll.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter }).session(session);
     if (!payroll) {
+      await session.endSession();
       return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
 
     if (payroll.status === 'paid') {
+      await session.endSession();
       return res.status(400).json({ success: false, message: 'Payroll already marked as paid' });
     }
     if (payroll.status !== 'processed') {
+      await session.endSession();
       return res.status(400).json({
         success: false,
         message: `Payroll must be processed before payment (current: ${payroll.status})`,
       });
     }
 
-    payroll.status = 'paid';
-    payroll.paidOn = Date.now();
-    payroll.paymentMethod = paymentMethod;
-    payroll.transactionId = transactionId;
-    payroll.paidBy = req.user.id;
-    await payroll.save();
+    await session.withTransaction(async () => {
+      payroll.status = 'paid';
+      payroll.paidOn = Date.now();
+      payroll.paymentMethod = paymentMethod;
+      payroll.transactionId = transactionId;
+      payroll.paidBy = req.user.id;
+      await payroll.save({ session });
 
-    // ── Cascade: mark linked reimbursements + their claims as paid ──
-    const linkedIds = payroll.reimbursements?.linkedIds || [];
-    if (linkedIds.length > 0) {
-      const linkedReimb = await Reimbursement.find({ _id: { $in: linkedIds } });
-      const allClaimIds = linkedReimb.flatMap((r) => r.claims);
+      // ── Cascade: mark linked reimbursements + their claims as paid ──
+      const linkedIds = payroll.reimbursements?.linkedIds || [];
+      if (linkedIds.length > 0) {
+        const linkedReimb = await Reimbursement.find({ _id: { $in: linkedIds } }).session(session);
+        const allClaimIds = linkedReimb.flatMap((r) => r.claims);
 
-      await Reimbursement.updateMany(
-        { _id: { $in: linkedIds } },
-        {
-          status: 'paid',
-          paidOn: new Date(),
-          processedBy: req.user.id,
-          transactionId: transactionId || payroll.transactionId,
-          paymentReference: `PAYROLL-${payroll._id}`,
-        }
-      );
-
-      if (allClaimIds.length > 0) {
-        await Expense.updateMany(
-          { _id: { $in: allClaimIds } },
-          { status: 'reimbursed' }
+        await Reimbursement.updateMany(
+          { _id: { $in: linkedIds } },
+          {
+            status: 'paid',
+            paidOn: new Date(),
+            processedBy: req.user.id,
+            transactionId: transactionId || payroll.transactionId,
+            paymentReference: `PAYROLL-${payroll._id}`,
+          },
+          { session }
         );
+
+        if (allClaimIds.length > 0) {
+          await Expense.updateMany(
+            { _id: { $in: allClaimIds } },
+            { status: 'reimbursed' },
+            { session }
+          );
+        }
       }
-    }
+    });
+    await session.endSession();
 
     await payroll.populate([
       { path: 'employee', select: 'firstName lastName employeeId' },
@@ -527,6 +556,7 @@ exports.markAsPaid = async (req, res) => {
 
     res.json({ success: true, message: 'Payroll marked as paid', payroll });
   } catch (err) {
+    await session.endSession().catch(() => {});
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -539,7 +569,8 @@ exports.markAsPaid = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.updatePayroll = async (req, res) => {
   try {
-    const payroll = await Payroll.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter });
     if (!payroll) {
       return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
@@ -622,7 +653,7 @@ exports.updatePayroll = async (req, res) => {
 exports.getAllPayrolls = async (req, res) => {
   try {
     const { month, year, status, employeeId, department } = req.query;
-    const query = {};
+    const query = { ...getTenantFilter(req) };
     if (month) query.month = month;
     if (year) query.year = year;
     if (status) query.status = status;
@@ -664,7 +695,8 @@ exports.getAllPayrolls = async (req, res) => {
 exports.getPayrollSummary = async (req, res) => {
   try {
     const { month, year, department } = req.query;
-    const query = {};
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter };
     if (month) query.month = parseInt(month, 10);
     if (year) query.year = parseInt(year, 10);
 
@@ -748,7 +780,7 @@ exports.getPayrollSummary = async (req, res) => {
 exports.getPayrollReports = async (req, res) => {
   try {
     const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-    const payrolls = await Payroll.find({ year })
+    const payrolls = await Payroll.find({ ...getTenantFilter(req), year })
       .populate('employee', 'firstName lastName department')
       .lean();
 
@@ -814,39 +846,48 @@ exports.getPayrollReports = async (req, res) => {
 // @access  Private (Finance, HR, Admin)
 // ─────────────────────────────────────────────
 exports.returnPayrollToDraft = async (req, res) => {
+  const session = await mongoose.startSession();
   try {
     const { reason } = req.body;
-    const payroll = await Payroll.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter }).session(session);
     if (!payroll) {
+      await session.endSession();
       return res.status(404).json({ success: false, message: 'Payroll not found' });
     }
 
     if (payroll.status === 'paid') {
+      await session.endSession();
       return res.status(400).json({ success: false, message: 'Cannot return a paid payroll to draft' });
     }
     if (payroll.status === 'draft') {
+      await session.endSession();
       return res.status(400).json({ success: false, message: 'Payroll is already in draft status' });
     }
 
-    // Unlink scheduled reimbursements back to pending
-    const linkedIds = payroll.reimbursements?.linkedIds || [];
-    if (linkedIds.length > 0) {
-      await Reimbursement.updateMany(
-        { _id: { $in: linkedIds } },
-        { status: 'pending', $unset: { payroll: 1 } }
-      );
-      payroll.reimbursements = { linkedIds: [], totalAmount: 0 };
-      payroll.markModified('reimbursements');
-    }
+    await session.withTransaction(async () => {
+      // Unlink scheduled reimbursements back to pending
+      const linkedIds = payroll.reimbursements?.linkedIds || [];
+      if (linkedIds.length > 0) {
+        await Reimbursement.updateMany(
+          { _id: { $in: linkedIds } },
+          { status: 'pending', $unset: { payroll: 1 } },
+          { session }
+        );
+        payroll.reimbursements = { linkedIds: [], totalAmount: 0 };
+        payroll.markModified('reimbursements');
+      }
 
-    payroll.status = 'draft';
-    payroll.approvedBy = null;
-    payroll.approvedOn = null;
-    payroll.transactionId = null;
-    payroll.paidOn = null;
-    payroll.paidBy = null;
-    payroll.recalculate();
-    await payroll.save();
+      payroll.status = 'draft';
+      payroll.approvedBy = null;
+      payroll.approvedOn = null;
+      payroll.transactionId = null;
+      payroll.paidOn = null;
+      payroll.paidBy = null;
+      payroll.recalculate();
+      await payroll.save({ session });
+    });
+    await session.endSession();
 
     await payroll.populate([
       { path: 'employee', select: 'firstName lastName employeeId email department' },
@@ -858,6 +899,7 @@ exports.returnPayrollToDraft = async (req, res) => {
       payroll,
     });
   } catch (err) {
+    await session.endSession().catch(() => {});
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -869,7 +911,8 @@ exports.returnPayrollToDraft = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.getPayrollById = async (req, res) => {
   try {
-    const payroll = await Payroll.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const payroll = await Payroll.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('employee', 'firstName lastName employeeId email department')
       .populate('generatedBy', 'firstName lastName')
       .populate('approvedBy', 'firstName lastName')
@@ -911,7 +954,8 @@ exports.getPayrollById = async (req, res) => {
 exports.getMyPayroll = async (req, res) => {
   try {
     const { month, year } = req.query;
-    const query = { employee: req.user.id };
+    const tenantFilter = getTenantFilter(req);
+    const query = { employee: req.user.id, ...tenantFilter };
     if (month) query.month = month;
     if (year) query.year = year;
 

@@ -4,6 +4,7 @@ const User = require('../models/User');
 const { ACCESS_ROLES, normalizeRoleName } = require('../constants/roles');
 const { notifyUser, notifyUsers } = require('../utils/notify');
 const AppError = require('../utils/appError');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 const ADMIN_ROLES = [ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN];
 
@@ -17,6 +18,8 @@ exports.createTicket = async (req, res, next) => {
   try {
     const { subject, category, priority = 'Medium', description, message, attachments = [] } = req.body;
     const desc = description || message;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!subject || !subject.trim()) {
       return res.status(400).json({ success: false, message: 'Subject is required' });
@@ -57,6 +60,7 @@ exports.createTicket = async (req, res, next) => {
     }).filter(att => att && att.url);
 
     const ticket = new Ticket({
+      organization: orgId || null,
       user: req.user._id,
       subject: subject.trim(),
       category,
@@ -77,12 +81,13 @@ exports.createTicket = async (req, res, next) => {
     await ticket.save();
     await ticket.populate('user', 'firstName lastName employeeId email department profilePicture');
 
-    // Send notifications to Super Admin & HR Admin
+    // Send notifications to Super Admin & HR Admin within same tenant
     try {
       const targetRoles = [ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN];
       if (category === 'Payroll') targetRoles.push(ACCESS_ROLES.FINANCE);
 
       const staffUsers = await User.find({
+        ...tenantFilter,
         role: { $in: targetRoles },
         isActive: true,
         _id: { $ne: req.user._id }
@@ -135,7 +140,7 @@ exports.getTickets = async (req, res, next) => {
     } = req.query;
 
     const isAdmin = isAdminRole(req.user?.role);
-    const filter = {};
+    const filter = { ...getTenantFilter(req) };
 
     // Enforce role-based access
     if (!isAdmin || myTickets === 'true') {
@@ -215,13 +220,14 @@ exports.getMyTickets = async (req, res, next) => {
 exports.getTicketById = async (req, res, next) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
     let ticket;
 
     // Support lookup by Mongo ObjectId or human-readable ticketId
     if (id.startsWith('TIC-')) {
-      ticket = await Ticket.findOne({ ticketId: id.toUpperCase() });
+      ticket = await Ticket.findOne({ ticketId: id.toUpperCase(), ...tenantFilter });
     } else {
-      ticket = await Ticket.findById(id);
+      ticket = await Ticket.findOne({ _id: id, ...tenantFilter });
     }
 
     if (!ticket) {
@@ -270,12 +276,13 @@ exports.addReply = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { message, attachments = [], isPrivateNote = false } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!message || !message.trim()) {
       return res.status(400).json({ success: false, message: 'Reply message cannot be empty' });
     }
 
-    const ticket = await Ticket.findById(id);
+    const ticket = await Ticket.findOne({ _id: id, ...tenantFilter });
     if (!ticket) {
       return res.status(404).json({ success: false, message: 'Ticket not found' });
     }
@@ -359,6 +366,7 @@ exports.addReply = async (req, res, next) => {
           recipients.push(ticket.assignedTo._id);
         } else {
           const staff = await User.find({
+            ...tenantFilter,
             role: { $in: [ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN] },
             isActive: true
           }).select('_id');
@@ -410,15 +418,16 @@ exports.assignTicket = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { assignedTo } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
-    const ticket = await Ticket.findById(id);
+    const ticket = await Ticket.findOne({ _id: id, ...tenantFilter });
     if (!ticket) {
       return res.status(404).json({ success: false, message: 'Ticket not found' });
     }
 
     let assignedUser = null;
     if (assignedTo) {
-      assignedUser = await User.findById(assignedTo).select('firstName lastName email role');
+      assignedUser = await User.findOne({ _id: assignedTo, ...tenantFilter }).select('firstName lastName email role');
       if (!assignedUser) {
         return res.status(404).json({ success: false, message: 'Assignee user not found' });
       }
@@ -467,6 +476,7 @@ exports.updateTicketStatus = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { status, notes } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     const validStatuses = Ticket.TICKET_STATUSES || ['Open', 'In Progress', 'Waiting', 'Resolved', 'Closed', 'Reopened'];
     if (!status || !validStatuses.includes(status)) {
@@ -476,7 +486,7 @@ exports.updateTicketStatus = async (req, res, next) => {
       });
     }
 
-    const ticket = await Ticket.findById(id);
+    const ticket = await Ticket.findOne({ _id: id, ...tenantFilter });
     if (!ticket) {
       return res.status(404).json({ success: false, message: 'Ticket not found' });
     }
@@ -560,6 +570,7 @@ exports.updateTicketPriority = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { priority } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     const validPriorities = Ticket.TICKET_PRIORITIES || ['Low', 'Medium', 'High', 'Urgent'];
     if (!priority || !validPriorities.includes(priority)) {
@@ -569,7 +580,7 @@ exports.updateTicketPriority = async (req, res, next) => {
       });
     }
 
-    const ticket = await Ticket.findById(id);
+    const ticket = await Ticket.findOne({ _id: id, ...tenantFilter });
     if (!ticket) {
       return res.status(404).json({ success: false, message: 'Ticket not found' });
     }
@@ -593,7 +604,7 @@ exports.updateTicketPriority = async (req, res, next) => {
 exports.getTicketStats = async (req, res, next) => {
   try {
     const isAdmin = isAdminRole(req.user?.role);
-    const match = {};
+    const match = { ...getTenantFilter(req) };
 
     if (!isAdmin) {
       match.user = req.user._id;
@@ -668,7 +679,8 @@ exports.getTicketStats = async (req, res, next) => {
 exports.deleteTicket = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const ticket = await Ticket.findByIdAndDelete(id);
+    const tenantFilter = getTenantFilter(req);
+    const ticket = await Ticket.findOneAndDelete({ _id: id, ...tenantFilter });
     if (!ticket) {
       return res.status(404).json({ success: false, message: 'Ticket not found' });
     }

@@ -2,6 +2,7 @@ const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const User = require('../models/User');
 const { uploadGroupAvatar, deleteFromCloudinary } = require('../middleware/upload');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // Get user's conversations
 exports.getUserConversations = async (req, res) => {
@@ -176,13 +177,16 @@ exports.createGroupConversation = async (req, res) => {
       ...new Set(participantIds.filter(id => id && id !== userId.toString()))
     ];
 
-    const users = await User.find({ _id: { $in: allParticipantIds } });
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
+    const users = await User.find({ _id: { $in: allParticipantIds }, ...tenantFilter });
 
     if (users.length !== allParticipantIds.length) {
       console.error('❌ One or more participants not found');
       return res.status(400).json({
         success: false,
-        message: 'One or more participants not found'
+        message: 'One or more participants not found in your organization'
       });
     }
 
@@ -190,6 +194,7 @@ exports.createGroupConversation = async (req, res) => {
       type: 'group',
       name,
       description: description || '',
+      organization: orgId,
       // FIX: Update to match schema structure
       avatar: {
         url: avatarUrl,
@@ -590,10 +595,12 @@ exports.search = async (req, res) => {
 
     const searchRegex = new RegExp(q, 'i');
     let results = { conversations: [], messages: [], users: [] };
+    const tenantFilter = getTenantFilter(req);
 
     if (type === 'all' || type === 'conversations') {
       const conversations = await Conversation.find({
         'participants.user': userId,
+        ...tenantFilter,
         $or: [
           { name: searchRegex },
           { description: searchRegex }
@@ -609,7 +616,8 @@ exports.search = async (req, res) => {
 
     if (type === 'all' || type === 'messages') {
       const userConversations = await Conversation.find({
-        'participants.user': userId
+        'participants.user': userId,
+        ...tenantFilter,
       }).select('_id');
 
       const conversationIds = userConversations.map(c => c._id);
@@ -617,7 +625,8 @@ exports.search = async (req, res) => {
       const messages = await Message.find({
         conversationId: { $in: conversationIds },
         text: searchRegex,
-        isDeleted: false
+        isDeleted: false,
+        ...tenantFilter,
       })
         .limit(parseInt(limit))
         .populate('sender', 'firstName lastName profilePicture')
@@ -630,6 +639,7 @@ exports.search = async (req, res) => {
     if (type === 'all' || type === 'users') {
       const users = await User.find({
         _id: { $ne: userId },
+        ...tenantFilter,
         $or: [
           { firstName: searchRegex },
           { lastName: searchRegex },
@@ -718,18 +728,22 @@ exports.getOrCreateDirectConversation = async (req, res) => {
       });
     }
 
-    const targetUser = await User.findById(targetUserId);
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
+    const targetUser = await User.findOne({ _id: targetUserId, ...tenantFilter });
     if (!targetUser || !targetUser.isActive) {
       return res.status(404).json({
         success: false,
-        message: 'User not found'
+        message: 'User not found in your organization'
       });
     }
 
     let conversation = await Conversation.findOne({
       type: 'direct',
       isDirect: true,
-      'participants.user': { $all: [userId, targetUserId] }
+      'participants.user': { $all: [userId, targetUserId] },
+      ...tenantFilter,
     })
       .populate('participants.user', 'firstName lastName email role profilePicture')
       .lean();
@@ -738,6 +752,7 @@ exports.getOrCreateDirectConversation = async (req, res) => {
       const newConversation = new Conversation({
         type: 'direct',
         isDirect: true,
+        organization: orgId,
         participants: [
           { user: userId, role: 'member', joinedAt: new Date() },
           { user: targetUserId, role: 'member', joinedAt: new Date() }
@@ -857,6 +872,7 @@ exports.addGroupMember = async (req, res) => {
   try {
     const { participantIds = [] } = req.body;
     const group = req.group;
+    const tenantFilter = getTenantFilter(req);
 
     if (!Array.isArray(participantIds) || participantIds.length === 0) {
       return res.status(400).json({
@@ -864,6 +880,15 @@ exports.addGroupMember = async (req, res) => {
         message: 'participantIds must be a non-empty array'
       });
     }
+
+    // Verify all requested participantIds belong to the same organization
+    const validUsers = await User.find({
+      _id: { $in: participantIds },
+      ...tenantFilter,
+      isActive: true,
+    }).select('_id');
+
+    const validUserIds = new Set(validUsers.map(u => u._id.toString()));
 
     // Get current active member IDs
     const existingUserIds = new Set(
@@ -876,7 +901,13 @@ exports.addGroupMember = async (req, res) => {
     const skippedUsers = [];
 
     for (const userId of participantIds) {
-      if (existingUserIds.has(userId)) {
+      if (!validUserIds.has(String(userId))) {
+        // Cross-tenant or invalid/inactive user ID
+        skippedUsers.push(userId);
+        continue;
+      }
+
+      if (existingUserIds.has(String(userId))) {
         skippedUsers.push(userId);
         continue;
       }
@@ -1079,15 +1110,19 @@ exports.getGroupUsersSplit = async (req, res) => {
       .filter(p => p.isActive)
       .map(p => p.user.toString());
 
+    const tenantFilter = getTenantFilter(req);
+
     // 2️⃣ Fetch added users
     const addedUsers = await User.find({
       _id: { $in: activeMemberIds },
+      ...tenantFilter,
       isActive: true
     }).select('firstName lastName email role profilePicture department');
 
     // 3️⃣ Fetch non-added users
     const nonAddedUsers = await User.find({
       _id: { $nin: activeMemberIds },
+      ...tenantFilter,
       isActive: true
     }).select('firstName lastName email role profilePicture department');
 

@@ -27,6 +27,8 @@ const {
   getCelebrationStats,
 } = require('./celebrationController'); // adjust path to your celebrations controller
 
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+
 // ─────────────────────────────────────────────────────────────
 // @desc    Get dashboard statistics (Role-aware)
 // @route   GET /api/dashboard/stats
@@ -36,11 +38,12 @@ exports.getDashboardStats = async (req, res) => {
   try {
     let stats;
     const role = String(req.user?.role || '').toLowerCase();
+    const orgId = getTenantId(req);
 
     if (role === 'employee') {
       stats = await getEmployeeStats(req.user);
     } else {
-      stats = await getAdminStats();
+      stats = await getAdminStats(orgId);
 
       // If user is a manager or team lead, attach their direct team metrics
       if (role === 'manager' || role === 'team_lead') {
@@ -102,7 +105,8 @@ exports.getDashboardStats = async (req, res) => {
 exports.getAttendanceOverview = async (req, res) => {
   try {
     const { year, month } = parseMonthYear(req.query);
-    const overview = await getAttendanceOverviewData(year, month);
+    const orgId = getTenantId(req);
+    const overview = await getAttendanceOverviewData(year, month, orgId);
 
     return sendSuccess(res, { month, year, overview });
   } catch (error) {
@@ -119,7 +123,8 @@ exports.getAttendanceOverview = async (req, res) => {
 exports.getLeaveOverview = async (req, res) => {
   try {
     const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-    const overview = await getLeaveOverviewData(year);
+    const orgId = getTenantId(req);
+    const overview = await getLeaveOverviewData(year, orgId);
 
     return sendSuccess(res, { year, overview });
   } catch (error) {
@@ -136,7 +141,8 @@ exports.getLeaveOverview = async (req, res) => {
 exports.getEmployeeGrowth = async (req, res) => {
   try {
     const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-    const data = await getEmployeeGrowthData(year);
+    const orgId = getTenantId(req);
+    const data = await getEmployeeGrowthData(year, orgId);
 
     return sendSuccess(res, { year, data });
   } catch (error) {
@@ -154,7 +160,8 @@ exports.getAllEmployees = async (req, res) => {
   try {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 10;
-    const result = await getPaginatedEmployees(page, limit);
+    const orgId = getTenantId(req);
+    const result = await getPaginatedEmployees(page, limit, orgId);
 
     return sendSuccess(res, {
       count: result.employees.length,
@@ -176,7 +183,8 @@ exports.getAllEmployees = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getEmployeeById = async (req, res) => {
   try {
-    const employee = await getEmployeeById(req.params.id);
+    const orgId = getTenantId(req);
+    const employee = await getEmployeeById(req.params.id, orgId);
 
     if (!employee) {
       return sendError(res, 'Employee not found', 404);
@@ -245,32 +253,33 @@ exports.getDashboardUpcomingCelebrations = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.getRecentActivity = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const [recentAttendances, recentLeaves, recentTickets, recentTasks, recentAnnouncements] = await Promise.all([
-      Attendance.find()
+      Attendance.find(tenantFilter)
         .sort({ createdAt: -1 })
         .limit(6)
         .populate('employee', 'firstName lastName employeeId profilePicture')
         .lean()
         .catch(() => []),
-      Leave.find()
+      Leave.find(tenantFilter)
         .sort({ createdAt: -1 })
         .limit(6)
         .populate('employee', 'firstName lastName employeeId profilePicture')
         .lean()
         .catch(() => []),
-      Ticket.find()
+      Ticket.find(tenantFilter)
         .sort({ createdAt: -1 })
         .limit(6)
         .populate('user', 'firstName lastName employeeId profilePicture')
         .lean()
         .catch(() => []),
-      Task.find()
+      Task.find(tenantFilter)
         .sort({ updatedAt: -1 })
         .limit(6)
         .populate('assignee', 'firstName lastName employeeId profilePicture')
         .lean()
         .catch(() => []),
-      Announcement.find({ isActive: true })
+      Announcement.find({ isActive: true, ...tenantFilter })
         .sort({ createdAt: -1 })
         .limit(4)
         .populate('createdBy', 'firstName lastName')
@@ -381,10 +390,11 @@ exports.getRecentActivity = async (req, res) => {
 exports.getDepartmentStats = async (req, res) => {
   try {
     const today = getStartOfDay();
+    const tenantFilter = getTenantFilter(req);
     const [departments, todayAttendance, allUsers] = await Promise.all([
-      Department.find({ isActive: true }).select('_id name code description employeeCount').lean(),
-      Attendance.find({ date: today }).populate('employee', 'department').lean(),
-      User.find({ isActive: true }).select('_id department').lean(),
+      Department.find({ isActive: true, ...tenantFilter }).select('_id name code description employeeCount').lean(),
+      Attendance.find({ date: today, ...tenantFilter }).populate('employee', 'department').lean(),
+      User.find({ isActive: true, ...tenantFilter }).select('_id department').lean(),
     ]);
 
     const usersByDept = {};

@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const Onboarding = require('../models/Onboarding');
 const Task = require('../models/Task');
 const User = require('../models/User');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { ACCESS_ROLES } = require('../constants/roles');
 const {
   ONBOARDING_TASKS,
@@ -60,9 +61,13 @@ const canAccessOnboarding = async (requester, employeeId) => {
   if (!requester || !employeeId) return false;
 
   const employee = await User.findById(employeeId).select(
-    '_id reportingManager'
+    '_id reportingManager organization'
   );
   if (!employee) return false;
+
+  const reqOrg = (requester.organization?._id || requester.organization || '').toString();
+  const empOrg = (employee.organization?._id || employee.organization || '').toString();
+  if (reqOrg && empOrg && reqOrg !== empOrg) return false;
 
   const reqId = requester._id.toString();
   const empId = employee._id.toString();
@@ -129,6 +134,8 @@ const fireAndForget = (promise, label) => {
 exports.initiateOnboarding = async (req, res) => {
   try {
     const rawUserId = req.params.userId || req.body.userId || req.body.employeeId;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!rawUserId) {
       return res.status(400).json({ success: false, message: 'User ID or Employee ID is required' });
@@ -136,21 +143,22 @@ exports.initiateOnboarding = async (req, res) => {
 
     let employee;
     if (mongoose.Types.ObjectId.isValid(rawUserId)) {
-      employee = await User.findById(rawUserId).select(
+      employee = await User.findOne({ _id: rawUserId, ...tenantFilter }).select(
         '_id firstName lastName employeeId dateOfJoining reportingManager role'
       );
     } else {
-      employee = await User.findOne({ employeeId: String(rawUserId).trim() }).select(
+      employee = await User.findOne({ employeeId: String(rawUserId).trim(), ...tenantFilter }).select(
         '_id firstName lastName employeeId dateOfJoining reportingManager role'
       );
     }
 
     if (!employee) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res.status(404).json({ success: false, message: 'User not found in your organization' });
     }
 
     const existing = await Onboarding.findOne({
       employee: employee._id,
+      ...tenantFilter,
     });
     if (existing) {
       if (existing.status !== 'cancelled') {
@@ -177,6 +185,7 @@ exports.initiateOnboarding = async (req, res) => {
     const onboarding = await Onboarding.create({
       employee: employee._id,
       initiatedBy: req.user._id,
+      organization: orgId,
       status: 'pending',
       startDate,
       targetCompletionDate,
@@ -185,6 +194,7 @@ exports.initiateOnboarding = async (req, res) => {
     });
 
     const taskDocs = ONBOARDING_TASKS.map((t) => ({
+      organization: orgId || null,
       title: t.title,
       description: t.description,
       category: t.category,
@@ -267,13 +277,15 @@ exports.getOnboardings = async (req, res) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const { status, employee } = req.query;
 
-    const query = {};
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter };
     if (status) query.status = status;
 
     if (!isAdmin(req.user)) {
       if (isManager(req.user)) {
         const reports = await User.find({
           reportingManager: req.user._id,
+          ...tenantFilter,
         })
           .select('_id')
           .lean();
@@ -363,7 +375,8 @@ exports.getOnboarding = async (req, res) => {
         .json({ success: false, message: 'Invalid onboarding id' });
     }
 
-    const onboarding = await Onboarding.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: req.params.id, ...tenantFilter })
       .populate(
         'employee',
         'firstName lastName employeeId email department designation reportingManager dateOfJoining'
@@ -441,7 +454,8 @@ exports.uploadDocument = async (req, res) => {
       });
     }
 
-    const onboarding = await Onboarding.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: req.params.id, ...tenantFilter });
     if (!onboarding) {
       return res
         .status(404)
@@ -578,7 +592,8 @@ exports.deleteDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid id' });
     }
 
-    const onboarding = await Onboarding.findById(id);
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: id, ...tenantFilter });
     if (!onboarding) {
       return res
         .status(404)
@@ -669,7 +684,8 @@ exports.updateChecklistItem = async (req, res) => {
         .json({ success: false, message: 'completed must be boolean' });
     }
 
-    const onboarding = await Onboarding.findById(id);
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: id, ...tenantFilter });
     if (!onboarding) {
       return res
         .status(404)
@@ -800,7 +816,8 @@ exports.verifyDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid id' });
     }
 
-    const onboarding = await Onboarding.findById(id);
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: id, ...tenantFilter });
     if (!onboarding) {
       return res.status(404).json({ success: false, message: 'Onboarding not found' });
     }
@@ -892,7 +909,8 @@ exports.cancelOnboarding = async (req, res) => {
         .json({ success: false, message: 'Invalid onboarding id' });
     }
 
-    const onboarding = await Onboarding.findById(id);
+    const tenantFilter = getTenantFilter(req);
+    const onboarding = await Onboarding.findOne({ _id: id, ...tenantFilter });
     if (!onboarding) {
       return res
         .status(404)

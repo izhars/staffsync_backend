@@ -2,6 +2,7 @@ const { v4: uuidv4 } = require('uuid');
 const { sendNotification, sendCallNotification } = require('../firebase/notificationService');
 const Call = require('../models/Call');
 const User = require('../models/User');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 /**
  * Start a new call
@@ -21,6 +22,14 @@ async function startCall(req, res) {
 
     if (!['audio', 'video'].includes(type)) {
       return res.status(400).json({ error: 'Invalid call type' });
+    }
+
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
+    const callee = await User.findOne({ _id: calleeId, ...tenantFilter }).select('firstName lastName');
+    if (!callee) {
+      return res.status(404).json({ error: 'Recipient user not found in your organization' });
     }
 
     const callId = uuidv4();
@@ -44,6 +53,7 @@ async function startCall(req, res) {
       calleeId,
       type,
       status: 'ringing',
+      organization: orgId,
     });
 
     const caller = await User.findById(callerId).select('firstName lastName');
@@ -413,6 +423,7 @@ async function getCallHistory(req, res) {
     const filter = {
       $or: [{ callerId: userId }, { calleeId: userId }],
       status: { $in: ['ended', 'declined', 'missed'] },
+      ...getTenantFilter(req),
     };
 
     if (type) filter.type = type;

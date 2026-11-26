@@ -1,7 +1,8 @@
 // controllers/expenseClaimController.js
-const ExpenseClaim = require('../models/ExpenseClaim');
+const ExpenseClaim = require('../models/Expense');
 const User = require('../models/User');
 const { notifyClaimSubmitted, notifyClaimReviewed } = require('../utils/expenseNotifications');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ─────────────────────────────────────────────
 // @desc    Employee submits expense claim
@@ -11,6 +12,7 @@ const { notifyClaimSubmitted, notifyClaimReviewed } = require('../utils/expenseN
 exports.createClaim = async (req, res) => {
   try {
     const { category, amount, currency, description, receiptUrl, expenseDate } = req.body;
+    const orgId = getTenantId(req);
 
     if (!category || amount === undefined || !expenseDate) {
       return res.status(400).json({
@@ -24,6 +26,7 @@ exports.createClaim = async (req, res) => {
 
     const claim = await ExpenseClaim.create({
       employee: req.user.id,
+      organization: orgId,
       category,
       amount: Number(amount),
       currency: currency || 'INR',
@@ -51,7 +54,8 @@ exports.createClaim = async (req, res) => {
 exports.getMyClaims = async (req, res) => {
   try {
     const { status, year, month } = req.query;
-    const q = { employee: req.user.id };
+    const tenantFilter = getTenantFilter(req);
+    const q = { employee: req.user.id, ...tenantFilter };
     if (status) q.status = status;
     if (year || month) {
       const y = year ? Number(year) : new Date().getFullYear();
@@ -77,7 +81,8 @@ exports.getMyClaims = async (req, res) => {
 exports.getAllClaims = async (req, res) => {
   try {
     const { status, employeeId, year, month } = req.query;
-    const q = {};
+    const tenantFilter = getTenantFilter(req);
+    const q = { ...tenantFilter };
     if (status) q.status = status;
     if (employeeId) q.employee = employeeId;
     if (year || month) {
@@ -106,7 +111,8 @@ exports.getAllClaims = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.approveClaim = async (req, res) => {
   try {
-    const claim = await ExpenseClaim.findById(req.params.id).populate('employee');
+    const tenantFilter = getTenantFilter(req);
+    const claim = await ExpenseClaim.findOne({ _id: req.params.id, ...tenantFilter }).populate('employee');
     if (!claim) return res.status(404).json({ success: false, message: 'Claim not found' });
     if (claim.status !== 'submitted') {
       return res.status(400).json({
@@ -134,7 +140,8 @@ exports.approveClaim = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.rejectClaim = async (req, res) => {
   try {
-    const claim = await ExpenseClaim.findById(req.params.id).populate('employee');
+    const tenantFilter = getTenantFilter(req);
+    const claim = await ExpenseClaim.findOne({ _id: req.params.id, ...tenantFilter }).populate('employee');
     if (!claim) return res.status(404).json({ success: false, message: 'Claim not found' });
     if (claim.status !== 'submitted') {
       return res.status(400).json({
@@ -162,7 +169,8 @@ exports.rejectClaim = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.cancelClaim = async (req, res) => {
   try {
-    const claim = await ExpenseClaim.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const claim = await ExpenseClaim.findOne({ _id: req.params.id, ...tenantFilter });
     if (!claim) return res.status(404).json({ success: false, message: 'Claim not found' });
     if (String(claim.employee) !== String(req.user.id)) {
       return res.status(403).json({ success: false, message: 'Not authorized' });

@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const leaveSchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   employee: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -75,5 +80,10 @@ leaveSchema.pre('validate', function (next) {
 
   next();
 });
+
+// Compound multi-tenant indexes
+leaveSchema.index({ organization: 1, employee: 1, status: 1 });
+leaveSchema.index({ organization: 1, startDate: 1, endDate: 1 });
+leaveSchema.index({ organization: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Leave', leaveSchema);

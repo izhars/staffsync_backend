@@ -45,7 +45,6 @@ const routes = [
   { path: '/geo-fence', router: require('./routes/geoFence') },
   { path: '/geocode', router: require('./routes/geocode') },
   { path: '/face', router: require('./routes/faceRoutes') },
-  { path: '/github', router: require('./routes/githubRoutes') },
   { path: '/shifts', router: require('./routes/shiftsRoutes') },
   { path: '/test_notifications', router: require('./routes/notifications.test') },
   { path: '/onboarding', router: require('./routes/onboardingRoutes') },
@@ -56,7 +55,10 @@ const routes = [
   { path: '/expense-categories', router: require('./routes/expenseCategoryRoutes') },
   { path: '/payroll', router: require('./routes/payrollRoutes') },
   { path: '/reimbursements', router: require('./routes/reimbursementRoutes') },
-  { path: '/policies', router: require('./routes/policyRoutes') }
+  { path: '/policies', router: require('./routes/policyRoutes') },
+  { path: '/organizations', router: require('./routes/organizationRoutes') },
+  { path: '/plans', router: require('./routes/planRoutes') },
+  { path: '/platform', router: require('./routes/platformRoutes') }
 ];
 
 function registerRoutes(app) {

@@ -1,5 +1,7 @@
 // socket.js (updated)
 const { Server } = require('socket.io');
+const { createAdapter } = require('@socket.io/redis-adapter');
+const { createRedisClient, isRedisAvailable } = require('../config/redis');
 const { initChat } = require('./chat');
 const { initCallSocket } = require('./webrtc');
 const { initNotificationSocket } = require('./notification'); // <-- new
@@ -50,6 +52,18 @@ function initSocket(httpServer) {
   });
 
   console.log('✅ Socket.IO server initialized');
+
+  // Multi-node horizontal scaling via Redis adapter when Redis is active
+  if (isRedisAvailable()) {
+    try {
+      const pubClient = createRedisClient();
+      const subClient = pubClient.duplicate();
+      io.adapter(createAdapter(pubClient, subClient));
+      console.log('✅ Socket.IO Redis adapter enabled for multi-node clustering');
+    } catch (adapterErr) {
+      console.warn('⚠️ Socket.IO Redis adapter failed, using in-memory adapter:', adapterErr.message);
+    }
+  }
 
   try {
     // Feature handlers

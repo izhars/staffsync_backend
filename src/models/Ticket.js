@@ -30,6 +30,11 @@ const statusHistorySchema = new mongoose.Schema({
 }, { _id: false });
 
 const ticketSchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   ticketId: {
     type: String,
     unique: true,
@@ -123,6 +128,7 @@ ticketSchema.pre('validate', async function (next) {
 // Indexes for common queries
 ticketSchema.index({ user: 1, createdAt: -1 });
 ticketSchema.index({ status: 1, priority: 1, createdAt: -1 });
+ticketSchema.index({ organization: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Ticket', ticketSchema);
 module.exports.TICKET_CATEGORIES = TICKET_CATEGORIES;

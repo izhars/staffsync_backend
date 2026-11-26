@@ -3,6 +3,7 @@ const User = require('../models/User');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const notificationService = require('../firebase/notificationService');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // Resolve the audience of an announcement to a list of user IDs.
 async function resolveAnnouncementAudience({ targetAudience = {} } = {}) {
@@ -63,8 +64,9 @@ async function notifyAnnouncementToAudience(announcement) {
 // @access  Private
 exports.getAllAnnouncements = asyncHandler(async (req, res) => {
   const { type, priority } = req.query;
+  const tenantFilter = getTenantFilter(req);
 
-  const query = { isActive: true };
+  const query = { ...tenantFilter, isActive: true };
 
   if (type) query.type = type;
   if (priority) query.priority = priority;
@@ -90,7 +92,8 @@ exports.getAllAnnouncements = asyncHandler(async (req, res) => {
 // @route   GET /api/announcements/:id
 // @access  Private
 exports.getAnnouncement = asyncHandler(async (req, res) => {
-  const announcement = await Announcement.findById(req.params.id)
+  const tenantFilter = getTenantFilter(req);
+  const announcement = await Announcement.findOne({ _id: req.params.id, ...tenantFilter })
     .populate('createdBy', 'firstName lastName email profilePicture')
     .populate('targetAudience.departments', 'name')
     .populate('targetAudience.employees', 'firstName lastName email');
@@ -117,9 +120,11 @@ exports.getAnnouncement = asyncHandler(async (req, res) => {
 // @route   POST /api/announcements
 // @access  Private (HR, Admin)
 exports.createAnnouncement = asyncHandler(async (req, res) => {
+  const orgId = getTenantId(req);
   const announcement = await Announcement.create({
     ...req.body,
     createdBy: req.user.id,
+    ...(orgId ? { organization: orgId } : {}),
   });
   await announcement.populate('createdBy', 'firstName lastName email');
 
@@ -157,15 +162,16 @@ exports.createAnnouncement = asyncHandler(async (req, res) => {
 // @route   PUT /api/announcements/:id
 // @access  Private (HR, Admin)
 exports.updateAnnouncement = asyncHandler(async (req, res) => {
-  let announcement = await Announcement.findById(req.params.id);
+  const tenantFilter = getTenantFilter(req);
+  let announcement = await Announcement.findOne({ _id: req.params.id, ...tenantFilter });
   if (!announcement) {
     throw new AppError('Announcement not found', 404, {
       code: 'ANNOUNCEMENT_NOT_FOUND',
     });
   }
 
-  announcement = await Announcement.findByIdAndUpdate(
-    req.params.id,
+  announcement = await Announcement.findOneAndUpdate(
+    { _id: req.params.id, ...tenantFilter },
     req.body,
     { new: true, runValidators: true }
   ).populate('createdBy');
@@ -181,7 +187,8 @@ exports.updateAnnouncement = asyncHandler(async (req, res) => {
 // @route   DELETE /api/announcements/:id
 // @access  Private (HR, Admin)
 exports.deleteAnnouncement = asyncHandler(async (req, res) => {
-  const announcement = await Announcement.findById(req.params.id);
+  const tenantFilter = getTenantFilter(req);
+  const announcement = await Announcement.findOne({ _id: req.params.id, ...tenantFilter });
   if (!announcement) {
     throw new AppError('Announcement not found', 404, {
       code: 'ANNOUNCEMENT_NOT_FOUND',

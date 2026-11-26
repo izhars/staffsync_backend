@@ -2,6 +2,7 @@ const GeoFenceLocation = require('../models/GeoFenceLocation');
 const User = require('../models/User');
 const Department = require('../models/Department');
 const mongoose = require('mongoose');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ─────────────────────────────────────────────────────────────
 // Helpers
@@ -145,6 +146,7 @@ exports.createLocation = async (req, res) => {
       allowedEmployees: empIds,
       remarks,
       createdBy: req.user.id,
+      organization: getTenantId(req),
     };
 
     if (shape === 'circle') {
@@ -185,16 +187,18 @@ exports.createLocation = async (req, res) => {
 // @access  Private (HR, superadmin)
 exports.updateLocation = async (req, res) => {
   try {
-    const location = await GeoFenceLocation.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const location = await GeoFenceLocation.findOne({ _id: req.params.id, ...tenantFilter });
     if (!location) {
       return res.status(404).json({ success: false, message: 'Location not found' });
     }
 
-    // If name changed, check uniqueness
+    // If name changed, check uniqueness within tenant
     if (req.body.name !== undefined && req.body.name.trim() !== location.name) {
       const dup = await GeoFenceLocation.findOne({
         name: req.body.name.trim(),
         _id: { $ne: location._id },
+        ...tenantFilter,
       });
       if (dup) {
         return res.status(400).json({
@@ -302,7 +306,8 @@ exports.getAllLocations = async (req, res) => {
   try {
     const { isActive, type, search, shape } = req.query;
 
-    const query = {};
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter };
     if (isActive !== undefined) query.isActive = isActive === 'true';
     if (type) query.type = type;
     if (shape) query.shape = shape;
@@ -334,7 +339,8 @@ exports.getAllLocations = async (req, res) => {
 // @access  Private (manager+)
 exports.getLocationById = async (req, res) => {
   try {
-    const location = await GeoFenceLocation.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const location = await GeoFenceLocation.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('allowedDepartments', 'name')
       .populate('allowedEmployees', 'firstName lastName employeeId');
 
@@ -353,7 +359,8 @@ exports.getLocationById = async (req, res) => {
 // @access  Private (HR, superadmin)
 exports.deleteLocation = async (req, res) => {
   try {
-    const location = await GeoFenceLocation.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const location = await GeoFenceLocation.findOne({ _id: req.params.id, ...tenantFilter });
     if (!location) {
       return res.status(404).json({ success: false, message: 'Location not found' });
     }
@@ -374,7 +381,8 @@ exports.deleteLocation = async (req, res) => {
 // @access  Private (HR, superadmin)
 exports.toggleLocationStatus = async (req, res) => {
   try {
-    const location = await GeoFenceLocation.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const location = await GeoFenceLocation.findOne({ _id: req.params.id, ...tenantFilter });
     if (!location) {
       return res.status(404).json({ success: false, message: 'Location not found' });
     }
@@ -397,11 +405,12 @@ exports.toggleLocationStatus = async (req, res) => {
 // @access  Private
 exports.getMyLocations = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('department');
+    const tenantFilter = getTenantFilter(req);
+    const user = await User.findOne({ _id: req.user.id, ...tenantFilter }).select('department');
     const userId = req.user.id;
     const deptId = user?.department;
 
-    const locations = await GeoFenceLocation.find({ isActive: true })
+    const locations = await GeoFenceLocation.find({ isActive: true, ...tenantFilter })
       .select('name type shape address latitude longitude radiusMeters polylinePoints corridorWidthMeters')
       .lean();
 
@@ -469,8 +478,9 @@ exports.checkLocation = async (req, res) => {
 exports.getAssignableUsers = async (req, res) => {
   try {
     const { search } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const empQuery = { isActive: { $ne: false } };
+    const empQuery = { isActive: { $ne: false }, ...tenantFilter };
     if (search) {
       empQuery.$or = [
         { firstName: { $regex: search, $options: 'i' } },
@@ -487,7 +497,7 @@ exports.getAssignableUsers = async (req, res) => {
         .sort({ firstName: 1 })
         .limit(1000)
         .lean(),
-      Department.find({})
+      Department.find(tenantFilter)
         .select('name')
         .sort({ name: 1 })
         .lean(),
@@ -519,8 +529,9 @@ exports.getAssignableUsers = async (req, res) => {
 exports.updateAssignees = async (req, res) => {
   try {
     const { allowedDepartments, allowedEmployees } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
-    const location = await GeoFenceLocation.findById(req.params.id);
+    const location = await GeoFenceLocation.findOne({ _id: req.params.id, ...tenantFilter });
     if (!location) {
       return res.status(404).json({ success: false, message: 'Location not found' });
     }

@@ -1,7 +1,9 @@
+const mongoose = require('mongoose');
 const Project = require('../models/Project');
 const ProjectRole = require('../models/ProjectRole');
 const Task = require('../models/Task');
 const { notifyUser } = require('../utils/notify');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // -------------------- CREATE PROJECT --------------------
 exports.createProject = async (req, res, next) => {
@@ -48,8 +50,11 @@ exports.createProject = async (req, res, next) => {
     // Tags validation
     const cleanTags = Array.isArray(tags) ? tags.map(tag => tag.trim()).filter(tag => tag) : [];
 
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
     // Check if code already exists
-    const existingProject = await Project.findOne({ code });
+    const existingProject = await Project.findOne({ ...tenantFilter, code });
     if (existingProject) {
       return res.status(400).json({ message: 'Project code already exists' });
     }
@@ -71,7 +76,8 @@ exports.createProject = async (req, res, next) => {
       priority: projectPriority,
       progress: projectProgress,
       manager: targetManagerId,
-      createdBy: req.user.id
+      createdBy: req.user.id,
+      ...(orgId ? { organization: orgId } : {}),
     });
 
     // Add manager as team member
@@ -97,6 +103,7 @@ exports.createProject = async (req, res, next) => {
 // -------------------- UPDATE PROJECT --------------------
 exports.updateProject = async (req, res, next) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     console.log('✏️ [UPDATE_PROJECT_API_HIT]');
     console.log('➡️ projectId:', req.params.id);
     console.log('➡️ requestedBy:', req.user.id);
@@ -113,7 +120,7 @@ exports.updateProject = async (req, res, next) => {
       return res.status(400).json({ message: 'Invalid updates!' });
     }
 
-    const project = await Project.findById(req.params.id);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter });
     if (!project) {
       console.log('❌ Project not found');
       return res.status(404).json({ message: 'Project not found' });
@@ -196,7 +203,8 @@ exports.getAllProjects = async (req, res, next) => {
     const { page = 1, limit = 10, status, search, sort = '-createdAt' } = req.query;
 
     const skip = (page - 1) * limit;
-    const query = {};
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter };
 
     const adminRoles = ['admin', 'superadmin', 'hr_admin', 'hr'];
     if (adminRoles.includes(req.user.role)) {
@@ -273,7 +281,8 @@ exports.getAllProjects = async (req, res, next) => {
 // -------------------- GET SINGLE PROJECT --------------------
 exports.getProject = async (req, res, next) => {
   try {
-    const project = await Project.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('manager', 'firstName lastName email phone')
       .populate({
         path: 'teamMembers.employee',
@@ -316,7 +325,8 @@ exports.getProject = async (req, res, next) => {
 // -------------------- DELETE PROJECT --------------------
 exports.deleteProject = async (req, res, next) => {
   try {
-    const project = await Project.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter });
     if (!project) return res.status(404).json({ message: 'Project not found' });
 
     // Only manager or admin can delete
@@ -352,12 +362,13 @@ exports.addExpense = async (req, res, next) => {
   try {
     const { amount, remark, date } = req.body;
     const projectId = req.params.id;
+    const tenantFilter = getTenantFilter(req);
 
     if (!amount || amount <= 0) {
       return res.status(400).json({ message: 'Valid amount is required' });
     }
 
-    const project = await Project.findById(projectId);
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter });
     if (!project) {
       return res.status(404).json({ message: 'Project not found' });
     }
@@ -399,7 +410,8 @@ exports.addExpense = async (req, res, next) => {
 // -------------------- GET EXPENSE HISTORY --------------------
 exports.getExpenseHistory = async (req, res, next) => {
   try {
-    const project = await Project.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter })
       .select('expenses name code budget')
       .populate('expenses.recordedBy', 'firstName lastName email');
 
@@ -437,7 +449,8 @@ exports.getExpenseHistory = async (req, res, next) => {
 // -------------------- GET USER EXPENSE HISTORY --------------------
 exports.getMyExpenseHistory = async (req, res, next) => {
   try {
-    const project = await Project.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter })
       .select('expenses name code budget')
       .populate('expenses.recordedBy', 'firstName lastName email');
 
@@ -498,7 +511,8 @@ exports.isUserInProject = async (req, res, next) => {
 exports.updateProjectProgress = async (req, res, next) => {
   try {
     const { progress, status } = req.body;
-    const project = await Project.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const project = await Project.findOne({ _id: req.params.id, ...tenantFilter });
     if (!project) return res.status(404).json({ message: 'Project not found' });
 
     if (progress !== undefined) {
@@ -528,12 +542,24 @@ exports.updateProjectProgress = async (req, res, next) => {
 exports.getProjectTasks = async (req, res, next) => {
   try {
     const { id: projectId } = req.params;
-    const tasks = await Task.find({ project: projectId })
+    const tenantFilter = getTenantFilter(req);
+
+    if (!mongoose.Types.ObjectId.isValid(projectId)) {
+      return res.status(404).json({ success: false, message: 'Project not found' });
+    }
+
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter });
+    if (!project) {
+      return res.status(404).json({ success: false, message: 'Project not found' });
+    }
+
+    const tasks = await Task.find({ project: projectId, ...tenantFilter })
       .populate('assignee', 'firstName lastName email profilePicture')
       .populate('assigner', 'firstName lastName')
       .sort({ dueDate: 1, createdAt: -1 });
 
     res.status(200).json({
+      success: true,
       message: 'Project tasks fetched successfully',
       data: tasks
     });
@@ -546,20 +572,27 @@ exports.createProjectTask = async (req, res, next) => {
   try {
     const { id: projectId } = req.params;
     const { title, description, assignee, dueDate, priority, category } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!title || !title.trim()) {
-      return res.status(400).json({ message: 'Task title is required' });
+      return res.status(400).json({ success: false, message: 'Task title is required' });
     }
     if (!assignee) {
-      return res.status(400).json({ message: 'Assignee is required' });
+      return res.status(400).json({ success: false, message: 'Assignee is required' });
     }
 
-    const project = await Project.findById(projectId).select('name');
+    if (!mongoose.Types.ObjectId.isValid(projectId)) {
+      return res.status(404).json({ success: false, message: 'Project not found' });
+    }
+
+    const project = await Project.findOne({ _id: projectId, ...tenantFilter }).select('name');
     if (!project) {
-      return res.status(404).json({ message: 'Project not found' });
+      return res.status(404).json({ success: false, message: 'Project not found' });
     }
 
     const task = await Task.create({
+      organization: orgId || null,
       title: title.trim(),
       description: description?.trim() || '',
       assignee,
@@ -584,6 +617,7 @@ exports.createProjectTask = async (req, res, next) => {
     }).catch(err => console.error('Task notification error:', err.message));
 
     res.status(201).json({
+      success: true,
       message: 'Task created successfully',
       data: populated
     });
@@ -594,10 +628,22 @@ exports.createProjectTask = async (req, res, next) => {
 
 exports.updateProjectTask = async (req, res, next) => {
   try {
-    const { taskId } = req.params;
-    const task = await Task.findById(taskId);
+    const taskId = req.params.taskId || req.params.id;
+    const projectId = req.params.taskId ? req.params.id : null;
+    const tenantFilter = getTenantFilter(req);
+
+    if (!mongoose.Types.ObjectId.isValid(taskId)) {
+      return res.status(404).json({ success: false, message: 'Task not found' });
+    }
+
+    const query = { _id: taskId, ...tenantFilter };
+    if (projectId && mongoose.Types.ObjectId.isValid(projectId)) {
+      query.project = projectId;
+    }
+
+    const task = await Task.findOne(query);
     if (!task) {
-      return res.status(404).json({ message: 'Task not found' });
+      return res.status(404).json({ success: false, message: 'Task not found' });
     }
 
     if (req.body.status) {
@@ -621,6 +667,7 @@ exports.updateProjectTask = async (req, res, next) => {
       .populate('assigner', 'firstName lastName');
 
     res.status(200).json({
+      success: true,
       message: 'Task updated successfully',
       data: populated
     });
@@ -631,9 +678,24 @@ exports.updateProjectTask = async (req, res, next) => {
 
 exports.deleteProjectTask = async (req, res, next) => {
   try {
-    const { taskId } = req.params;
-    await Task.findByIdAndDelete(taskId);
-    res.status(200).json({ message: 'Task deleted successfully' });
+    const taskId = req.params.taskId || req.params.id;
+    const projectId = req.params.taskId ? req.params.id : null;
+    const tenantFilter = getTenantFilter(req);
+
+    if (!mongoose.Types.ObjectId.isValid(taskId)) {
+      return res.status(404).json({ success: false, message: 'Task not found' });
+    }
+
+    const query = { _id: taskId, ...tenantFilter };
+    if (projectId && mongoose.Types.ObjectId.isValid(projectId)) {
+      query.project = projectId;
+    }
+
+    const result = await Task.findOneAndDelete(query);
+    if (!result) {
+      return res.status(404).json({ success: false, message: 'Task not found' });
+    }
+    res.status(200).json({ success: true, message: 'Task deleted successfully' });
   } catch (error) {
     next(error);
   }

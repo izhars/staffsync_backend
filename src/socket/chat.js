@@ -1,8 +1,10 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const { Server } = require('socket.io');
 const Message = require('../models/Message');
 const User = require('../models/User');
 const Conversation = require('../models/Conversation');
+const Project = require('../models/Project');
 const { uploadBase64ToCloudinary } = require('../middleware/upload');
 const connectionLogs = new Map(); 
 const userConnectionHistory = new Map();
@@ -58,7 +60,7 @@ const initChat = (io) => {
         try {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
             const user = await User.findById(decoded.id)
-                .select('firstName lastName role employeeId email profilePicture department status isOnline lastSeen lastActive');
+                .select('firstName lastName role employeeId email profilePicture department organization status isOnline lastSeen lastActive');
 
             if (!user) {
                 logEntry.events.push({
@@ -80,6 +82,7 @@ const initChat = (io) => {
                 email: user.email,
                 avatar: user.profilePicture?.url || '/default-avatar.png',
                 department: user.department,
+                organization: user.organization ? user.organization.toString() : null,
                 status: user.status || 'active',
                 isOnline: user.isOnline || false,
                 lastSeen: user.lastSeen,
@@ -205,10 +208,41 @@ const initChat = (io) => {
         });
 
         // Project Chat Room Handlers
-        socket.on('join_project', (projectId) => {
-            if (projectId) {
+        socket.on('join_project', async (projectId) => {
+            if (!projectId || !mongoose.Types.ObjectId.isValid(projectId)) {
+                return socket.emit('error', { type: 'INVALID_PROJECT_ID', message: 'Invalid project ID' });
+            }
+
+            try {
+                const project = await Project.findById(projectId).select('organization manager teamMembers');
+                if (!project) {
+                    return socket.emit('error', { type: 'PROJECT_NOT_FOUND', message: 'Project not found' });
+                }
+
+                // Verify organization match
+                const userOrg = socket.user.organization;
+                const projectOrg = project.organization ? project.organization.toString() : null;
+                if (userOrg && projectOrg && userOrg !== projectOrg) {
+                    return socket.emit('error', { type: 'UNAUTHORIZED', message: 'Access denied to cross-tenant project' });
+                }
+
+                // Verify user access (admin roles, manager, or active team member)
+                const adminRoles = ['admin', 'superadmin', 'hr_admin', 'hr'];
+                const isPriv = adminRoles.includes(socket.user.role);
+                const isManager = project.manager && project.manager.toString() === userId;
+                const isMember = project.teamMembers?.some(
+                    m => m.isActive && m.employee && m.employee.toString() === userId
+                );
+
+                if (!isPriv && !isManager && !isMember) {
+                    return socket.emit('error', { type: 'UNAUTHORIZED', message: 'You are not a member of this project' });
+                }
+
                 socket.join(`project_${projectId}`);
                 console.log(`User ${userId} joined room project_${projectId}`);
+            } catch (err) {
+                console.error(`Error joining project room ${projectId}:`, err.message);
+                socket.emit('error', { type: 'JOIN_ERROR', message: 'Failed to join project room' });
             }
         });
 

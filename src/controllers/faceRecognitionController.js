@@ -7,6 +7,7 @@ const Leave = require('../models/Leave');
 const ComboOff = require('../models/ComboOff');
 const moment = require('moment-timezone');
 const mongoose = require('mongoose');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
     getISTDate,
     getISTMidnight,
@@ -1184,13 +1185,14 @@ exports.getFaceLogs = async (req, res) => {
             page = 1
         } = req.query;
 
-        const query = {};
+        const tenantFilter = getTenantFilter(req);
+        const query = { ...tenantFilter };
 
         if (employeeId) {
             if (mongoose.Types.ObjectId.isValid(employeeId)) {
                 query.employee = employeeId;
             } else {
-                const user = await User.findOne({ employeeId }).select('_id');
+                const user = await User.findOne({ employeeId, ...tenantFilter }).select('_id');
                 if (user) {
                     query.employee = user._id;
                 } else {
@@ -1262,10 +1264,12 @@ exports.getFaceLogs = async (req, res) => {
 exports.getFaceRegistrations = async (req, res) => {
     try {
         const { status, department, limit = 50, page = 1 } = req.query;
+        const tenantFilter = getTenantFilter(req);
 
         const query = {
             'faceData.registered': true,
-            isActive: true
+            isActive: true,
+            ...tenantFilter
         };
 
         if (status) query['faceData.status'] = status;
@@ -1341,13 +1345,14 @@ exports.getFaceRegistrations = async (req, res) => {
 exports.getEmployeeFaceStatus = async (req, res) => {
     try {
         const { employeeId } = req.params;
+        const tenantFilter = getTenantFilter(req);
 
         let user;
         if (mongoose.Types.ObjectId.isValid(employeeId)) {
-            user = await User.findById(employeeId)
+            user = await User.findOne({ _id: employeeId, ...tenantFilter })
                 .select('firstName lastName employeeId email department faceData isActive');
         } else {
-            user = await User.findOne({ employeeId })
+            user = await User.findOne({ employeeId, ...tenantFilter })
                 .select('firstName lastName employeeId email department faceData isActive');
         }
 
@@ -1440,12 +1445,13 @@ exports.bulkFaceRegistration = async (req, res) => {
                     continue;
                 }
 
-                // Find user
+                // Find user within tenant
+                const tenantFilter = getTenantFilter(req);
                 let user;
                 if (mongoose.Types.ObjectId.isValid(employeeId)) {
-                    user = await User.findById(employeeId);
+                    user = await User.findOne({ _id: employeeId, ...tenantFilter });
                 } else {
-                    user = await User.findOne({ employeeId });
+                    user = await User.findOne({ employeeId, ...tenantFilter });
                 }
 
                 if (!user) {

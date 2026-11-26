@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const csv = require('csv-parser');
 const fs = require('fs');
 const createCsvWriter = require('csv-writer').createObjectCsvWriter;
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   uploadHolidayImage,
   deleteFromCloudinary
@@ -13,6 +14,8 @@ exports.addHoliday = async (req, res) => {
   try {
     let holidays = req.body;
     if (!Array.isArray(holidays)) holidays = [holidays];
+    const orgId = getTenantId(req);
+    const tenantFilter = getTenantFilter(req);
 
     const createdHolidays = [];
     const errors = [];
@@ -59,7 +62,8 @@ exports.addHoliday = async (req, res) => {
 
         // Check if holiday already exists on this date
         const existing = await Holiday.findOne({
-          date: parsedDate
+          date: parsedDate,
+          ...tenantFilter
         }).session(session);
 
         if (existing) {
@@ -68,6 +72,7 @@ exports.addHoliday = async (req, res) => {
         }
 
         const holiday = await Holiday.create([{
+          organization: orgId || null,
           name,
           date: parsedDate,
           description,
@@ -117,10 +122,12 @@ exports.getTodayHoliday = async (req, res) => {
 
     const tomorrow = new Date(today);
     tomorrow.setDate(today.getDate() + 1);
+    const tenantFilter = getTenantFilter(req);
 
     const holiday = await Holiday.findOne({
       date: { $gte: today, $lt: tomorrow },
-      isActive: true
+      isActive: true,
+      ...tenantFilter
     }).select('-__v');
 
     if (!holiday) {
@@ -152,12 +159,13 @@ exports.getTodayHoliday = async (req, res) => {
 exports.uploadHolidayImage = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
     if (!req.file) {
       return res.status(400).json({ message: 'No image file uploaded' });
     }
 
-    const holiday = await Holiday.findById(id);
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter });
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
@@ -215,8 +223,9 @@ exports.uploadHolidayImage = async (req, res) => {
 exports.deleteHolidayImage = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const holiday = await Holiday.findById(id);
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter });
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
@@ -263,6 +272,7 @@ exports.updateHoliday = async (req, res) => {
   try {
     const { id } = req.params;
     const updateData = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     // ✅ Validate category if provided
     if (updateData.category &&
@@ -295,7 +305,8 @@ exports.updateHoliday = async (req, res) => {
 
       const existing = await Holiday.findOne({
         date: updateData.date,
-        _id: { $ne: id }
+        _id: { $ne: id },
+        ...tenantFilter
       });
 
       if (existing) {
@@ -305,8 +316,8 @@ exports.updateHoliday = async (req, res) => {
       }
     }
 
-    const holiday = await Holiday.findByIdAndUpdate(
-      id,
+    const holiday = await Holiday.findOneAndUpdate(
+      { _id: id, ...tenantFilter },
       { ...updateData, updatedAt: new Date() },
       { new: true, runValidators: true }
     );
@@ -329,12 +340,13 @@ exports.updateHoliday = async (req, res) => {
 exports.updateHolidayImage = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
     if (!req.file) {
       return res.status(400).json({ message: 'No image file uploaded' });
     }
 
-    const holiday = await Holiday.findById(id);
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter });
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
@@ -421,6 +433,9 @@ exports.getHolidays = async (req, res) => {
       ];
     }
 
+    const tenantFilter = getTenantFilter(req);
+    Object.assign(filter, tenantFilter);
+
     console.log('Holiday filter:', filter);
 
     const holidays = await Holiday.find(filter)
@@ -458,7 +473,8 @@ exports.getHolidaysByYear = async (req, res) => {
 
     let filter = {
       date: { $gte: startDate, $lt: endDate },
-      isActive: true
+      isActive: true,
+      ...getTenantFilter(req),
     };
 
     if (type) filter.type = type;
@@ -496,7 +512,8 @@ exports.getUpcomingHolidays = async (req, res) => {
 
     const holidays = await Holiday.find({
       date: { $gte: today, $lte: thirtyDaysFromNow },
-      isActive: true
+      isActive: true,
+      ...getTenantFilter(req),
     })
       .sort({ date: 1 })
       .select('-__v');
@@ -529,7 +546,8 @@ exports.getHolidaysByType = async (req, res) => {
 
     const holidays = await Holiday.find({
       type,
-      isActive: true
+      isActive: true,
+      ...getTenantFilter(req),
     })
       .sort({ date: 1 })
       .select('-__v');
@@ -548,7 +566,8 @@ exports.getHolidaysByType = async (req, res) => {
 // Get single holiday by ID
 exports.getHolidayById = async (req, res) => {
   try {
-    const holiday = await Holiday.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const holiday = await Holiday.findOne({ _id: req.params.id, ...tenantFilter });
 
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
@@ -565,8 +584,9 @@ exports.getHolidayById = async (req, res) => {
 exports.deleteHoliday = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const holiday = await Holiday.findById(id);
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter });
     if (!holiday) {
       return res.status(404).json({
         success: false,
@@ -586,7 +606,7 @@ exports.deleteHoliday = async (req, res) => {
     }
 
     // Permanent delete from DB
-    await Holiday.findByIdAndDelete(id);
+    await Holiday.deleteOne({ _id: id, ...tenantFilter });
 
     res.json({
       success: true,
@@ -608,8 +628,9 @@ exports.deleteHoliday = async (req, res) => {
 exports.permanentDeleteHoliday = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const holiday = await Holiday.findById(id);
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter });
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
@@ -624,7 +645,7 @@ exports.permanentDeleteHoliday = async (req, res) => {
       }
     }
 
-    await Holiday.findByIdAndDelete(id);
+    await Holiday.deleteOne({ _id: id, ...tenantFilter });
 
     res.json({
       message: 'Holiday permanently deleted successfully',
@@ -804,7 +825,7 @@ exports.exportHolidays = async (req, res) => {
   try {
     const { format = 'csv', year } = req.query;
 
-    let filter = { isActive: true };
+    let filter = { isActive: true, ...getTenantFilter(req) };
     if (year) {
       const startDate = new Date(parseInt(year), 0, 1);
       const endDate = new Date(parseInt(year) + 1, 0, 1);
@@ -869,7 +890,7 @@ exports.getHolidaysByCategory = async (req, res) => {
       });
     }
 
-    const filter = { category, isActive: true };
+    const filter = { category, isActive: true, ...getTenantFilter(req) };
 
     if (year) {
       const startDate = new Date(parseInt(year), 0, 1);
@@ -905,16 +926,20 @@ exports.getRestrictedHolidaySummary = async (req, res) => {
     const startDate = new Date(parseInt(year), 0, 1);
     const endDate = new Date(parseInt(year) + 1, 0, 1);
 
+    const tenantFilter = getTenantFilter(req);
+
     const restrictedHolidays = await Holiday.find({
       category: 'Restricted',
       isActive: true,
-      date: { $gte: startDate, $lt: endDate }
+      date: { $gte: startDate, $lt: endDate },
+      ...tenantFilter,
     }).sort({ date: 1 }).select('-__v');
 
     const mandatoryHolidays = await Holiday.find({
       category: 'Mandatory',
       isActive: true,
-      date: { $gte: startDate, $lt: endDate }
+      date: { $gte: startDate, $lt: endDate },
+      ...tenantFilter,
     }).sort({ date: 1 }).select('-__v');
 
     res.json({
@@ -944,8 +969,9 @@ exports.getRestrictedHolidaySummary = async (req, res) => {
 exports.getHolidayStats = async (req, res) => {
   try {
     const { year } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    let matchStage = { isActive: true };
+    let matchStage = { isActive: true, ...tenantFilter };
     if (year) {
       const startDate = new Date(parseInt(year), 0, 1);
       const endDate = new Date(parseInt(year) + 1, 0, 1);
@@ -987,8 +1013,9 @@ exports.getHolidayStats = async (req, res) => {
 exports.getHolidayImage = async (req, res) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
-    const holiday = await Holiday.findById(id).select('image name');
+    const holiday = await Holiday.findOne({ _id: id, ...tenantFilter }).select('image name');
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }

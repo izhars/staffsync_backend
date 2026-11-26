@@ -1,7 +1,12 @@
 const mongoose = require('mongoose');
 
 const assetSchema = new mongoose.Schema({
-  assetId: { type: String, required: true, unique: true, uppercase: true },
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
+  assetId: { type: String, required: true, uppercase: true },
   name: { type: String, required: true, trim: true },
   
   category: { 
@@ -50,6 +55,8 @@ const assetSchema = new mongoose.Schema({
 }, {
   timestamps: true
 });
+
+assetSchema.index({ organization: 1, assetId: 1 }, { unique: true });
 
 // ✅ Export as a Mongoose model
 module.exports = mongoose.model('Asset', assetSchema);

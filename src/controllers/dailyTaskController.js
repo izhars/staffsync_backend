@@ -1,6 +1,7 @@
 const Task = require('../models/DailyTask');
 const { validationResult } = require('express-validator');
 const mongoose = require('mongoose');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // @desc    Create or update daily task entry
 // @route   POST /api/tasks
@@ -14,15 +15,14 @@ exports.createOrUpdateDailyTask = async (req, res) => {
 
     const { tasks, notes } = req.body;
     const userId = req.user.id;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Calculate total time
-    const totalTime = tasks.reduce((total, task) => total + task.timeSpent, 0);
-
-    // Create or update task entry for today
     let taskEntry = await Task.findOne({
       user: userId,
+      ...tenantFilter,
       date: {
         $gte: today,
         $lt: new Date(today.getTime() + 24 * 60 * 60 * 1000)
@@ -30,15 +30,14 @@ exports.createOrUpdateDailyTask = async (req, res) => {
     });
 
     if (taskEntry) {
-      // Update existing entry
       taskEntry.tasks = tasks;
       taskEntry.notes = notes;
       taskEntry.status = 'submitted';
       await taskEntry.save();
     } else {
-      // Create new entry
       taskEntry = await Task.create({
         user: userId,
+        organization: orgId,
         date: new Date(),
         tasks,
         notes,
@@ -67,11 +66,13 @@ exports.createOrUpdateDailyTask = async (req, res) => {
 exports.getTodayTask = async (req, res) => {
   try {
     const userId = req.user.id;
+    const tenantFilter = getTenantFilter(req);
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     const taskEntry = await Task.findOne({
       user: userId,
+      ...tenantFilter,
       date: {
         $gte: today,
         $lt: new Date(today.getTime() + 24 * 60 * 60 * 1000)
@@ -105,14 +106,14 @@ exports.getTodayTask = async (req, res) => {
 exports.getTasksByDateRange = async (req, res) => {
   try {
     const userId = req.user.id;
+    const tenantFilter = getTenantFilter(req);
     const { startDate, endDate } = req.query;
 
-    let query = { user: userId };
+    let query = { user: userId, ...tenantFilter };
 
     if (startDate && endDate) {
       const start = new Date(startDate);
       const end = new Date(endDate);
-      // Set end date to end of the day
       end.setUTCHours(23, 59, 59, 999);
 
       query.date = {
@@ -121,9 +122,7 @@ exports.getTasksByDateRange = async (req, res) => {
       };
     }
 
-    const tasks = await Task.find(query)
-      .sort({ date: -1 })
-      .populate('user', 'name email');
+    const tasks = await Task.find(query).sort({ date: -1 });
 
     res.status(200).json({
       success: true,
@@ -146,11 +145,14 @@ exports.saveAsDraft = async (req, res) => {
   try {
     const { tasks, notes } = req.body;
     const userId = req.user.id;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     let taskEntry = await Task.findOne({
       user: userId,
+      ...tenantFilter,
       date: {
         $gte: today,
         $lt: new Date(today.getTime() + 24 * 60 * 60 * 1000)
@@ -165,6 +167,7 @@ exports.saveAsDraft = async (req, res) => {
     } else {
       taskEntry = await Task.create({
         user: userId,
+        organization: orgId,
         date: new Date(),
         tasks,
         notes,
@@ -197,14 +200,15 @@ exports.getWeeklySummary = async (req, res) => {
     startOfWeek.setDate(today.getDate() - today.getDay());
     startOfWeek.setHours(0, 0, 0, 0);
 
+    const matchQuery = {
+      user: userId,
+      date: { $gte: startOfWeek },
+      status: 'submitted'
+    };
+
     const tasks = await Task.aggregate([
       {
-        $match: {
-          user: userId,                           // ← string is usually fine now
-          // or: user: new mongoose.Types.ObjectId(userId),
-          date: { $gte: startOfWeek },
-          status: 'submitted'
-        }
+        $match: matchQuery
       },
       {
         $group: {
@@ -218,7 +222,7 @@ exports.getWeeklySummary = async (req, res) => {
       }
     ]);
 
-    const totalWeeklyTime = tasks.reduce((sum, day) => sum + day.totalTime, 0);
+    const totalWeeklyTime = tasks.reduce((sum, day) => sum + (day.totalTime || 0), 0);
 
     res.status(200).json({
       success: true,

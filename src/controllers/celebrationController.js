@@ -3,6 +3,7 @@ const Department = require('../models/Department');
 const CelebrationGreeting = require('../models/CelebrationGreeting'); // ─── NEW
 const emailService = require('../services/emailService');             // ─── NEW
 const moment = require('moment');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ────────────────────────────────────────────────────────────────
 // Constants
@@ -258,8 +259,9 @@ exports.getAllTodayCelebrations = async (req, res, next) => {
     const { filter: departmentFilter, error } = await resolveDepartmentFilter(req.query.department);
     if (error) return sendError(res, error);
 
-    const filters = { role: 'employee', ...departmentFilter };
-    const marriageFilters = { role: 'employee', maritalStatus: 'married', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', ...departmentFilter };
+    const marriageFilters = { ...tenantFilter, role: 'employee', maritalStatus: 'married', ...departmentFilter };
 
     const [
       birthdays,
@@ -311,8 +313,9 @@ exports.getAllUpComingCelebrations = async (req, res, next) => {
     const { filter: departmentFilter, error } = await resolveDepartmentFilter(req.query.department);
     if (error) return sendError(res, error);
 
-    const filters = { role: 'employee', ...departmentFilter };
-    const marriageFilters = { role: 'employee', maritalStatus: 'married', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', ...departmentFilter };
+    const marriageFilters = { ...tenantFilter, role: 'employee', maritalStatus: 'married', ...departmentFilter };
 
     const [birthdays, marriages, work] = await Promise.all([
       getUpcomingCelebrations(DATE_FIELDS.birthday, upcomingDays, filters, limit, skip),
@@ -355,7 +358,8 @@ exports.getTodaysBirthdays = async (req, res, next) => {
       return sendError(res, { message: `Upcoming days must be between 1 and ${MAX_UPCOMING_DAYS}` });
     }
 
-    const filters = { role: 'employee', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', ...departmentFilter };
 
     const [birthdays, total, upcoming] = await Promise.all([
       getTodayCelebrations(DATE_FIELDS.birthday, filters, date, limit, skip),
@@ -396,7 +400,8 @@ exports.getTodaysMarriageAnniversaries = async (req, res, next) => {
       return sendError(res, { message: `Upcoming days must be between 1 and ${MAX_UPCOMING_DAYS}` });
     }
 
-    const filters = { role: 'employee', maritalStatus: 'married', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', maritalStatus: 'married', ...departmentFilter };
 
     const [anniversaries, total, upcoming] = await Promise.all([
       getTodayCelebrations(DATE_FIELDS.marriage, filters, date, limit, skip),
@@ -437,7 +442,8 @@ exports.getTodaysWorkAnniversaries = async (req, res, next) => {
       return sendError(res, { message: `Upcoming days must be between 1 and ${MAX_UPCOMING_DAYS}` });
     }
 
-    const filters = { role: 'employee', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', ...departmentFilter };
 
     const [workAnniversaries, total, upcoming] = await Promise.all([
       getTodayCelebrations(DATE_FIELDS.work, filters, date, limit, skip),
@@ -479,9 +485,10 @@ exports.getCelebrationStats = async (req, res, next) => {
     const { filter: departmentFilter, error } = await resolveDepartmentFilter(req.query.department);
     if (error) return sendError(res, error);
 
+    const tenantFilter = getTenantFilter(req);
     const stats = await withTimeout(
       User.aggregate([
-        { $match: { isActive: true, role: 'employee', ...departmentFilter } },
+        { $match: { ...tenantFilter, isActive: true, role: 'employee', ...departmentFilter } },
         {
           $facet: {
             birthdays: [
@@ -540,8 +547,9 @@ exports.sendCelebrationNotification = async (req, res, next) => {
     const { filter: departmentFilter, error } = await resolveDepartmentFilter(req.body.department);
     if (error) return sendError(res, error);
 
-    const filters = { role: 'employee', ...departmentFilter };
-    const marriageFilters = { role: 'employee', maritalStatus: 'married', ...departmentFilter };
+    const tenantFilter = getTenantFilter(req);
+    const filters = { ...tenantFilter, role: 'employee', ...departmentFilter };
+    const marriageFilters = { ...tenantFilter, role: 'employee', maritalStatus: 'married', ...departmentFilter };
 
     const [birthdays, marriageAnniversaries, workAnniversaries] = await Promise.all([
       getTodayCelebrations(DATE_FIELDS.birthday, filters, date, 100, 0),
@@ -576,13 +584,14 @@ exports.sendCelebrationNotification = async (req, res, next) => {
 exports.getEmployeeDetails = async (req, res, next) => {
   try {
     const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
     // ─── NEW: enforce "HR, superadmin, or self"
     if (!['hr', 'superadmin'].includes(req.user.role) && req.user.employeeId !== employeeId) {
       return res.status(403).json({ success: false, error: 'Not authorized to view this employee' });
     }
 
-    const employee = await User.findOne({ employeeId, isActive: true })
+    const employee = await User.findOne({ employeeId, isActive: true, ...tenantFilter })
       .select(
         'employeeId firstName lastName fullName email department dateOfBirth marriageAnniversary dateOfJoining maritalStatus spouseDetails designation'
       )
@@ -636,8 +645,11 @@ exports.sendRegards = async (req, res, next) => {
       return sendError(res, { message: 'Invalid celebrationDate. Use YYYY-MM-DD' });
     }
 
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
     // ── resolve recipient ────────────────────────────────────
-    const recipient = await User.findOne({ employeeId, isActive: true })
+    const recipient = await User.findOne({ employeeId, isActive: true, ...tenantFilter })
       .select('_id employeeId firstName lastName fullName email role designation department')
       .populate({ path: 'department', select: 'name' })
       .lean();
@@ -669,6 +681,7 @@ exports.sendRegards = async (req, res, next) => {
     let greeting;
     try {
       greeting = await CelebrationGreeting.create({
+        organization: orgId,
         from: req.user.id,
         to: recipient._id,
         celebrationType,
@@ -740,8 +753,9 @@ exports.sendRegards = async (req, res, next) => {
 exports.getMyReceivedRegards = async (req, res, next) => {
   try {
     const { page, limit, skip } = parsePagination(req.query);
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = { to: req.user.id, status: { $in: ['delivered', 'pending'] } };
+    const filter = { to: req.user.id, status: { $in: ['delivered', 'pending'] }, ...tenantFilter };
 
     const [items, total] = await Promise.all([
       CelebrationGreeting.find(filter)
@@ -773,9 +787,10 @@ exports.getMyReceivedRegards = async (req, res, next) => {
 exports.getMySentRegards = async (req, res, next) => {
   try {
     const { page, limit, skip } = parsePagination(req.query);
+    const tenantFilter = getTenantFilter(req);
 
     const [items, total] = await Promise.all([
-      CelebrationGreeting.find({ from: req.user.id })
+      CelebrationGreeting.find({ from: req.user.id, ...tenantFilter })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -785,7 +800,7 @@ exports.getMySentRegards = async (req, res, next) => {
           populate: { path: 'department', select: 'name' },
         })
         .lean(),
-      CelebrationGreeting.countDocuments({ from: req.user.id }),
+      CelebrationGreeting.countDocuments({ from: req.user.id, ...tenantFilter }),
     ]);
 
     res.status(200).json({

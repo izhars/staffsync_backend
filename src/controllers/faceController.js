@@ -1,4 +1,5 @@
 // controllers/faceController.js
+const mongoose = require('mongoose');
 const FaceEmbedding = require('../models/FaceEmbedding');
 const User = require('../models/User');
 const Department = require('../models/Department');
@@ -6,6 +7,7 @@ const Attendance = require('../models/Attendance');
 const notificationService = require('../firebase/notificationService');
 const { verifyFaceMatch, l2Normalize } = require('../utils/faceMatch');
 const { getISTMidnight } = require('../utils/dateUtils');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ─────────────────────────────────────────────────────────────
 // SHARED HELPERS (validation only — no authorization logic)
@@ -24,6 +26,14 @@ const validateEmbedding = (embedding) => {
              message: `Embedding value at index ${badIndex} is not a finite number.` };
   }
   return { ok: true };
+};
+
+const resolveEmployeeUser = async (idOrCode, tenantFilter = {}) => {
+  if (!idOrCode) return null;
+  if (mongoose.Types.ObjectId.isValid(idOrCode)) {
+    return await User.findOne({ _id: idOrCode, ...tenantFilter }).select('_id firstName lastName email employeeId');
+  }
+  return await User.findOne({ employeeId: idOrCode, ...tenantFilter }).select('_id firstName lastName email employeeId');
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -81,6 +91,7 @@ exports.registerFace = async (req, res) => {
     }
 
     const normalized = l2Normalize(embedding);
+    const orgId = getTenantId(req);
     const record = await FaceEmbedding.findOneAndUpdate(
       { employee: req.user.id },
       {
@@ -92,6 +103,7 @@ exports.registerFace = async (req, res) => {
         enrolledFrom,
         referenceImageUrl,
         isActive: true,
+        organization: orgId,
         updatedAt: new Date(),
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -304,9 +316,15 @@ exports.compareEmbeddings = async (req, res) => {
 exports.deleteFace = async (req, res) => {
   try {
     const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
+
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({ success: false, message: 'No enrollment found' });
+    }
 
     const result = await FaceEmbedding.findOneAndUpdate(
-      { employee: employeeId },
+      { employee: empUser._id, ...tenantFilter },
       { isActive: false, updatedAt: new Date() },
       { new: true }
     ).populate('employee', 'firstName lastName email');
@@ -317,7 +335,7 @@ exports.deleteFace = async (req, res) => {
 
     // Send push notification to employee letting them know they can re-enroll
     try {
-      await notificationService.sendNotification(employeeId, {
+      await notificationService.sendNotification(empUser._id, {
         title: '🔄 Face Re-enrollment Requested',
         body: 'HR has reset your face biometric enrollment. Please open the StaffSync app to register your face.',
         type: 'system',
@@ -346,7 +364,14 @@ exports.deleteFace = async (req, res) => {
 exports.purgeFace = async (req, res) => {
   try {
     const { employeeId } = req.params;
-    const result = await FaceEmbedding.findOneAndDelete({ employee: employeeId });
+    const tenantFilter = getTenantFilter(req);
+
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({ success: false, message: 'No enrollment found to delete.' });
+    }
+
+    const result = await FaceEmbedding.findOneAndDelete({ employee: empUser._id, ...tenantFilter });
     if (!result) {
       return res.status(404).json({ success: false, message: 'No enrollment found to delete.' });
     }
@@ -368,8 +393,9 @@ exports.listEnrollments = async (req, res) => {
   const logPrefix = '[listEnrollments]';
   try {
     const { page = 1, limit = 20, isActive, model, search } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = {};
+    const filter = { ...tenantFilter };
     if (isActive !== undefined && isActive !== 'all') {
       filter.isActive = isActive === 'true';
     }
@@ -380,6 +406,7 @@ exports.listEnrollments = async (req, res) => {
     if (search && search.trim()) {
       const term = search.trim();
       const users = await User.find({
+        ...tenantFilter,
         $or: [
           { firstName: { $regex: term, $options: 'i' } },
           { lastName:  { $regex: term, $options: 'i' } },
@@ -446,8 +473,20 @@ exports.listEnrollments = async (req, res) => {
  */
 exports.getEnrollmentByEmployee = async (req, res) => {
   try {
+    const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
+
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({
+        success: false, reason: 'NOT_FOUND',
+        message: 'No enrollment found for this employee.',
+      });
+    }
+
     const record = await FaceEmbedding.findOne({
-      employee: req.params.employeeId,
+      employee: empUser._id,
+      ...tenantFilter,
     })
       .populate({
         path: 'employee',
@@ -490,6 +529,8 @@ exports.adminEnrollFace = async (req, res) => {
   const logPrefix = '[adminEnrollFace]';
   try {
     const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
     const {
       embedding,
       model = 'mobilefacenet',
@@ -497,11 +538,11 @@ exports.adminEnrollFace = async (req, res) => {
       referenceImageUrl,
     } = req.body;
 
-    const employee = await User.findById(employeeId);
+    const employee = await resolveEmployeeUser(employeeId, tenantFilter);
     if (!employee) {
       return res.status(404).json({
         success: false, reason: 'EMPLOYEE_NOT_FOUND',
-        message: 'Employee does not exist.',
+        message: 'Employee does not exist in your organization.',
       });
     }
 
@@ -512,15 +553,16 @@ exports.adminEnrollFace = async (req, res) => {
 
     const normalized = l2Normalize(embedding);
     const record = await FaceEmbedding.findOneAndUpdate(
-      { employee: employeeId },
+      { employee: employee._id, ...tenantFilter },
       {
-        employee: employeeId,
+        employee: employee._id,
         embedding: normalized,
         model,
         livenessPassed,
         enrolledAt: new Date(),
         enrolledFrom: 'admin-enroll',
         referenceImageUrl,
+        organization: orgId,
         isActive: true,
         updatedAt: new Date(),
       },
@@ -554,14 +596,20 @@ exports.toggleEnrollment = async (req, res) => {
   try {
     const { isActive } = req.body;
     const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
     if (typeof isActive !== 'boolean') {
       return res.status(400).json({
         success: false, message: 'isActive must be a boolean.',
       });
     }
 
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({ success: false, message: 'No enrollment found.' });
+    }
+
     const record = await FaceEmbedding.findOneAndUpdate(
-      { employee: employeeId },
+      { employee: empUser._id, ...tenantFilter },
       { isActive, updatedAt: new Date() },
       { new: true }
     )
@@ -605,6 +653,7 @@ exports.toggleEnrollment = async (req, res) => {
  */
 exports.getEnrollmentStats = async (req, res) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const [
       totalEmployees,
       totalEnrolled,
@@ -613,19 +662,24 @@ exports.getEnrollmentStats = async (req, res) => {
       byModel,
       recentEnrollments,
     ] = await Promise.all([
-      User.countDocuments({ isActive: true }),
-      FaceEmbedding.countDocuments({}),
-      FaceEmbedding.countDocuments({ isActive: true }),
-      FaceEmbedding.countDocuments({ isActive: false }),
-      FaceEmbedding.aggregate([{ $group: { _id: '$model', count: { $sum: 1 } } }]),
+      User.countDocuments({ isActive: true, ...tenantFilter }),
+      FaceEmbedding.countDocuments(tenantFilter),
+      FaceEmbedding.countDocuments({ isActive: true, ...tenantFilter }),
+      FaceEmbedding.countDocuments({ isActive: false, ...tenantFilter }),
+      FaceEmbedding.aggregate([
+        ...(Object.keys(tenantFilter).length ? [{ $match: tenantFilter }] : []),
+        { $group: { _id: '$model', count: { $sum: 1 } } }
+      ]),
       FaceEmbedding.countDocuments({
+        ...tenantFilter,
         enrolledAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
       }),
     ]);
 
-    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
+    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true, ...tenantFilter });
     const notEnrolled = await User.countDocuments({
       isActive: true,
+      ...tenantFilter,
       _id: { $nin: enrolledIds },
     });
 
@@ -658,10 +712,12 @@ exports.getEnrollmentStats = async (req, res) => {
 exports.listNotEnrolled = async (req, res) => {
   try {
     const { page = 1, limit = 50, search = '' } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
+    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true, ...tenantFilter });
     const filter = {
       isActive: true,
+      ...tenantFilter,
       _id: { $nin: enrolledIds },
     };
 
@@ -719,7 +775,8 @@ exports.listNotEnrolled = async (req, res) => {
 exports.sendEnrollmentReminder = async (req, res) => {
   try {
     const { employeeId } = req.params;
-    const user = await User.findById(employeeId);
+    const tenantFilter = getTenantFilter(req);
+    const user = await User.findOne({ _id: employeeId, ...tenantFilter });
     if (!user) {
       return res.status(404).json({ success: false, message: 'Employee not found' });
     }
@@ -748,9 +805,11 @@ exports.sendEnrollmentReminder = async (req, res) => {
  */
 exports.sendBulkEnrollmentReminder = async (req, res) => {
   try {
-    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true });
+    const tenantFilter = getTenantFilter(req);
+    const enrolledIds = await FaceEmbedding.distinct('employee', { isActive: true, ...tenantFilter });
     const notEnrolledUsers = await User.find({
       isActive: true,
+      ...tenantFilter,
       _id: { $nin: enrolledIds },
     }).select('_id firstName lastName');
 
@@ -789,6 +848,7 @@ exports.adminVerifyAgainstEmployee = async (req, res) => {
   try {
     const { embedding } = req.body;
     const { employeeId } = req.params;
+    const tenantFilter = getTenantFilter(req);
 
     if (!Array.isArray(embedding) || embedding.length < 128) {
       return res.status(400).json({
@@ -796,8 +856,16 @@ exports.adminVerifyAgainstEmployee = async (req, res) => {
       });
     }
 
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({
+        success: false, reason: 'NOT_ENROLLED',
+        message: 'Employee has no active enrollment.',
+      });
+    }
+
     const record = await FaceEmbedding.findOne({
-      employee: employeeId, isActive: true,
+      employee: empUser._id, isActive: true, ...tenantFilter,
     });
 
     if (!record) {
@@ -833,8 +901,9 @@ exports.adminVerifyAgainstEmployee = async (req, res) => {
 exports.exportEnrollments = async (req, res) => {
   try {
     const { format = 'json' } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const records = await FaceEmbedding.find({ isActive: true })
+    const records = await FaceEmbedding.find({ isActive: true, ...tenantFilter })
       .populate('employee', 'name email role department employeeId')
       .select('-embedding')
       .lean();
@@ -884,6 +953,7 @@ exports.exportEnrollments = async (req, res) => {
 exports.bulkDeleteEnrollments = async (req, res) => {
   try {
     const { employeeIds } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
       return res.status(400).json({
@@ -893,7 +963,7 @@ exports.bulkDeleteEnrollments = async (req, res) => {
     }
 
     const result = await FaceEmbedding.updateMany(
-      { employee: { $in: employeeIds } },
+      { employee: { $in: employeeIds }, ...tenantFilter },
       { isActive: false, updatedAt: new Date() }
     );
 

@@ -31,6 +31,11 @@ const versionHistorySchema = new mongoose.Schema(
 
 const companyPolicySchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     title: {
       type: String,
       required: [true, 'Policy title is required'],

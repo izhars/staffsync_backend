@@ -2,12 +2,18 @@
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
+const mongoSanitize = require('express-mongo-sanitize');
+const hpp = require('hpp');
 const path = require('path');
+const mongoose = require('mongoose');
+const swaggerUi = require('swagger-ui-express');
 const { corsOptions } = require('./config/cors');
 const requestLogger = require('./middleware/requestLogger');
 const errorHandler = require('./middleware/errorHandler');
 const { registerRoutes } = require('./index');
 const AppError = require('./utils/appError');
+const { isRedisAvailable } = require('./config/redis');
+const swaggerDoc = require('./docs/swaggerDoc');
 
 function createApp() {
   const app = express();
@@ -22,7 +28,9 @@ function createApp() {
         directives: {
           ...helmet.contentSecurityPolicy.getDefaultDirectives(),
           'form-action': ["'self'"],
-          // Prefer nonce/hash over 'unsafe-inline'
+          'img-src': ["'self'", 'data:', 'https:'],
+          'script-src': ["'self'", "'unsafe-inline'"],
+          'style-src': ["'self'", "'unsafe-inline'"],
         },
       },
     })
@@ -32,6 +40,12 @@ function createApp() {
   // ── Body parsers ──────────────────────────────
   app.use(express.json({ limit: '1mb' }));       // tighten unless you truly need 50mb
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+
+  // ── Data sanitization against NoSQL injection & HTTP Parameter Pollution ──
+  app.use(mongoSanitize());
+  app.use(hpp({
+    whitelist: ['status', 'role', 'department', 'types', 'tags', 'priority'],
+  }));
 
   // ── Static files (before logger so assets aren't logged) ──
   app.use(express.static(path.join(__dirname, 'public')));
@@ -55,7 +69,7 @@ function createApp() {
     next();
   });
 
-  // ── Health check BEFORE api routers ───────────
+  // ── Health checks BEFORE api routers ───────────
   app.get('/api/test-connection', (req, res) => {
     res.json({
       success: true,
@@ -64,6 +78,42 @@ function createApp() {
       socketEnabled: true,
     });
   });
+
+  // Deep system health check (MongoDB, Redis, Memory, Uptime)
+  app.get('/api/health', (req, res) => {
+    const isMongoConnected = mongoose.connection.readyState === 1;
+    const redisAvailable = isRedisAvailable();
+    const memory = process.memoryUsage();
+
+    const healthStatus = {
+      status: isMongoConnected ? (redisAvailable ? 'healthy' : 'degraded') : 'unhealthy',
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      environment: process.env.NODE_ENV || 'development',
+      version: '1.0.0',
+      services: {
+        database: {
+          status: isMongoConnected ? 'up' : 'down',
+          provider: 'MongoDB',
+        },
+        cacheAndQueues: {
+          status: redisAvailable ? 'up' : 'in-memory-fallback',
+          provider: redisAvailable ? 'Redis' : 'MemoryCache',
+        },
+      },
+      memory: {
+        rssMb: Math.round(memory.rss / (1024 * 1024)),
+        heapUsedMb: Math.round(memory.heapUsed / (1024 * 1024)),
+        heapTotalMb: Math.round(memory.heapTotal / (1024 * 1024)),
+      },
+    };
+
+    const statusCode = isMongoConnected ? 200 : 503;
+    res.status(statusCode).json(healthStatus);
+  });
+
+  // ── Interactive API Documentation (OpenAPI / Swagger) ──
+  app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDoc));
 
   // ── API routes ────────────────────────────────
   registerRoutes(app);

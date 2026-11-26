@@ -102,7 +102,7 @@ const errorHandler = (err, req, res, next) => {
 
   // ── Log unexpected errors ───────────────────
   if (!isOperational || statusCode >= 500) {
-    console.error('🔥 [Unhandled Error]', err);
+    console.error(`🔥 [Unhandled Error][req:${req.id || 'unknown'}]`, err);
   }
 
   // ── Response ────────────────────────────────
@@ -113,6 +113,7 @@ const errorHandler = (err, req, res, next) => {
       isOperational || process.env.NODE_ENV === 'development'
         ? error.message
         : 'Internal server error',
+    requestId: req.id || null,
   };
 
   if (error.code) {

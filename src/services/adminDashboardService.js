@@ -54,10 +54,11 @@ const countAbsentToday = (allEmployees, todayAttendance) => {
 /**
  * Build comprehensive dashboard stats for HR / Admin / Management / Finance
  */
-const getAdminStats = async () => {
+const getAdminStats = async (orgId = null) => {
   const today = getStartOfDay();
   const startOfMonth = getStartOfMonth();
   const activeStaffRoles = ['employee', 'manager', 'team_lead', 'finance', 'hr_admin'];
+  const orgFilter = orgId ? { organization: orgId } : {};
 
   const [
     totalEmployees,
@@ -81,38 +82,38 @@ const getAdminStats = async () => {
     paidPayrollSpendAgg,
     pendingPayrollDisbursementAgg,
   ] = await Promise.all([
-    User.countDocuments({ isActive: true, role: { $in: activeStaffRoles } }),
-    Department.countDocuments({ isActive: true }),
-    Leave.countDocuments({ status: LEAVE_STATUS.PENDING }),
-    Announcement.find({ isActive: true })
+    User.countDocuments({ ...orgFilter, isActive: true, role: { $in: activeStaffRoles } }),
+    Department.countDocuments({ ...orgFilter, isActive: true }),
+    Leave.countDocuments({ ...orgFilter, status: LEAVE_STATUS.PENDING }),
+    Announcement.find({ ...orgFilter, isActive: true })
       .limit(5)
       .sort({ createdAt: -1 })
       .populate('createdBy', 'firstName lastName')
       .lean(),
-    Department.find({ isActive: true }).select('name code employeeCount').lean(),
-    Leave.countDocuments({ startDate: { $gte: startOfMonth }, status: LEAVE_STATUS.APPROVED }),
-    User.find({ isActive: true, role: { $in: activeStaffRoles } })
+    Department.find({ ...orgFilter, isActive: true }).select('name code employeeCount').lean(),
+    Leave.countDocuments({ ...orgFilter, startDate: { $gte: startOfMonth }, status: LEAVE_STATUS.APPROVED }),
+    User.find({ ...orgFilter, isActive: true, role: { $in: activeStaffRoles } })
       .select('_id firstName lastName role department')
       .lean(),
-    Attendance.find({ date: today })
+    Attendance.find({ ...orgFilter, date: today })
       .populate('employee', '_id firstName lastName role department')
       .lean(),
-    Ticket.countDocuments({ status: { $in: ['Open', 'In Progress', 'Waiting', 'Reopened'] } }).catch(() => 0),
-    Ticket.countDocuments({ status: { $in: ['Open', 'In Progress', 'Waiting', 'Reopened'] }, priority: 'Urgent' }).catch(() => 0),
-    Task.countDocuments({ status: 'open' }).catch(() => 0),
-    Expense.countDocuments({ status: 'submitted' }).catch(() => 0),
-    Reimbursement.countDocuments({ status: 'pending' }).catch(() => 0),
-    Onboarding.countDocuments({ status: { $in: ['pending', 'in-progress'] } }).catch(() => 0),
-    Payroll.countDocuments({ status: 'draft' }).catch(() => 0),
-    Payroll.countDocuments({ status: 'approved' }).catch(() => 0),
-    Payroll.countDocuments({ status: 'processed' }).catch(() => 0),
-    Payroll.countDocuments({ status: 'paid', paidOn: { $gte: startOfMonth } }).catch(() => 0),
+    Ticket.countDocuments({ ...orgFilter, status: { $in: ['Open', 'In Progress', 'Waiting', 'Reopened'] } }).catch(() => 0),
+    Ticket.countDocuments({ ...orgFilter, status: { $in: ['Open', 'In Progress', 'Waiting', 'Reopened'] }, priority: 'Urgent' }).catch(() => 0),
+    Task.countDocuments({ ...orgFilter, status: 'open' }).catch(() => 0),
+    Expense.countDocuments({ ...orgFilter, status: 'submitted' }).catch(() => 0),
+    Reimbursement.countDocuments({ ...orgFilter, status: 'pending' }).catch(() => 0),
+    Onboarding.countDocuments({ ...orgFilter, status: { $in: ['pending', 'in-progress'] } }).catch(() => 0),
+    Payroll.countDocuments({ ...orgFilter, status: 'draft' }).catch(() => 0),
+    Payroll.countDocuments({ ...orgFilter, status: 'approved' }).catch(() => 0),
+    Payroll.countDocuments({ ...orgFilter, status: 'processed' }).catch(() => 0),
+    Payroll.countDocuments({ ...orgFilter, status: 'paid', paidOn: { $gte: startOfMonth } }).catch(() => 0),
     Payroll.aggregate([
-      { $match: { status: 'paid', paidOn: { $gte: startOfMonth } } },
+      { $match: { ...orgFilter, status: 'paid', paidOn: { $gte: startOfMonth } } },
       { $group: { _id: null, total: { $sum: '$netSalary' } } },
     ]).catch(() => []),
     Payroll.aggregate([
-      { $match: { status: { $in: ['approved', 'processed'] } } },
+      { $match: { ...orgFilter, status: { $in: ['approved', 'processed'] } } },
       { $group: { _id: null, total: { $sum: '$netSalary' } } },
     ]).catch(() => []),
   ]);

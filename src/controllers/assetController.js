@@ -3,6 +3,7 @@ const Asset = require('../models/Asset');
 const User = require('../models/User');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   notifyAssetAssigned,
   notifyAssetReturned,
@@ -14,7 +15,8 @@ const {
 // @access  Private (HR, Admin)
 exports.getAllAssets = asyncHandler(async (req, res) => {
   const { category, status, assignedTo } = req.query;
-  const query = {};
+  const tenantFilter = getTenantFilter(req);
+  const query = { ...tenantFilter };
   if (category) query.category = category;
   if (status) query.status = status;
   if (assignedTo) query.assignedTo = assignedTo;
@@ -30,7 +32,8 @@ exports.getAllAssets = asyncHandler(async (req, res) => {
 // @route   GET /api/assets/my-assets
 // @access  Private
 exports.getMyAssets = asyncHandler(async (req, res) => {
-  const assets = await Asset.find({ assignedTo: req.user.id, status: 'assigned' });
+  const tenantFilter = getTenantFilter(req);
+  const assets = await Asset.find({ ...tenantFilter, assignedTo: req.user.id, status: 'assigned' });
   res.status(200).json({ success: true, count: assets.length, assets });
 });
 
@@ -38,7 +41,8 @@ exports.getMyAssets = asyncHandler(async (req, res) => {
 // @route   GET /api/assets/:id
 // @access  Private
 exports.getAsset = asyncHandler(async (req, res) => {
-  const asset = await Asset.findById(req.params.id)
+  const tenantFilter = getTenantFilter(req);
+  const asset = await Asset.findOne({ _id: req.params.id, ...tenantFilter })
     .populate('assignedTo', 'firstName lastName employeeId email profilePicture')
     .populate('assignmentHistory.employee', 'firstName lastName employeeId');
 
@@ -53,6 +57,8 @@ exports.getAsset = asyncHandler(async (req, res) => {
 // @route   POST /api/assets
 // @access  Private (HR, Admin)
 exports.createAsset = asyncHandler(async (req, res) => {
+  const orgId = getTenantId(req);
+  if (orgId) req.body.organization = orgId;
   const asset = await Asset.create(req.body);
   res.status(201).json({
     success: true,
@@ -65,8 +71,9 @@ exports.createAsset = asyncHandler(async (req, res) => {
 // @route   PUT /api/assets/:id
 // @access  Private (HR, Admin)
 exports.updateAsset = asyncHandler(async (req, res) => {
-  const asset = await Asset.findByIdAndUpdate(
-    req.params.id,
+  const tenantFilter = getTenantFilter(req);
+  const asset = await Asset.findOneAndUpdate(
+    { _id: req.params.id, ...tenantFilter },
     req.body,
     { new: true, runValidators: true }
   );
@@ -87,8 +94,9 @@ exports.updateAsset = asyncHandler(async (req, res) => {
 // @access  Private (HR, Admin)
 exports.assignAsset = asyncHandler(async (req, res) => {
   const { employeeId } = req.body;
+  const tenantFilter = getTenantFilter(req);
 
-  const asset = await Asset.findById(req.params.id);
+  const asset = await Asset.findOne({ _id: req.params.id, ...tenantFilter });
   if (!asset) {
     throw new AppError('Asset not found', 404, { code: 'ASSET_NOT_FOUND' });
   }
@@ -98,7 +106,7 @@ exports.assignAsset = asyncHandler(async (req, res) => {
     });
   }
 
-  const employee = await User.findById(employeeId);
+  const employee = await User.findOne({ _id: employeeId, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -122,8 +130,9 @@ exports.assignAsset = asyncHandler(async (req, res) => {
 // @access  Private (HR, Admin)
 exports.returnAsset = asyncHandler(async (req, res) => {
   const { condition, remarks } = req.body;
+  const tenantFilter = getTenantFilter(req);
 
-  const asset = await Asset.findById(req.params.id);
+  const asset = await Asset.findOne({ _id: req.params.id, ...tenantFilter });
   if (!asset) {
     throw new AppError('Asset not found', 404, { code: 'ASSET_NOT_FOUND' });
   }
@@ -162,7 +171,8 @@ exports.returnAsset = asyncHandler(async (req, res) => {
 // @access  Private (Admin only)
 exports.deleteAsset = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const asset = await Asset.findById(id);
+  const tenantFilter = getTenantFilter(req);
+  const asset = await Asset.findOne({ _id: id, ...tenantFilter });
 
   if (!asset) {
     throw new AppError('Asset not found', 404, { code: 'ASSET_NOT_FOUND' });
@@ -174,7 +184,7 @@ exports.deleteAsset = asyncHandler(async (req, res) => {
     });
   }
 
-  await Asset.findByIdAndDelete(id);
+  await Asset.deleteOne({ _id: id, ...tenantFilter });
 
   res.status(200).json({
     success: true,
@@ -187,6 +197,7 @@ exports.deleteAsset = asyncHandler(async (req, res) => {
 // @access  Private (HR, Admin)
 exports.changeAssetStatus = asyncHandler(async (req, res) => {
   const { status, remarks } = req.body;
+  const tenantFilter = getTenantFilter(req);
 
   const validStatuses = ['available', 'assigned', 'under-maintenance', 'retired'];
   if (!validStatuses.includes(status)) {
@@ -196,7 +207,7 @@ exports.changeAssetStatus = asyncHandler(async (req, res) => {
     });
   }
 
-  const asset = await Asset.findById(req.params.id);
+  const asset = await Asset.findOne({ _id: req.params.id, ...tenantFilter });
   if (!asset) {
     throw new AppError('Asset not found', 404, { code: 'ASSET_NOT_FOUND' });
   }
@@ -214,13 +225,11 @@ exports.changeAssetStatus = asyncHandler(async (req, res) => {
 
   await asset.save();
 
-  if (asset.assignedTo) {
-    await notifyAssetStatusChanged(asset.assignedTo, asset);
-  }
+  await notifyAssetStatusChanged(asset, status);
 
   res.status(200).json({
     success: true,
-    message: `Asset status updated to '${status}'`,
+    message: `Asset status changed to ${status}`,
     asset,
   });
 });

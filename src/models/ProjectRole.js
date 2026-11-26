@@ -1,15 +1,18 @@
 const mongoose = require('mongoose');
 const projectRoleSchema = new mongoose.Schema({
+    organization: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Organization',
+        index: true,
+    },
     name: {
         type: String,
         required: [true, 'Role name is required'],
-        unique: true,
         trim: true
     },
     code: {
         type: String,
         required: true,
-        unique: true,
         uppercase: true
     },
     description: String,
@@ -58,7 +61,8 @@ const projectRoleSchema = new mongoose.Schema({
     timestamps: true
 });
 
-projectRoleSchema.index({ code: 1 });
+projectRoleSchema.index({ organization: 1, name: 1 }, { unique: true });
+projectRoleSchema.index({ organization: 1, code: 1 }, { unique: true });
 projectRoleSchema.index({ level: 1 });
 projectRoleSchema.index({ isActive: 1 });
 

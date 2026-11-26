@@ -2,6 +2,7 @@
 const Department = require('../models/Department');
 const User = require('../models/User');
 const AppError = require('../utils/appError');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // @desc    Get all departments
 // @route   GET /api/departments
@@ -9,8 +10,9 @@ const AppError = require('../utils/appError');
 exports.getAllDepartments = async (req, res, next) => {
   try {
     const { isActive, search } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const query = {};
+    const query = { ...tenantFilter };
     if (isActive === 'true') {
       query.isActive = true;
     } else if (isActive === 'false') {
@@ -39,8 +41,8 @@ exports.getAllDepartments = async (req, res, next) => {
     const departmentsWithCount = await Promise.all(
       departments.map(async (dept) => {
         const [employeeCount, activeEmployeeCount] = await Promise.all([
-          User.countDocuments({ department: dept._id }),
-          User.countDocuments({ department: dept._id, isActive: true }),
+          User.countDocuments({ ...tenantFilter, department: dept._id }),
+          User.countDocuments({ ...tenantFilter, department: dept._id, isActive: true }),
         ]);
         return {
           ...dept.toObject(),
@@ -65,7 +67,8 @@ exports.getAllDepartments = async (req, res, next) => {
 // @access  Private
 exports.getDepartment = async (req, res, next) => {
   try {
-    const department = await Department.findById(req.params.id).populate(
+    const tenantFilter = getTenantFilter(req);
+    const department = await Department.findOne({ _id: req.params.id, ...tenantFilter }).populate(
       'head',
       'firstName lastName email employeeId profilePicture designation role phone'
     );
@@ -79,6 +82,7 @@ exports.getDepartment = async (req, res, next) => {
 
     const employees = await User.find({
       department: req.params.id,
+      ...tenantFilter,
     })
       .select('firstName lastName employeeId email profilePicture designation role phone isActive dateOfJoining')
       .sort({ isActive: -1, firstName: 1 });
@@ -122,10 +126,12 @@ exports.getDepartment = async (req, res, next) => {
 // @access  Private (Admin / HR)
 exports.getDepartmentStatsOverview = async (req, res, next) => {
   try {
+    const tenantFilter = getTenantFilter(req);
     const [departments, totalEmployees, unassignedCount] = await Promise.all([
-      Department.find({}).populate('head', 'firstName lastName email designation profilePicture').sort({ name: 1 }),
-      User.countDocuments({ isActive: true }),
+      Department.find(tenantFilter).populate('head', 'firstName lastName email designation profilePicture').sort({ name: 1 }),
+      User.countDocuments({ ...tenantFilter, isActive: true }),
       User.countDocuments({
+        ...tenantFilter,
         $or: [{ department: null }, { department: { $exists: false } }],
         isActive: true,
       }),
@@ -138,8 +144,8 @@ exports.getDepartmentStatsOverview = async (req, res, next) => {
     const distribution = await Promise.all(
       departments.map(async (dept) => {
         const [count, activeCount] = await Promise.all([
-          User.countDocuments({ department: dept._id }),
-          User.countDocuments({ department: dept._id, isActive: true }),
+          User.countDocuments({ ...tenantFilter, department: dept._id }),
+          User.countDocuments({ ...tenantFilter, department: dept._id, isActive: true }),
         ]);
         return {
           _id: dept._id,
@@ -191,6 +197,7 @@ exports.transferDepartmentEmployees = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { targetDepartmentId, employeeIds } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!targetDepartmentId) {
       throw new AppError('Target department ID is required', 400);
@@ -201,8 +208,8 @@ exports.transferDepartmentEmployees = async (req, res, next) => {
     }
 
     const [sourceDept, targetDept] = await Promise.all([
-      Department.findById(id),
-      Department.findById(targetDepartmentId),
+      Department.findOne({ _id: id, ...tenantFilter }),
+      Department.findOne({ _id: targetDepartmentId, ...tenantFilter }),
     ]);
 
     if (!sourceDept) {
@@ -215,7 +222,7 @@ exports.transferDepartmentEmployees = async (req, res, next) => {
       throw new AppError('Cannot transfer employees to an inactive department', 400);
     }
 
-    const filter = { department: id };
+    const filter = { department: id, ...tenantFilter };
     if (Array.isArray(employeeIds) && employeeIds.length > 0) {
       filter._id = { $in: employeeIds };
     }
@@ -225,8 +232,8 @@ exports.transferDepartmentEmployees = async (req, res, next) => {
     });
 
     const [sourceCount, targetCount] = await Promise.all([
-      User.countDocuments({ department: id }),
-      User.countDocuments({ department: targetDepartmentId }),
+      User.countDocuments({ department: id, ...tenantFilter }),
+      User.countDocuments({ department: targetDepartmentId, ...tenantFilter }),
     ]);
 
     res.status(200).json({
@@ -247,6 +254,8 @@ exports.transferDepartmentEmployees = async (req, res, next) => {
 exports.createDepartment = async (req, res, next) => {
   try {
     let { name, code, description, head, location, contactEmail, budget } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!name || !name.trim()) {
       throw new AppError('Department name is required', 400);
@@ -259,6 +268,7 @@ exports.createDepartment = async (req, res, next) => {
     code = code.trim().toUpperCase();
 
     const existingDept = await Department.findOne({
+      ...tenantFilter,
       $or: [
         { name: { $regex: new RegExp(`^${name}$`, 'i') } },
         { code: { $regex: new RegExp(`^${code}$`, 'i') } },
@@ -282,10 +292,11 @@ exports.createDepartment = async (req, res, next) => {
       location: location ? location.trim() : 'Main Office',
       contactEmail: contactEmail ? contactEmail.trim().toLowerCase() : '',
       budget: budget ? Number(budget) : 0,
+      ...(orgId ? { organization: orgId } : {}),
     };
 
     if (head) {
-      const headUser = await User.findById(head);
+      const headUser = await User.findOne({ _id: head, ...tenantFilter });
       if (headUser) payload.head = head;
     }
 
@@ -308,6 +319,7 @@ exports.createDepartment = async (req, res, next) => {
 exports.updateDepartment = async (req, res, next) => {
   try {
     const { id } = req.params;
+    const tenantFilter = getTenantFilter(req);
     const updateData = { ...req.body };
 
     if (updateData.name) updateData.name = updateData.name.trim().toUpperCase();
@@ -315,6 +327,7 @@ exports.updateDepartment = async (req, res, next) => {
 
     if (updateData.name || updateData.code) {
       const conflict = await Department.findOne({
+        ...tenantFilter,
         _id: { $ne: id },
         $or: [
           updateData.name ? { name: { $regex: new RegExp(`^${updateData.name}$`, 'i') } } : null,
@@ -337,8 +350,8 @@ exports.updateDepartment = async (req, res, next) => {
       updateData.head = null;
     }
 
-    const department = await Department.findByIdAndUpdate(
-      id,
+    const department = await Department.findOneAndUpdate(
+      { _id: id, ...tenantFilter },
       updateData,
       { new: true, runValidators: true }
     ).populate('head', 'firstName lastName email designation role profilePicture');
@@ -365,7 +378,8 @@ exports.updateDepartment = async (req, res, next) => {
 // @access  Private (Superadmin only)
 exports.deleteDepartment = async (req, res, next) => {
   try {
-    const department = await Department.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const department = await Department.findOne({ _id: req.params.id, ...tenantFilter });
     if (!department) {
       throw new AppError('Department not found', 404, {
         code: 'DEPARTMENT_NOT_FOUND',
@@ -375,6 +389,7 @@ exports.deleteDepartment = async (req, res, next) => {
 
     const employeeCount = await User.countDocuments({
       department: req.params.id,
+      ...tenantFilter,
     });
 
     if (employeeCount > 0) {
@@ -388,7 +403,7 @@ exports.deleteDepartment = async (req, res, next) => {
       );
     }
 
-    await Department.deleteOne({ _id: req.params.id });
+    await Department.deleteOne({ _id: req.params.id, ...tenantFilter });
 
     res.status(200).json({
       success: true,
@@ -404,7 +419,8 @@ exports.deleteDepartment = async (req, res, next) => {
 // @access  Private (HR Admin, Superadmin)
 exports.toggleDepartmentStatus = async (req, res, next) => {
   try {
-    const department = await Department.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const department = await Department.findOne({ _id: req.params.id, ...tenantFilter });
     if (!department) {
       throw new AppError('Department not found', 404, {
         code: 'DEPARTMENT_NOT_FOUND',
@@ -418,6 +434,7 @@ exports.toggleDepartmentStatus = async (req, res, next) => {
       const employeeCount = await User.countDocuments({
         department: req.params.id,
         isActive: true,
+        ...tenantFilter,
       });
 
       if (employeeCount > 0) {

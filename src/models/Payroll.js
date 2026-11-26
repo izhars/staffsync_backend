@@ -2,6 +2,11 @@
 const mongoose = require('mongoose');
 
 const payrollSchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
   employee: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -105,6 +110,8 @@ const payrollSchema = new mongoose.Schema({
 });
 
 payrollSchema.index({ employee: 1, month: 1, year: 1 }, { unique: true });
+payrollSchema.index({ organization: 1, month: 1, year: 1 });
+payrollSchema.index({ organization: 1, status: 1 });
 
 function round2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;

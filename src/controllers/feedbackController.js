@@ -1,10 +1,11 @@
 const Feedback = require('../models/Feedback');
 const { Parser } = require('json2csv');
 const XLSX = require('xlsx');
-const mongoose = require('mongoose'); // ← REQUIRED
+const mongoose = require('mongoose');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 /* --------------------------------------------------------------
-   BASIC SENTIMENT (keep as-is – you can swap for an AI later)
+   BASIC SENTIMENT
    -------------------------------------------------------------- */
 const detectSentiment = (text) => {
   if (!text) return 'neutral';
@@ -19,11 +20,12 @@ const detectSentiment = (text) => {
 };
 
 /* --------------------------------------------------------------
-   CREATE FEEDBACK (already solid – tiny tweak for safety)
+   CREATE FEEDBACK
    -------------------------------------------------------------- */
 exports.createFeedback = async (req, res) => {
   try {
     const { message, category, isAnonymous } = req.body;
+    const orgId = getTenantId(req);
 
     if (!message || typeof message !== 'string' || message.trim().length === 0) {
       return res.status(400).json({ success: false, message: 'Message is required' });
@@ -40,6 +42,7 @@ exports.createFeedback = async (req, res) => {
       category: category || 'other',
       isAnonymous: !!isAnonymous,
       sentiment,
+      organization: orgId,
     });
 
     res.status(201).json({ success: true, feedback });
@@ -50,11 +53,18 @@ exports.createFeedback = async (req, res) => {
 };
 
 /* --------------------------------------------------------------
-   SUMMARY (already good – left untouched)
+   SUMMARY
    -------------------------------------------------------------- */
 exports.getFeedbackSummary = async (req, res) => {
   try {
+    const orgId = getTenantId(req);
+    const matchStage = {};
+    if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+      matchStage.organization = new mongoose.Types.ObjectId(orgId);
+    }
+
     const feedbacks = await Feedback.aggregate([
+      ...(Object.keys(matchStage).length ? [{ $match: matchStage }] : []),
       { $group: { _id: '$category', count: { $sum: 1 } } },
       { $sort: { count: -1 } },
     ]);
@@ -79,14 +89,18 @@ exports.getFeedbackSummary = async (req, res) => {
 exports.getFeedbackAnalytics = async (req, res) => {
   try {
     const { start, end } = req.query;
+    const orgId = getTenantId(req);
     const dateFilter = {};
     if (start && end) {
       dateFilter.createdAt = { $gte: new Date(start), $lte: new Date(end) };
     }
+    if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+      dateFilter.organization = new mongoose.Types.ObjectId(orgId);
+    }
 
     // 1. Sentiment distribution
     const sentimentAgg = await Feedback.aggregate([
-      { $match: dateFilter },
+      ...(Object.keys(dateFilter).length ? [{ $match: dateFilter }] : []),
       { $group: { _id: '$sentiment', count: { $sum: 1 } } },
     ]);
 
@@ -94,12 +108,15 @@ exports.getFeedbackAnalytics = async (req, res) => {
     const trendStart = start ? new Date(start) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const trendEnd = end ? new Date(end) : new Date();
 
+    const trendMatch = {
+      createdAt: { $gte: trendStart, $lte: trendEnd },
+    };
+    if (orgId && mongoose.Types.ObjectId.isValid(orgId)) {
+      trendMatch.organization = new mongoose.Types.ObjectId(orgId);
+    }
+
     const dailyTrend = await Feedback.aggregate([
-      {
-        $match: {
-          createdAt: { $gte: trendStart, $lte: trendEnd },
-        },
-      },
+      { $match: trendMatch },
       {
         $group: {
           _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
@@ -134,8 +151,9 @@ exports.getFeedbackAnalytics = async (req, res) => {
 exports.exportFeedbacks = async (req, res) => {
   try {
     const { format = 'csv', category, start, end } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = {};
+    const filter = { ...tenantFilter };
     if (category) filter.category = category;
     if (start && end) {
       filter.createdAt = { $gte: new Date(start), $lte: new Date(end) };
@@ -144,22 +162,23 @@ exports.exportFeedbacks = async (req, res) => {
     const feedbacks = await Feedback.find(filter)
       .populate({
         path: 'userId',
-        select: 'name email',
+        select: 'name email firstName lastName',
       })
       .sort({ createdAt: -1 })
       .lean();
 
-    // Resolve respondedBy names in parallel
     const rows = await Promise.all(
       feedbacks.map(async (f) => {
         let respondedByName = '';
         if (f.adminResponse?.respondedBy) {
           const adminUser = await mongoose.model('User')
             .findById(f.adminResponse.respondedBy)
-            .select('name')
+            .select('firstName lastName')
             .lean();
-          respondedByName = adminUser?.name || '';
+          respondedByName = adminUser ? `${adminUser.firstName || ''} ${adminUser.lastName || ''}`.trim() : '';
         }
+
+        const userName = f.userId ? `${f.userId.firstName || ''} ${f.userId.lastName || ''}`.trim() : '—';
 
         return {
           ID: f._id,
@@ -167,7 +186,7 @@ exports.exportFeedbacks = async (req, res) => {
           Category: f.category,
           Sentiment: f.sentiment,
           Anonymous: f.isAnonymous ? 'Yes' : 'No',
-          User: f.isAnonymous ? 'Anonymous' : (f.userId?.name || '—'),
+          User: f.isAnonymous ? 'Anonymous' : userName,
           Email: f.isAnonymous ? '' : (f.userId?.email || ''),
           Message: f.message,
           Response: f.adminResponse?.message || '',
@@ -217,17 +236,17 @@ exports.respondToFeedback = async (req, res) => {
   try {
     const { id } = req.params;
     const { message } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!message || typeof message !== 'string' || message.trim().length === 0) {
       return res.status(400).json({ success: false, message: 'Response message required' });
     }
 
-    const feedback = await Feedback.findById(id);
+    const feedback = await Feedback.findOne({ _id: id, ...tenantFilter });
     if (!feedback) {
       return res.status(404).json({ success: false, message: 'Feedback not found' });
     }
 
-    // Update (or create) adminResponse sub-doc
     feedback.adminResponse = {
       message: message.trim(),
       respondedBy: req.user.id,
@@ -244,7 +263,7 @@ exports.respondToFeedback = async (req, res) => {
 };
 
 /* --------------------------------------------------------------
-   LIST ALL (already good – tiny pagination add-on)
+   LIST ALL
    -------------------------------------------------------------- */
 exports.getAllFeedbacks = async (req, res) => {
   try {
@@ -256,8 +275,9 @@ exports.getAllFeedbacks = async (req, res) => {
       page = 1,
       limit = 20,
     } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const filter = {};
+    const filter = { ...tenantFilter };
     if (category) filter.category = category;
     if (isAnonymous !== undefined) filter.isAnonymous = isAnonymous === 'true';
     if (start && end) {
@@ -270,7 +290,7 @@ exports.getAllFeedbacks = async (req, res) => {
       Feedback.find(filter)
         .populate({
           path: 'userId',
-          select: 'firstName lastName email role employeeId',  // ✅ real fields only
+          select: 'firstName lastName email role employeeId',
         })
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -279,7 +299,6 @@ exports.getAllFeedbacks = async (req, res) => {
       Feedback.countDocuments(filter),
     ]);
 
-    // ✅ Attach a convenience `fullName` onto each populated user
     const normalized = feedbacks.map((f) => {
       if (f.userId && typeof f.userId === 'object') {
         f.userId.fullName = [f.userId.firstName, f.userId.lastName]

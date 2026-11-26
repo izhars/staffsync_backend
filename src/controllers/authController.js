@@ -15,6 +15,7 @@ const { uploadToCloudinary, deleteFromCloudinary } = require('../middleware/uplo
 const { ACCESS_ROLES, ROLE_CREATION_MATRIX, ADMIN_ROLES } = require('../constants/roles');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { notifySecurityEvent } = require('../utils/securityNotifications');
 const {
   notifyPasswordChanged,
@@ -78,16 +79,30 @@ const maskIp = (ip) => {
   return p.length === 4 ? `${p[0]}.${p[1]}.${p[2]}.x` : ip;
 };
 
-const generateToken = (id, role, employeeId, sessionId = null) => {
+const generateToken = (id, role, employeeId, sessionId = null, organizationId = null) => {
   if (!process.env.JWT_SECRET) {
     throw new AppError('JWT_SECRET is not configured', 500, {
       code: 'JWT_MISCONFIGURED',
     });
   }
   return jwt.sign(
-    { id, role, employeeId, sessionId },
+    { id, role, employeeId, sessionId, organizationId, type: 'access' },
     process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRE || '30d' }
+    { expiresIn: process.env.JWT_EXPIRE || '15m' }
+  );
+};
+
+const generateRefreshToken = (id, sessionId = null) => {
+  const secret = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+  if (!secret) {
+    throw new AppError('JWT_SECRET is not configured', 500, {
+      code: 'JWT_MISCONFIGURED',
+    });
+  }
+  return jwt.sign(
+    { id, sessionId, type: 'refresh' },
+    secret,
+    { expiresIn: process.env.JWT_REFRESH_EXPIRE || '7d' }
   );
 };
 
@@ -339,7 +354,7 @@ exports.register = asyncHandler(async (req, res) => {
 // @access  Public
 // ────────────────────────────────────────────────────────────────
 exports.login = asyncHandler(async (req, res) => {
-  const { identifier, email, employeeId, password, deviceId, fcmToken } = req.body;
+  const { identifier, email, employeeId, password, deviceId, fcmToken, organizationCode, organizationId } = req.body;
 
   const loginId = identifier || email || employeeId;
 
@@ -350,17 +365,45 @@ exports.login = asyncHandler(async (req, res) => {
     });
   }
 
+  let activeDeviceId = deviceId;
   // Single-device mode REQUIRES a deviceId so we can bind the account.
-  if (IS_SINGLE_DEVICE && !deviceId) {
-    console.warn('[LOGIN] ❌ Missing deviceId (single-device mode)', { loginId });
-    throw new AppError(
-      'deviceId is required to log in. Please update your app and try again.',
-      400,
-      { code: 'MISSING_DEVICE_ID' }
-    );
+  if (IS_SINGLE_DEVICE && !activeDeviceId) {
+    if (req.body?.platform === 'web') {
+      activeDeviceId = 'web_' + (crypto.randomUUID ? crypto.randomUUID() : Date.now());
+    } else {
+      console.warn('[LOGIN] ❌ Missing deviceId (single-device mode)', { loginId });
+      throw new AppError(
+        'deviceId is required to log in. Please update your app and try again.',
+        400,
+        { code: 'MISSING_DEVICE_ID' }
+      );
+    }
   }
 
-  const { user, error } = await User.findForLogin(loginId);
+  // Resolve target organization if provided via code/slug or id
+  const Organization = require('../models/Organization');
+  let targetOrgId = organizationId || null;
+  if (!targetOrgId && organizationCode) {
+    const org = await Organization.findOne({
+      $or: [
+        { companyCode: String(organizationCode).trim().toUpperCase() },
+        { slug: String(organizationCode).trim().toLowerCase() },
+      ],
+      isActive: true,
+    });
+    if (org) targetOrgId = org._id;
+  }
+
+  const { user, error } = await User.findForLogin(loginId, targetOrgId);
+
+  if (error === 'ORGANIZATION_REQUIRED') {
+    console.warn('[LOGIN] ❌ Multiple organizations share this employee ID', { loginId });
+    throw new AppError(
+      'Multiple companies found for this Employee ID. Please enter your Company Code to log in.',
+      400,
+      { code: 'ORGANIZATION_REQUIRED' }
+    );
+  }
 
   if (error === 'ADMIN_MUST_USE_EMAIL') {
     console.warn('[LOGIN] ❌ Admin must use email', { loginId });
@@ -442,17 +485,25 @@ exports.login = asyncHandler(async (req, res) => {
   // ── DEVICE BINDING (single-device mode) ───────────────────────
   // If the account already has a bound device, ONLY that device
   // may log in. HR must call resetDevice to clear the binding.
-  if (IS_SINGLE_DEVICE && user.deviceId && user.deviceId !== deviceId) {
+  const isPlatformUser = user.role === 'platform_superadmin' || user.role === 'platform_admin';
+  const isSuperAdmin = user.role === 'superadmin';
+  const isWebLogin = String(activeDeviceId || '').startsWith('web');
+  const bypassDeviceLock = isPlatformUser || isSuperAdmin || isWebLogin;
+
+  if (!bypassDeviceLock && IS_SINGLE_DEVICE && user.deviceId && user.deviceId !== activeDeviceId) {
     console.warn('[LOGIN] ❌ Device mismatch', {
       userId: String(user._id),
       boundDeviceId: user.deviceId,
-      attemptedDeviceId: deviceId,
+      attemptedDeviceId: activeDeviceId,
     });
     throw new AppError(
       'This account is bound to another device. Please contact HR to reset your device.',
       403,
       { code: 'DEVICE_MISMATCH' }
     );
+  }
+  if (bypassDeviceLock && activeDeviceId) {
+    user.deviceId = activeDeviceId;
   }
 
   // ── Session management ────────────────────────────────────────
@@ -498,17 +549,18 @@ exports.login = asyncHandler(async (req, res) => {
   const isReplacingSession =
     IS_SINGLE_DEVICE && !!previousSessionId && previousSessionId !== sessionId;
 
+  const effectiveDeviceId = activeDeviceId || deviceId || null;
   user.currentSessionId = sessionId;
-  user.currentSessionDeviceId = deviceId || null;
+  user.currentSessionDeviceId = effectiveDeviceId;
   user.sessionStartedAt = now;
 
-  const isNewDevice = !!deviceId && !!user.deviceId && user.deviceId !== deviceId;
+  const isNewDevice = !!effectiveDeviceId && !!user.deviceId && user.deviceId !== effectiveDeviceId;
 
-  if (deviceId) user.deviceId = deviceId;
+  if (effectiveDeviceId) user.deviceId = effectiveDeviceId;
   rememberFcmToken(user, fcmToken);
 
   user.lastLogin = now;
-  user.lastLoginDevice = deviceId || null;
+  user.lastLoginDevice = effectiveDeviceId;
   user.lastLoginIp = req.ip;
   user.lastLoginUserAgent = req.headers['user-agent'] || null;
   user.lastActive = now;
@@ -518,7 +570,7 @@ exports.login = asyncHandler(async (req, res) => {
   await Session.create({
     user: user._id,
     sessionId,
-    deviceId: deviceId || 'unknown',
+    deviceId: effectiveDeviceId || 'unknown',
     fcmToken: fcmToken || null,
     userAgent: (req.headers['user-agent'] || '').slice(0, 500),
     ip: req.ip,
@@ -527,7 +579,14 @@ exports.login = asyncHandler(async (req, res) => {
     expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
   });
 
-  const token = generateToken(user._id, user.role, user.employeeId, sessionId);
+  const token = generateToken(
+    user._id,
+    user.role,
+    user.employeeId,
+    sessionId,
+    user.organization?._id || user.organization
+  );
+  const refreshToken = generateRefreshToken(user._id, sessionId);
 
   if (isNewDevice) {
     notifySecurityEvent({
@@ -560,6 +619,7 @@ exports.login = asyncHandler(async (req, res) => {
     success: true,
     message: 'Login successful',
     token,
+    refreshToken,
     sessionId,
     user: {
       id: user._id,
@@ -567,6 +627,16 @@ exports.login = asyncHandler(async (req, res) => {
       fullName: user.fullName,
       email: user.email,
       role: user.role,
+      organization: user.organization
+        ? {
+            id: user.organization._id || user.organization,
+            name: user.organization.name,
+            slug: user.organization.slug,
+            companyCode: user.organization.companyCode,
+            logo: user.organization.logo,
+            status: user.organization.status,
+          }
+        : null,
       weekendType: user.weekendType,
       department: user.department?.name,
       designation: user.designation,
@@ -678,12 +748,20 @@ exports.verifyTwoFactorLogin = asyncHandler(async (req, res) => {
     expiresAt: new Date(now.getTime() + JWT_EXPIRE_MS),
   });
 
-  const token = generateToken(user._id, user.role, user.employeeId, sessionId);
+  const token = generateToken(
+    user._id,
+    user.role,
+    user.employeeId,
+    sessionId,
+    user.organization?._id || user.organization
+  );
+  const refreshToken = generateRefreshToken(user._id, sessionId);
 
   res.status(200).json({
     success: true,
     message: 'Login successful',
     token,
+    refreshToken,
     sessionId,
     user: {
       id: user._id,
@@ -743,6 +821,7 @@ exports.resendTwoFactorCode = asyncHandler(async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getMe = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user.id)
+    .populate('organization', 'name slug companyCode logo status plan settings limits')
     .populate('department', 'name code description')
     .populate('shift', 'name code startTime endTime workingDays weekendDays type isNightShift breakDuration gracePeriod')
     .populate(
@@ -1158,7 +1237,7 @@ exports.resetDevice = asyncHandler(async (req, res) => {
     throw new AppError('Not authorized', 403, { code: 'NOT_AUTHORIZED' });
   }
 
-  const user = await User.findById(req.params.userId);
+  const user = await User.findOne({ _id: req.params.userId, ...getTenantFilter(req) });
   if (!user) {
     throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
   }
@@ -1292,6 +1371,7 @@ exports.getManagers = asyncHandler(async (req, res) => {
       ],
     },
     isActive: true,
+    ...getTenantFilter(req),
   })
     .select('employeeId firstName lastName email department designation role')
     .populate('department', 'name code')
@@ -1317,7 +1397,7 @@ exports.setVerification = asyncHandler(async (req, res) => {
     });
   }
 
-  const user = await User.findById(req.params.userId);
+  const user = await User.findOne({ _id: req.params.userId, ...getTenantFilter(req) });
   if (!user) {
     throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
   }
@@ -1360,8 +1440,9 @@ exports.assignManager = asyncHandler(async (req, res) => {
 
   const { userId } = req.params;
   const { reportingManager } = req.body;
+  const tenantFilter = getTenantFilter(req);
 
-  const user = await User.findById(userId);
+  const user = await User.findOne({ _id: userId, ...tenantFilter });
   if (!user) {
     throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
   }
@@ -1396,6 +1477,7 @@ exports.assignManager = asyncHandler(async (req, res) => {
 
   const manager = await User.findOne({
     ...managerQuery,
+    ...tenantFilter,
     isActive: true,
     role: {
       $in: [
@@ -1570,6 +1652,7 @@ exports.getUsers = asyncHandler(async (req, res) => {
 
   const filter = {
     role: { $nin: ['superadmin', 'admin'] },
+    ...getTenantFilter(req),
   };
 
   if (isActive !== undefined) {
@@ -1749,7 +1832,7 @@ exports.getUserSessions = asyncHandler(async (req, res) => {
     throw new AppError('Not authorized', 403, { code: 'NOT_AUTHORIZED' });
   }
 
-  const target = await User.findById(req.params.userId).select(
+  const target = await User.findOne({ _id: req.params.userId, ...getTenantFilter(req) }).select(
     'employeeId firstName lastName email role'
   );
   if (!target) throw new AppError('User not found', 404, { code: 'USER_NOT_FOUND' });
@@ -1820,4 +1903,82 @@ exports.adminRevokeSession = asyncHandler(async (req, res) => {
   }
 
   res.status(200).json({ success: true, message: 'Session revoked' });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Refresh access token
+// @route   POST /api/auth/refresh-token
+// @access  Public (requires valid refresh token)
+// ────────────────────────────────────────────────────────────────
+exports.refreshToken = asyncHandler(async (req, res) => {
+  const incomingRefreshToken =
+    req.body?.refreshToken || req.headers['x-refresh-token'];
+
+  if (!incomingRefreshToken) {
+    throw new AppError('Refresh token is required', 400, {
+      code: 'MISSING_REFRESH_TOKEN',
+    });
+  }
+
+  const secret = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+  let decoded;
+  try {
+    decoded = jwt.verify(incomingRefreshToken, secret);
+  } catch (err) {
+    throw new AppError('Invalid or expired refresh token. Please log in again.', 401, {
+      code: 'REFRESH_TOKEN_EXPIRED',
+    });
+  }
+
+  if (decoded.type !== 'refresh') {
+    throw new AppError('Invalid token type', 401, {
+      code: 'INVALID_TOKEN_TYPE',
+    });
+  }
+
+  const user = await User.findById(decoded.id)
+    .populate('organization', 'name companyCode status isActive');
+
+  if (!user || !user.isActive) {
+    throw new AppError('User not found or account deactivated', 401, {
+      code: 'USER_INACTIVE',
+    });
+  }
+
+  // Validate session if sessionId is present
+  if (decoded.sessionId) {
+    const session = await Session.findOne({
+      user: user._id,
+      sessionId: decoded.sessionId,
+      revokedAt: null,
+    });
+
+    if (!session || session.expiresAt <= new Date()) {
+      throw new AppError('Session expired or revoked. Please log in again.', 401, {
+        code: 'SESSION_REVOKED',
+      });
+    }
+
+    if (IS_SINGLE_DEVICE && user.currentSessionId && user.currentSessionId !== decoded.sessionId) {
+      throw new AppError('Session replaced by another device.', 401, {
+        code: 'SESSION_REPLACED',
+      });
+    }
+  }
+
+  const newToken = generateToken(
+    user._id,
+    user.role,
+    user.employeeId,
+    decoded.sessionId,
+    user.organization?._id || user.organization
+  );
+  const newRefreshToken = generateRefreshToken(user._id, decoded.sessionId);
+
+  res.status(200).json({
+    success: true,
+    message: 'Token refreshed successfully',
+    token: newToken,
+    refreshToken: newRefreshToken,
+  });
 });

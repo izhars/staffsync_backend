@@ -3,6 +3,11 @@ const mongoose = require('mongoose');
 
 const rfidScanSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     epc: {
       type: String,
       required: true,

@@ -1,6 +1,11 @@
 const mongoose = require('mongoose');
 
 const attachmentSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   type: { type: String, enum: ['image', 'file', 'video', 'audio'], required: true },
   url: { type: String, required: true },
   filename: { type: String, required: true },
@@ -86,6 +91,7 @@ const messageSchema = new mongoose.Schema({
 });
 
 // Indexes for performance
+messageSchema.index({ organization: 1, conversationId: 1, timestamp: -1 });
 messageSchema.index({ sender: 1, timestamp: -1 });
 messageSchema.index({ from: 1, to: 1, timestamp: -1 });
 messageSchema.index({ conversationId: 1, timestamp: -1 });

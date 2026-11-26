@@ -1,12 +1,16 @@
 const mongoose = require('mongoose');
 
 const geoFenceLocationSchema = new mongoose.Schema({
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
   name: {
     type: String,
     required: [true, 'Location name is required'],
     trim: true,
-    unique: true,
-  },
+    },
   type: {
     type: String,
     enum: ['office', 'site', 'warehouse', 'client', 'highway', 'polyline', 'other'],
@@ -100,5 +104,7 @@ geoFenceLocationSchema.virtual('coordinates').get(function () {
 
 geoFenceLocationSchema.set('toJSON', { virtuals: true });
 geoFenceLocationSchema.set('toObject', { virtuals: true });
+
+geoFenceLocationSchema.index({ organization: 1, name: 1 }, { unique: true });
 
 module.exports = mongoose.model('GeoFenceLocation', geoFenceLocationSchema);

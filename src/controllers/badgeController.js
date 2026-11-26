@@ -1,10 +1,12 @@
 const Badge = require('../models/Badge');
 const { uploadToCloudinary, deleteFromCloudinary } = require('../middleware/upload');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ✅ Create Badge (Upload to Cloudinary)
 exports.createBadge = async (req, res) => {
   try {
     const { name, description } = req.body;
+    const orgId = getTenantId(req);
 
     if (!req.file) {
       return res.status(400).json({ 
@@ -13,7 +15,6 @@ exports.createBadge = async (req, res) => {
       });
     }
 
-    // Upload buffer to Cloudinary - FIXED: pass 'badge' as the upload type
     let cloudinaryResult;
     try {
       cloudinaryResult = await uploadToCloudinary(req.file.buffer, 'badge', {
@@ -33,10 +34,10 @@ exports.createBadge = async (req, res) => {
       });
     }
 
-    // Save to DB
     const badge = await Badge.create({
       name,
       description,
+      organization: orgId,
       imageUrl: cloudinaryResult.url,
       cloudinaryId: cloudinaryResult.publicId,
     });
@@ -60,7 +61,8 @@ exports.createBadge = async (req, res) => {
 // ✅ Get all badges
 exports.getBadges = async (req, res) => {
   try {
-    const badges = await Badge.find().sort({ createdAt: -1 });
+    const tenantFilter = getTenantFilter(req);
+    const badges = await Badge.find(tenantFilter).sort({ createdAt: -1 });
     res.json({ 
       success: true, 
       count: badges.length, 
@@ -79,7 +81,8 @@ exports.getBadges = async (req, res) => {
 // ✅ Delete badge
 exports.deleteBadge = async (req, res) => {
   try {
-    const badge = await Badge.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const badge = await Badge.findOne({ _id: req.params.id, ...tenantFilter });
     
     if (!badge) {
       return res.status(404).json({ 
@@ -88,17 +91,14 @@ exports.deleteBadge = async (req, res) => {
       });
     }
 
-    // Delete image from Cloudinary
     if (badge.cloudinaryId) {
       try {
         await deleteFromCloudinary(badge.cloudinaryId);
       } catch (cloudinaryError) {
         console.error('Failed to delete from Cloudinary:', cloudinaryError);
-        // Continue with DB deletion even if Cloudinary fails
       }
     }
 
-    // Remove from DB
     await badge.deleteOne();
 
     res.json({ 
@@ -116,13 +116,13 @@ exports.deleteBadge = async (req, res) => {
   }
 };
 
-
 // ✅ Update Badge
 exports.updateBadge = async (req, res) => {
   try {
     const { name, description } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
-    const badge = await Badge.findById(req.params.id);
+    const badge = await Badge.findOne({ _id: req.params.id, ...tenantFilter });
 
     if (!badge) {
       return res.status(404).json({
@@ -131,7 +131,6 @@ exports.updateBadge = async (req, res) => {
       });
     }
 
-    // Update text fields if provided
     if (name !== undefined) {
       badge.name = name.trim();
     }
@@ -140,85 +139,44 @@ exports.updateBadge = async (req, res) => {
       badge.description = description.trim();
     }
 
-    // If new image is uploaded
     if (req.file) {
       let cloudinaryResult;
-
       try {
-        // Upload new image first
-        cloudinaryResult = await uploadToCloudinary(
-          req.file.buffer,
-          'badge',
-          {
-            folder: 'badges',
-            resource_type: 'image',
-            transformation: [
-              {
-                width: 300,
-                height: 300,
-                crop: 'fill',
-              },
-              {
-                quality: 'auto',
-                fetch_format: 'auto',
-              },
-            ],
-          }
-        );
+        if (badge.cloudinaryId) {
+          await deleteFromCloudinary(badge.cloudinaryId).catch(() => {});
+        }
+        cloudinaryResult = await uploadToCloudinary(req.file.buffer, 'badge', {
+          folder: 'badges',
+          resource_type: 'image',
+          transformation: [
+            { width: 300, height: 300, crop: 'fill' },
+            { quality: 'auto', fetch_format: 'auto' },
+          ],
+        });
+        badge.imageUrl = cloudinaryResult.url;
+        badge.cloudinaryId = cloudinaryResult.publicId;
       } catch (cloudinaryError) {
-        console.error(
-          'Cloudinary update upload error:',
-          cloudinaryError
-        );
-
+        console.error('Cloudinary re-upload error:', cloudinaryError);
         return res.status(500).json({
           success: false,
-          message: 'Failed to upload new badge image',
-          error: cloudinaryError.message,
+          message: 'Failed to update badge image',
         });
       }
-
-      // Keep old Cloudinary ID temporarily
-      const oldCloudinaryId = badge.cloudinaryId;
-
-      // Update DB with new image
-      badge.imageUrl = cloudinaryResult.url;
-      badge.cloudinaryId = cloudinaryResult.publicId;
-
-      await badge.save();
-
-      // Delete old image AFTER successful DB update
-      if (oldCloudinaryId) {
-        try {
-          await deleteFromCloudinary(oldCloudinaryId);
-        } catch (cloudinaryError) {
-          console.error(
-            'Failed to delete old badge image:',
-            cloudinaryError
-          );
-        }
-      }
-    } else {
-      // No new image — just save text changes
-      await badge.save();
     }
+
+    await badge.save();
 
     res.json({
       success: true,
       message: 'Badge updated successfully',
       data: badge,
     });
-
   } catch (err) {
     console.error('Update badge error:', err);
-
     res.status(500).json({
       success: false,
       message: 'Failed to update badge',
-      error:
-        process.env.NODE_ENV === 'development'
-          ? err.message
-          : undefined,
+      error: process.env.NODE_ENV === 'development' ? err.message : undefined,
     });
   }
 };

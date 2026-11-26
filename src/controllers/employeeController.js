@@ -5,6 +5,7 @@ const Department = require('../models/Department');
 const { isUserOnline, debugUserConnection } = require('../socket/chat');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   ACCESS_ROLES,
   normalizeRoleName,
@@ -51,6 +52,12 @@ const canManageEmployee = (actor, targetEmployee) => {
   const actorRole = normalizeRoleName(actor.role);
   const targetRole = normalizeRoleName(targetEmployee.role);
 
+  if (['platform_superadmin', 'platform_admin'].includes(actorRole)) return true;
+
+  const actorOrg = (actor.organization?._id || actor.organization || '').toString();
+  const targetOrg = (targetEmployee.organization?._id || targetEmployee.organization || '').toString();
+  if (actorOrg && targetOrg && actorOrg !== targetOrg) return false;
+
   if (isHrAdminOrAbove(actorRole)) return true;
 
   // managers can manage their reports / non-privileged users
@@ -80,7 +87,9 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
 
   const { pageNum, limitNum, skip } = parsePagination(page, limit, 10);
 
+  const tenantFilter = getTenantFilter(req);
   const query = {
+    ...tenantFilter,
     role: {
       $in: [
         ACCESS_ROLES.EMPLOYEE,
@@ -154,7 +163,8 @@ exports.getEmployeeList = asyncHandler(async (req, res) => {
     20
   );
 
-  const filter = { role: { $ne: ACCESS_ROLES.SUPER_ADMIN } };
+  const tenantFilter = getTenantFilter(req);
+  const filter = { ...tenantFilter, role: { $ne: ACCESS_ROLES.SUPER_ADMIN } };
 
   const [totalEmployees, employees] = await Promise.all([
     User.countDocuments(filter),
@@ -261,8 +271,8 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
 
   const { pageNum, limitNum, skip } = parsePagination(page, limit, 10);
 
-  // ✅ CORRECT role constant (was 'hr')
-  const query = { role: ACCESS_ROLES.HR_ADMIN };
+  const tenantFilter = getTenantFilter(req);
+  const query = { ...tenantFilter, role: ACCESS_ROLES.HR_ADMIN };
 
   const searchFilter = buildSearchFilter(search);
   if (searchFilter) query.$or = searchFilter;
@@ -282,6 +292,13 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
     sort[sortBy] = order === 'asc' ? 1 : -1;
   }
 
+  const aggMatch = { role: ACCESS_ROLES.HR_ADMIN, isActive: true };
+  if (tenantFilter.organization) {
+    aggMatch.organization = typeof tenantFilter.organization === 'string'
+      ? new mongoose.Types.ObjectId(tenantFilter.organization)
+      : tenantFilter.organization;
+  }
+
   const [hrs, count, stats] = await Promise.all([
     User.find(query)
       .populate('department', 'name code')
@@ -295,7 +312,7 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
       .lean(),
     User.countDocuments(query),
     User.aggregate([
-      { $match: { role: ACCESS_ROLES.HR_ADMIN, isActive: true } },
+      { $match: aggMatch },
       {
         $group: {
           _id: null,
@@ -353,8 +370,9 @@ exports.getAllHRs = asyncHandler(async (req, res) => {
 exports.getEmployee = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
-  const employee = await User.findById(id)
+  const employee = await User.findOne({ _id: id, ...tenantFilter })
     .populate('department', 'name code description head')
     .populate(
       'reportingManager',
@@ -385,6 +403,12 @@ exports.getEmployee = asyncHandler(async (req, res) => {
 // ---------------------------------------------------------------------------
 exports.createEmployee = asyncHandler(async (req, res) => {
   const employeeData = { ...req.body };
+  const tenantFilter = getTenantFilter(req);
+  const orgId = getTenantId(req);
+
+  if (orgId) {
+    employeeData.organization = orgId;
+  }
 
   // Enforce role creation matrix
   const actorRole = normalizeRoleName(req.user.role);
@@ -399,6 +423,7 @@ exports.createEmployee = asyncHandler(async (req, res) => {
   }
 
   const existing = await User.findOne({
+    ...tenantFilter,
     $or: [
       { email: employeeData.email },
       { employeeId: employeeData.employeeId },
@@ -436,8 +461,9 @@ exports.createEmployee = asyncHandler(async (req, res) => {
 exports.updateEmployee = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
-  const employee = await User.findById(id);
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -451,6 +477,7 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
   // Never allow password / role escalation via this route
   const updateData = { ...req.body };
   delete updateData.password;
+  delete updateData.organization;
   if (updateData.role) {
     const actorRole = normalizeRoleName(req.user.role);
     const allowedRoles = ROLE_CREATION_MATRIX[actorRole] || [];
@@ -468,7 +495,7 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
     ? String(updateData.department)
     : null;
 
-  const updatedEmployee = await User.findByIdAndUpdate(id, updateData, {
+  const updatedEmployee = await User.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, {
     new: true,
     runValidators: true,
   })
@@ -500,8 +527,9 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
 exports.deleteEmployee = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
-  const employee = await User.findById(id);
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -540,12 +568,13 @@ exports.deleteEmployee = asyncHandler(async (req, res) => {
 exports.uploadDocument = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
   if (!req.file) {
     throw new AppError('Please upload a file', 400, { code: 'NO_FILE' });
   }
 
-  const employee = await User.findById(id);
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -577,12 +606,13 @@ exports.uploadDocument = asyncHandler(async (req, res) => {
 exports.updateProfilePicture = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
   if (!req.file) {
     throw new AppError('Please upload an image', 400, { code: 'NO_FILE' });
   }
 
-  const employee = await User.findById(id);
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -611,10 +641,11 @@ exports.updateProfilePicture = asyncHandler(async (req, res) => {
 exports.toggleHRAvailability = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
   const { isAvailable, availabilityStatus, nextAvailableAt } = req.body;
 
-  const employee = await User.findById(id);
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
   if (!employee) {
     throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
   }
@@ -657,12 +688,12 @@ exports.toggleHRAvailability = asyncHandler(async (req, res) => {
 
   updateData.availabilityLastChanged = new Date();
 
-  const updatedEmployee = await User.findByIdAndUpdate(id, updateData, {
+  const updatedEmployee = await User.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, {
     new: true,
     runValidators: true,
   }).select('-password');
 
-  await User.findByIdAndUpdate(id, {
+  await User.findOneAndUpdate({ _id: id, ...tenantFilter }, {
     $push: {
       availabilityLogs: {
         isAvailable: updatedEmployee.isAvailable,
@@ -693,8 +724,9 @@ exports.toggleHRAvailability = asyncHandler(async (req, res) => {
 exports.getAvailabilityStatus = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
 
-  const hr = await User.findById(id)
+  const hr = await User.findOne({ _id: id, ...tenantFilter })
     .select(
       'firstName lastName isAvailable availabilityStatus nextAvailableAt availabilityLastChanged role'
     )

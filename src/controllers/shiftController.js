@@ -3,6 +3,7 @@ const Shift = require('../models/Shift');
 const User = require('../models/User');
 const { ADMIN_ROLES } = require('../constants/roles');
 const { getWorkingDays, getWeekendDays } = require('../utils/workingDays');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ────────────────────────────────────────────────────────────────
 // @desc    Create new shift
@@ -19,6 +20,9 @@ exports.createShift = async (req, res) => {
       isDefault,
     } = req.body;
 
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
+
     // ── Required validation ──────────────────────────────────────
     if (!name || !code || !startTime || !endTime) {
       return res.status(400).json({
@@ -29,6 +33,7 @@ exports.createShift = async (req, res) => {
 
     // ── Duplicate check ──────────────────────────────────────────
     const existing = await Shift.findOne({
+      ...tenantFilter,
       $or: [{ name: name.trim() }, { code: code.trim().toUpperCase() }],
     });
     if (existing) {
@@ -62,6 +67,7 @@ exports.createShift = async (req, res) => {
       applicableDesignations: applicableDesignations || [],
       isDefault: isDefault || false,
       createdBy: req.user._id,
+      ...(orgId ? { organization: orgId } : {}),
     });
 
     res.status(201).json({
@@ -104,8 +110,9 @@ exports.createShift = async (req, res) => {
 exports.getShifts = async (req, res) => {
   try {
     const { isActive, type, departmentId, includeInactive } = req.query;
+    const tenantFilter = getTenantFilter(req);
 
-    const query = {};
+    const query = { ...tenantFilter };
     if (isActive !== undefined) query.isActive = isActive === 'true';
     else if (!includeInactive) query.isActive = true;
 
@@ -123,6 +130,7 @@ exports.getShifts = async (req, res) => {
     const shiftIds = shifts.map((s) => s._id);
 
     const users = await User.find({
+      ...tenantFilter,
       shift: { $in: shiftIds },
       isActive: true,
     })
@@ -189,7 +197,8 @@ exports.getShifts = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getShift = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const shift = await Shift.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('applicableDepartments', 'name code')
       .populate('createdBy', 'firstName lastName employeeId');
 
@@ -211,7 +220,8 @@ exports.getShift = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.updateShift = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const shift = await Shift.findOne({ _id: req.params.id, ...tenantFilter });
     if (!shift) {
       return res.status(404).json({ success: false, message: 'Shift not found' });
     }
@@ -231,7 +241,7 @@ exports.updateShift = async (req, res) => {
 
     // ── Duplicate check for name/code ────────────────────────────
     if (updates.name || updates.code) {
-      const dupQuery = { _id: { $ne: shift._id } };
+      const dupQuery = { _id: { $ne: shift._id }, ...tenantFilter };
       if (updates.name) dupQuery.name = updates.name.trim();
       if (updates.code) dupQuery.code = updates.code.trim().toUpperCase();
 
@@ -290,7 +300,8 @@ exports.updateShift = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.deleteShift = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const shift = await Shift.findOne({ _id: req.params.id, ...tenantFilter });
     if (!shift) {
       return res.status(404).json({ success: false, message: 'Shift not found' });
     }
@@ -299,6 +310,7 @@ exports.deleteShift = async (req, res) => {
     const assignedCount = await User.countDocuments({
       shift: shift._id,
       isActive: true,
+      ...tenantFilter,
     });
 
     if (assignedCount > 0) {
@@ -314,7 +326,7 @@ exports.deleteShift = async (req, res) => {
     }
 
     // Hard delete if unassigned
-    await shift.deleteOne();
+    await Shift.deleteOne({ _id: shift._id, ...tenantFilter });
 
     res.status(200).json({
       success: true,
@@ -334,6 +346,7 @@ exports.deleteShift = async (req, res) => {
 exports.assignShift = async (req, res) => {
   try {
     const { userIds, shiftId, effectiveFrom } = req.body;
+    const tenantFilter = getTenantFilter(req);
 
     if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
       return res.status(400).json({ success: false, message: 'userIds array is required' });
@@ -343,7 +356,7 @@ exports.assignShift = async (req, res) => {
       return res.status(400).json({ success: false, message: 'shiftId is required' });
     }
 
-    const shift = await Shift.findById(shiftId);
+    const shift = await Shift.findOne({ _id: shiftId, ...tenantFilter });
     if (!shift) {
       return res.status(404).json({ success: false, message: 'Shift not found' });
     }
@@ -353,7 +366,7 @@ exports.assignShift = async (req, res) => {
     }
 
     const result = await User.updateMany(
-      { _id: { $in: userIds } },
+      { _id: { $in: userIds }, ...tenantFilter },
       {
         $set: {
           shift: shift._id,
@@ -385,15 +398,17 @@ exports.assignShift = async (req, res) => {
 exports.unassignShift = async (req, res) => {
   try {
     const { userIds } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
       return res.status(400).json({ success: false, message: 'userIds array is required' });
     }
 
-    const defaultShift = await Shift.getDefaultShift();
+    const defaultShift = await Shift.getDefaultShift(orgId);
 
     const result = await User.updateMany(
-      { _id: { $in: userIds } },
+      { _id: { $in: userIds }, ...tenantFilter },
       {
         $set: {
           shift: defaultShift ? defaultShift._id : null,
@@ -423,12 +438,13 @@ exports.unassignShift = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getShiftUsers = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const shift = await Shift.findOne({ _id: req.params.id, ...tenantFilter });
     if (!shift) {
       return res.status(404).json({ success: false, message: 'Shift not found' });
     }
 
-    const users = await User.find({ shift: shift._id, isActive: true })
+    const users = await User.find({ shift: shift._id, isActive: true, ...tenantFilter })
       .select('employeeId firstName lastName email designation department role profilePicture weekendType')
       .populate('department', 'name code')
       .sort({ firstName: 1 });
@@ -458,13 +474,15 @@ exports.getShiftUsers = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getAvailableShifts = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('department designation');
+    const tenantFilter = getTenantFilter(req);
+    const user = await User.findOne({ _id: req.user.id, ...tenantFilter }).select('department designation');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
     const shifts = await Shift.find({
       isActive: true,
+      ...tenantFilter,
       $or: [
         { applicableDepartments: { $size: 0 } },
         { applicableDepartments: user.department },
@@ -491,7 +509,8 @@ exports.getAvailableShifts = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.setDefaultShift = async (req, res) => {
   try {
-    const shift = await Shift.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const shift = await Shift.findOne({ _id: req.params.id, ...tenantFilter });
     if (!shift) {
       return res.status(404).json({ success: false, message: 'Shift not found' });
     }
@@ -504,7 +523,7 @@ exports.setDefaultShift = async (req, res) => {
     }
 
     shift.isDefault = true;
-    await shift.save(); // pre-save hook clears other defaults
+    await shift.save(); // pre-save hook clears other defaults for this tenant
 
     res.status(200).json({
       success: true,
@@ -524,12 +543,13 @@ exports.setDefaultShift = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getShiftStats = async (req, res) => {
   try {
-    const shifts = await Shift.find({ isActive: true })
+    const tenantFilter = getTenantFilter(req);
+    const shifts = await Shift.find({ isActive: true, ...tenantFilter })
       .select('name code startTime endTime type isDefault');
 
     const stats = await Promise.all(
       shifts.map(async (shift) => {
-        const count = await User.countDocuments({ shift: shift._id, isActive: true });
+        const count = await User.countDocuments({ shift: shift._id, isActive: true, ...tenantFilter });
         return {
           shiftId: shift._id,
           name: shift.name,
@@ -546,6 +566,7 @@ exports.getShiftStats = async (req, res) => {
       shift: null,
       isActive: true,
       role: { $nin: ADMIN_ROLES },
+      ...tenantFilter,
     });
 
     res.status(200).json({

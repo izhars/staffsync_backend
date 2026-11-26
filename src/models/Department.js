@@ -3,17 +3,21 @@ const mongoose = require('mongoose');
 
 const departmentSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      required: [true, 'Organization is required'],
+      index: true,
+    },
     name: {
       type: String,
       required: [true, 'Department name is required'],
-      unique: true,
       trim: true,
       uppercase: true,
     },
     code: {
       type: String,
       required: [true, 'Department code is required'],
-      unique: true,
       uppercase: true,
       trim: true,
       minlength: 2,
@@ -54,6 +58,8 @@ const departmentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+departmentSchema.index({ organization: 1, name: 1 }, { unique: true });
+departmentSchema.index({ organization: 1, code: 1 }, { unique: true });
 departmentSchema.index({ isActive: 1 });
 
 departmentSchema.pre('save', async function (next) {

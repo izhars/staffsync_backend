@@ -3,6 +3,7 @@ const Reimbursement = require('../models/Reimbursement');
 const Expense = require('../models/Expense');
 const { notifyReimbursementPaid } = require('../utils/expenseNotifications');
 const { ACCESS_ROLES } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
 // ─────────────────────────────────────────────
 // Finance: create reimbursement batch from approved expenses
@@ -11,6 +12,8 @@ const { ACCESS_ROLES } = require('../constants/roles');
 exports.createReimbursement = async (req, res) => {
   try {
     const { claimIds, payoutMethod, month, year } = req.body;
+    const tenantFilter = getTenantFilter(req);
+    const orgId = getTenantId(req);
 
     if (!Array.isArray(claimIds) || claimIds.length === 0) {
       return res.status(400).json({ success: false, message: 'claimIds required' });
@@ -29,6 +32,7 @@ exports.createReimbursement = async (req, res) => {
       _id: { $in: claimIds },
       status: 'approved',
       reimbursement: null,
+      ...tenantFilter,
     });
 
     if (claims.length !== claimIds.length) {
@@ -50,6 +54,7 @@ exports.createReimbursement = async (req, res) => {
 
     const reimbursement = await Reimbursement.create({
       employee: claims[0].employee,
+      organization: orgId,
       claims: claims.map((c) => c._id),
       totalAmount: total,
       payoutMethod,
@@ -59,7 +64,7 @@ exports.createReimbursement = async (req, res) => {
     });
 
     await Expense.updateMany(
-      { _id: { $in: claims.map((c) => c._id) } },
+      { _id: { $in: claims.map((c) => c._id) }, ...tenantFilter },
       { reimbursement: reimbursement._id }
     );
 
@@ -80,7 +85,8 @@ exports.createReimbursement = async (req, res) => {
 exports.listReimbursements = async (req, res) => {
   try {
     const { status, employeeId, month, year, payoutMethod } = req.query;
-    const q = {};
+    const tenantFilter = getTenantFilter(req);
+    const q = { ...tenantFilter };
     if (status) q.status = status;
     if (employeeId) q.employee = employeeId;
     if (payoutMethod) q.payoutMethod = payoutMethod;
@@ -105,7 +111,8 @@ exports.listReimbursements = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.getReimbursement = async (req, res) => {
   try {
-    const r = await Reimbursement.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const r = await Reimbursement.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('employee', 'firstName lastName email department employeeId')
       .populate({
         path: 'claims',
@@ -141,7 +148,8 @@ exports.getReimbursement = async (req, res) => {
 exports.payDirect = async (req, res) => {
   try {
     const { transactionId, paymentReference } = req.body;
-    const r = await Reimbursement.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const r = await Reimbursement.findOne({ _id: req.params.id, ...tenantFilter });
     if (!r) return res.status(404).json({ success: false, message: 'Not found' });
 
     if (r.payoutMethod === 'payroll') {
@@ -165,7 +173,7 @@ exports.payDirect = async (req, res) => {
     await r.save();
 
     await Expense.updateMany(
-      { _id: { $in: r.claims } },
+      { _id: { $in: r.claims }, ...tenantFilter },
       { status: 'reimbursed' }
     );
 
@@ -184,7 +192,8 @@ exports.payDirect = async (req, res) => {
 // ─────────────────────────────────────────────
 exports.cancelReimbursement = async (req, res) => {
   try {
-    const r = await Reimbursement.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const r = await Reimbursement.findOne({ _id: req.params.id, ...tenantFilter });
     if (!r) return res.status(404).json({ success: false, message: 'Not found' });
     if (r.status !== 'pending') {
       return res.status(400).json({
@@ -197,7 +206,7 @@ exports.cancelReimbursement = async (req, res) => {
     await r.save();
 
     await Expense.updateMany(
-      { _id: { $in: r.claims } },
+      { _id: { $in: r.claims }, ...tenantFilter },
       { reimbursement: null }
     );
 

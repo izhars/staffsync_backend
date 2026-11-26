@@ -4,6 +4,7 @@ const Task = require('../models/Task');
 const User = require('../models/User');
 const Onboarding = require('../models/Onboarding');
 const { ACCESS_ROLES } = require('../constants/roles');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   notifyTaskAssigned,
   notifyTaskUpdated,
@@ -64,15 +65,23 @@ const isManager = (user) => normalizeRoleName(user?.role) === ACCESS_ROLES.MANAG
 const canManageEmployeeTasks = async (requester, assigneeId) => {
   if (!requester || !assigneeId) return false;
 
-  const assignee = await User.findById(assigneeId).select('_id reportingManager');
+  const assignee = await User.findById(assigneeId).select('_id reportingManager organization');
   if (!assignee) return false;
 
   const requesterId = requester._id.toString();
   const assigneeIdStr = assignee._id.toString();
   const role = normalizeRoleName(requester.role);
 
+  // Platform superadmin check
+  if (['platform_superadmin', 'platform_admin'].includes(role)) return true;
+
+  // Cross-tenant protection
+  const reqOrg = requester.organization?._id?.toString() || requester.organization?.toString();
+  const assOrg = assignee.organization?._id?.toString() || assignee.organization?.toString();
+  if (reqOrg && assOrg && reqOrg !== assOrg) return false;
+
   if (role === ACCESS_ROLES.SUPER_ADMIN || role === ACCESS_ROLES.HR_ADMIN) return true;
-  if (role === ACCESS_ROLES.MANAGER && assignee.reportingManager?.toString() === requesterId) return true;;
+  if (role === ACCESS_ROLES.MANAGER && assignee.reportingManager?.toString() === requesterId) return true;
   if (requesterId === assigneeIdStr) return true;
 
   return false;
@@ -113,7 +122,7 @@ exports.getTasks = async (req, res) => {
     const { status, category, assignee } = req.query;
     const { page, limit } = parsePagination(req.query);
 
-    const query = {};
+    const query = { ...getTenantFilter(req) };
 
     // Role-based scoping
     if (!isAdmin(req.user)) {
@@ -173,7 +182,8 @@ exports.getTask = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid task id' });
     }
 
-    const task = await Task.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const task = await Task.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('assignee', 'firstName lastName email fullName daysToAnniversary id')
       .populate('assigner', 'firstName lastName email fullName daysToAnniversary id')
       .populate({ path: 'comments.author', select: 'firstName lastName email fullName' })
@@ -224,7 +234,9 @@ exports.createTask = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
+    const orgId = getTenantId(req);
     const task = await Task.create({
+      organization: orgId || null,
       title,
       description,
       assignee: assigneeId,
@@ -262,7 +274,8 @@ exports.updateTask = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid task id' });
     }
 
-    const task = await Task.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const task = await Task.findOne({ _id: req.params.id, ...tenantFilter });
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
@@ -332,7 +345,8 @@ exports.completeTask = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid task id' });
     }
 
-    const task = await Task.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const task = await Task.findOne({ _id: req.params.id, ...tenantFilter });
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
@@ -380,7 +394,8 @@ exports.addComment = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Comment text is required' });
     }
 
-    const task = await Task.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const task = await Task.findOne({ _id: req.params.id, ...tenantFilter });
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }
@@ -418,7 +433,8 @@ exports.deleteTask = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid task id' });
     }
 
-    const task = await Task.findById(req.params.id);
+    const tenantFilter = getTenantFilter(req);
+    const task = await Task.findOne({ _id: req.params.id, ...tenantFilter });
     if (!task) {
       return res.status(404).json({ success: false, message: 'Task not found' });
     }

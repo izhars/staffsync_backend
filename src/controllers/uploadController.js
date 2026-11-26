@@ -10,6 +10,7 @@ const Message = require('../models/Message');
 const User = require('../models/User');
 const Conversation = require('../models/Conversation');
 const AppError = require('../utils/appError');
+const { getTenantFilter } = require('../utils/tenantFilter');
 
 // ============================
 // GROUP AVATAR UPLOAD
@@ -41,7 +42,7 @@ exports.uploadGroupAvatar = async (req, res) => {
     // If updating existing group, get old avatar for deletion
     if (groupId) {
       console.log(`🔍 Updating avatar for group: ${groupId}`);
-      const group = await Conversation.findById(groupId);
+      const group = await Conversation.findOne({ _id: groupId, ...getTenantFilter(req) });
 
       if (!group) {
         return res.status(404).json({
@@ -131,7 +132,7 @@ exports.uploadProfilePicture = async (req, res) => {
     }
 
     // Get user and old avatar info
-    const user = await User.findById(userId);
+    const user = await User.findOne({ _id: userId, ...getTenantFilter(req) });
     if (!user) {
       return res.status(404).json({
         success: false,

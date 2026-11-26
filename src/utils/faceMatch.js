@@ -60,12 +60,14 @@ function verifyFaceMatch(liveEmbedding, storedEmbedding, threshold = 0.88) {
 }
 
 
-async function verifyEmployeeFace(FaceEmbedding, employeeId, liveEmbedding, threshold = 0.75) {
+async function verifyEmployeeFace(FaceEmbedding, employeeId, liveEmbedding, threshold = 0.75, preloadedRecord = null) {
   if (!Array.isArray(liveEmbedding) || liveEmbedding.length < 128) {
     return { ok: false, status: 400, reason: 'INVALID_EMBEDDING', message: 'Invalid face data.' };
   }
 
-  const record = await FaceEmbedding.findOne({ employee: employeeId, isActive: true });
+  const record = preloadedRecord !== null
+    ? preloadedRecord
+    : await FaceEmbedding.findOne({ employee: employeeId, isActive: true });
   if (!record) {
     return {
       ok: false,

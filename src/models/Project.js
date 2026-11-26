@@ -3,6 +3,11 @@ const mongoose = require('mongoose');
 
 const projectSchema = new mongoose.Schema(
   {
+    organization: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      index: true,
+    },
     name: {
       type: String,
       required: [true, 'Project name is required'],
@@ -12,7 +17,6 @@ const projectSchema = new mongoose.Schema(
     code: {
       type: String,
       required: [true, 'Project code is required'],
-      unique: true,
       uppercase: true,
       trim: true,
       match: [/^[A-Z0-9-]+$/, 'Project code can only contain uppercase letters, numbers and hyphens']
@@ -116,7 +120,6 @@ const projectSchema = new mongoose.Schema(
 // ────────────────────────────────────────────────
 // Indexes for performance
 // ────────────────────────────────────────────────
-projectSchema.index({ code: 1 }, { unique: true });
 projectSchema.index({ status: 1 });
 projectSchema.index({ manager: 1 });
 projectSchema.index({ 'teamMembers.employee': 1 });
@@ -154,5 +157,7 @@ projectSchema.virtual('budget.remaining').get(function () {
   const spent = this.budget?.spent || 0;
   return Math.max(0, allocated - spent);
 });
+
+projectSchema.index({ organization: 1, code: 1 }, { unique: true });
 
 module.exports = mongoose.model('Project', projectSchema);

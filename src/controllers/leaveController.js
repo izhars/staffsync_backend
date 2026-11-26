@@ -1,8 +1,10 @@
 // controllers/leaveController.js
+const mongoose = require('mongoose');
 const moment = require('moment-timezone');
 const Leave = require('../models/Leave');
 const Attendance = require('../models/Attendance');
 const User = require('../models/User');
+const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const {
   LEAVE_TYPES, LEAVE_STATUS, LEAVE_DURATION, HALF_DAY_TYPE,
 } = require('../constants/leave');
@@ -133,8 +135,10 @@ exports.applyLeave = async (req, res) => {
     }
 
     // ---- Create ----
+    const orgId = getTenantId(req);
     const leave = await Leave.create({
       employee: user._id,
+      ...(orgId ? { organization: orgId } : {}),
       leaveType,
       leaveDuration,
       halfDayType: leaveDuration === LEAVE_DURATION.HALF ? halfDayType : null,
@@ -242,7 +246,8 @@ exports.applyLeave = async (req, res) => {
 // ====================================
 exports.cancelLeave = async (req, res) => {
   try {
-    const leave = await Leave.findById(req.params.id).populate(
+    const tenantFilter = getTenantFilter(req);
+    const leave = await Leave.findOne({ _id: req.params.id, ...tenantFilter }).populate(
       'employee',
       'firstName lastName employeeId role reportingManager'
     );
@@ -271,35 +276,48 @@ exports.cancelLeave = async (req, res) => {
           message: 'Cannot cancel a leave that has already ended.',
         });
       }
-
-      // Refund balance
-      await User.findByIdAndUpdate(leave.employee._id, {
-        $inc: { [`leaveBalance.${leave.leaveType}`]: leave.totalDays },
-      });
-
-      if (leave.leaveType === LEAVE_TYPES.COMBO) {
-        await leaveService.releaseComboOffCredits(leave._id);
-      }
-
-      // Roll back attendance + restricted holiday usage
-      await Attendance.deleteMany({ leave: leave._id });
-      await leaveService.releaseRestrictedHolidayUsage({
-        userId: leave.employee._id,
-        leaveId: leave._id,
-      });
-    } else {
-      // Pending leave may still have RH usage recorded
-      await leaveService.releaseRestrictedHolidayUsage({
-        userId: leave.employee._id,
-        leaveId: leave._id,
-      });
     }
 
+    const session = await mongoose.startSession();
     const oldStatus = leave.status;
-    leave.status = LEAVE_STATUS.CANCELLED;
-    leave.cancellationReason =
-      sanitizeText(req.body.cancellationReason, 500) || 'Cancelled by employee';
-    await leave.save();
+    try {
+      await session.withTransaction(async () => {
+        if (leave.status === LEAVE_STATUS.APPROVED) {
+          // Refund balance
+          await User.findByIdAndUpdate(
+            leave.employee._id,
+            { $inc: { [`leaveBalance.${leave.leaveType}`]: leave.totalDays } },
+            { session }
+          );
+
+          if (leave.leaveType === LEAVE_TYPES.COMBO) {
+            await leaveService.releaseComboOffCredits(leave._id);
+          }
+
+          // Roll back attendance + restricted holiday usage
+          await Attendance.deleteMany({ leave: leave._id }, { session });
+          await leaveService.releaseRestrictedHolidayUsage({
+            userId: leave.employee._id,
+            leaveId: leave._id,
+          });
+        } else {
+          // Pending leave may still have RH usage recorded
+          await leaveService.releaseRestrictedHolidayUsage({
+            userId: leave.employee._id,
+            leaveId: leave._id,
+          });
+        }
+
+        leave.status = LEAVE_STATUS.CANCELLED;
+        leave.cancellationReason =
+          sanitizeText(req.body.cancellationReason, 500) || 'Cancelled by employee';
+        await leave.save({ session });
+      });
+      await session.endSession();
+    } catch (txErr) {
+      await session.endSession().catch(() => {});
+      throw txErr;
+    }
 
     const employeeName = `${leave.employee.firstName} ${leave.employee.lastName}`;
     const startStr = toISTDisplay(leave.startDate);
@@ -356,7 +374,8 @@ exports.cancelLeave = async (req, res) => {
 // ====================================
 exports.approveLeave = async (req, res) => {
   try {
-    const leave = await Leave.findById(req.params.id).populate(
+    const tenantFilter = getTenantFilter(req);
+    const leave = await Leave.findOne({ _id: req.params.id, ...tenantFilter }).populate(
       'employee',
       'firstName lastName employeeId email role leaveBalance'
     );
@@ -398,16 +417,27 @@ exports.approveLeave = async (req, res) => {
       }
     }
 
-    leave.status = LEAVE_STATUS.APPROVED;
-    leave.approvedBy = actorId(req);
-    leave.approvedAt = Date.now();
-    await leave.save();
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        leave.status = LEAVE_STATUS.APPROVED;
+        leave.approvedBy = actorId(req);
+        leave.approvedAt = Date.now();
+        await leave.save({ session });
 
-    await User.findByIdAndUpdate(leave.employee._id, {
-      $inc: { [`leaveBalance.${leave.leaveType}`]: -leave.totalDays },
-    });
+        await User.findByIdAndUpdate(
+          leave.employee._id,
+          { $inc: { [`leaveBalance.${leave.leaveType}`]: -leave.totalDays } },
+          { session }
+        );
 
-    await leaveService.markAttendanceForLeave(leave);
+        await leaveService.markAttendanceForLeave(leave, session);
+      });
+      await session.endSession();
+    } catch (txErr) {
+      await session.endSession().catch(() => {});
+      throw txErr;
+    }
 
     const startStr = toISTDisplay(leave.startDate);
     const endStr = toISTDisplay(leave.endDate);
@@ -466,7 +496,8 @@ exports.approveLeave = async (req, res) => {
 // ====================================
 exports.rejectLeave = async (req, res) => {
   try {
-    const leave = await Leave.findById(req.params.id).populate(
+    const tenantFilter = getTenantFilter(req);
+    const leave = await Leave.findOne({ _id: req.params.id, ...tenantFilter }).populate(
       'employee',
       'firstName lastName employeeId email role'
     );
@@ -584,7 +615,8 @@ exports.getMyLeaves = async (req, res) => {
 // ====================================
 exports.getLeave = async (req, res) => {
   try {
-    const leave = await Leave.findById(req.params.id)
+    const tenantFilter = getTenantFilter(req);
+    const leave = await Leave.findOne({ _id: req.params.id, ...tenantFilter })
       .populate('employee', 'firstName lastName employeeId email profilePicture department')
       .populate('employee.department', 'name')
       .populate('approvedBy', 'firstName lastName email');
@@ -621,16 +653,17 @@ exports.getLeaveBalance = async (req, res) => {
 exports.getPendingLeaves = async (req, res) => {
   try {
     const { department } = req.query;
-    const query = { status: LEAVE_STATUS.PENDING };
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter, status: LEAVE_STATUS.PENDING };
 
     // FIXED: use isManager() so legacy aliases work
     if (isManager(req.user.role)) {
-      const team = await User.find({ reportingManager: actorId(req) }).select('_id').lean();
+      const team = await User.find({ ...tenantFilter, reportingManager: actorId(req) }).select('_id').lean();
       query.employee = { $in: team.map((t) => t._id) };
     }
 
     if (department) {
-      const deptUsers = await User.find({ department }).select('_id').lean();
+      const deptUsers = await User.find({ ...tenantFilter, department }).select('_id').lean();
       const deptIds = deptUsers.map((u) => u._id);
       query.employee = query.employee
         ? { $in: query.employee.$in.filter((id) => deptIds.some((d) => String(d) === String(id))) }
@@ -654,7 +687,8 @@ exports.getPendingLeaves = async (req, res) => {
 exports.getAllLeaves = async (req, res) => {
   try {
     const { status, department, year } = req.query;
-    const query = {};
+    const tenantFilter = getTenantFilter(req);
+    const query = { ...tenantFilter };
     if (status) query.status = status;
 
     if (year) {
@@ -664,12 +698,12 @@ exports.getAllLeaves = async (req, res) => {
 
     // FIXED: use isManager() so legacy aliases work
     if (isManager(req.user.role)) {
-      const team = await User.find({ reportingManager: actorId(req) }).select('_id').lean();
+      const team = await User.find({ ...tenantFilter, reportingManager: actorId(req) }).select('_id').lean();
       query.employee = { $in: team.map((t) => t._id) };
     }
 
     if (department) {
-      const users = await User.find({ department }).select('_id').lean();
+      const users = await User.find({ ...tenantFilter, department }).select('_id').lean();
       const ids = users.map((u) => u._id);
       query.employee = query.employee
         ? { $in: query.employee.$in.filter((id) => ids.some((d) => String(d) === String(id))) }
