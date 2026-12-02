@@ -145,10 +145,17 @@ const userSchema = new mongoose.Schema(
       enum: ['active', 'resigned', 'on-leave', 'terminated'],
       default: 'active',
     },
-    workLocation: String,
+    workMode: {
+      type: String,
+      enum: ['on-site', 'remote', 'hybrid'],
+      default: 'on-site',
+    },
+    workLocation: { type: String, trim: true, default: '' },
     shiftTiming: String,
+    noticePeriodDays: { type: Number, default: 30, min: 0 },
 
     // ── Probation ──────────────────────────────────────────────
+    probationPeriodMonths: { type: Number, default: 6, min: 0 },
     probationStartDate: { type: Date },
     probationEndDate: { type: Date },
     isProbationCompleted: { type: Boolean, default: false, index: true },
@@ -227,9 +234,11 @@ const userSchema = new mongoose.Schema(
       bankName: String,
       ifscCode: String,
       accountHolderName: String,
+      branchName: String,
     },
     pfNumber: String,
     uanNumber: String,
+    esicNumber: String,
     panNumber: {
       type: String,
       uppercase: true,
@@ -239,6 +248,18 @@ const userSchema = new mongoose.Schema(
       //   'Invalid PAN Number format',
       // ],
     },
+    aadhaarNumber: {
+      type: String,
+      trim: true,
+      validate: {
+        validator: function(v) {
+          return !v || /^\d{12}$/.test(v);
+        },
+        message: 'Aadhaar number must be exactly 12 digits'
+      }
+    },
+    highestQualification: { type: String, trim: true, default: '' },
+    totalExperienceYears: { type: Number, default: 0, min: 0 },
     leaveBalance: {
       casual: { type: Number, default: 0, min: 0 },
       combo: { type: Number, default: 0, min: 0 },
@@ -481,8 +502,14 @@ userSchema.pre('save', function (next) {
     this.salary = { basic: 0, hra: 0, transport: 0, allowances: 0, deductions: 0, netSalary: 0 };
     this.bankDetails = {};
     this.panNumber = undefined;
+    this.aadhaarNumber = undefined;
     this.pfNumber = undefined;
     this.uanNumber = undefined;
+    this.esicNumber = undefined;
+    this.highestQualification = undefined;
+    this.totalExperienceYears = undefined;
+    this.workMode = undefined;
+    this.noticePeriodDays = undefined;
     this.leaveBalance = { ...ZERO_LEAVE_QUOTA };
     this.employmentType = undefined;
     this.weekendType = undefined;
@@ -500,10 +527,19 @@ userSchema.pre('save', function (next) {
 userSchema.pre('save', function (next) {
   if (this.isNew && !ADMIN_ROLES.includes(this.role)) {
     this.probationStartDate = this.dateOfJoining || new Date();
-    const end = new Date(this.probationStartDate);
-    end.setMonth(end.getMonth() + PROBATION_MONTHS);
-    this.probationEndDate = end;
-    this.isProbationCompleted = false;
+    const months = typeof this.probationPeriodMonths === 'number' ? this.probationPeriodMonths : PROBATION_MONTHS;
+    if (months === 0) {
+      this.probationEndDate = new Date(this.probationStartDate);
+      this.isProbationCompleted = true;
+      if (!this.leaveCreditedAt) {
+        this.leaveCreditedAt = this.probationEndDate;
+      }
+    } else {
+      const end = new Date(this.probationStartDate);
+      end.setMonth(end.getMonth() + months);
+      this.probationEndDate = end;
+      this.isProbationCompleted = false;
+    }
   }
 
   // Auto-complete if end date passed
@@ -752,7 +788,7 @@ userSchema.statics.getActiveProbations = function () {
 userSchema.statics.findForLogin = async function (identifier, organizationId = null) {
   if (!identifier) return null;
 
-  const { ADMIN_ROLES } = require('../constants/roles');
+  const { ADMIN_ROLES, normalizeRoleName } = require('../constants/roles');
 
   // Normalize the input
   const normalized = String(identifier).trim();
@@ -786,7 +822,7 @@ userSchema.statics.findForLogin = async function (identifier, organizationId = n
 
   if (byEmployeeId) {
     // If the matched user is an admin, reject — admins must log in via email
-    if (ADMIN_ROLES.includes(byEmployeeId.role)) {
+    if (ADMIN_ROLES.includes(normalizeRoleName(byEmployeeId.role))) {
       return { user: null, error: 'ADMIN_MUST_USE_EMAIL' };
     }
     return { user: byEmployeeId, error: null };
@@ -808,7 +844,7 @@ userSchema.statics.findForLogin = async function (identifier, organizationId = n
 
   if (byEmail) {
     // Non-admins must use employeeId, not email
-    if (!ADMIN_ROLES.includes(byEmail.role)) {
+    if (!ADMIN_ROLES.includes(normalizeRoleName(byEmail.role))) {
       return { user: null, error: 'EMPLOYEE_MUST_USE_EMPLOYEE_ID' };
     }
     return { user: byEmail, error: null };

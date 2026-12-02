@@ -5,3 +5,6 @@ src/config/google-credentials.json
 
 # Dependencies
 node_modules/
+
+# Logs
+*.log

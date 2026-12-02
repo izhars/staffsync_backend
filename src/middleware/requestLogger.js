@@ -1,5 +1,6 @@
 // src/middleware/requestLogger.js
 const { v4: uuidv4 } = require('uuid');
+const { recordRequestTelemetry } = require('../services/devDiagnosticsService');
 
 /**
  * Structured request logger middleware with correlation ID propagation.
@@ -24,6 +25,13 @@ module.exports = function requestLogger(req, res, next) {
   res.on('finish', () => {
     const duration = Date.now() - startTime;
     const statusCode = res.statusCode;
+
+    recordRequestTelemetry({
+      method: req.method,
+      url: req.originalUrl,
+      statusCode,
+      durationMs: duration,
+    });
 
     if (isProduction) {
       // Structured JSON log for production log aggregators (Datadog, CloudWatch, Loki)

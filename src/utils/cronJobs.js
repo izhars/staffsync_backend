@@ -189,6 +189,17 @@ const cronTasks = {
     }
   },
 
+  autoCheckoutEmployees: async () => {
+    try {
+      await updateCronRun('autoCheckoutEmployees');
+      const { markMissedCheckouts } = require('../controllers/attendanceController');
+      return await markMissedCheckouts();
+    } catch (error) {
+      console.error('❌ Error running missed punch-out detection:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
   // ─── Celebrations (push + email + admin summary — all in one) ───
 
   sendCelebrationNotifications: async () => {
@@ -266,6 +277,13 @@ exports.notifyEveningPunchOut = cron.schedule(
   { scheduled: false, timezone: 'Asia/Kolkata' }
 );
 
+/* ⚠️ MISSED PUNCH-OUT DETECTION & REGULARIZATION REMINDER — 11:50 PM IST */
+exports.autoCheckoutEmployees = cron.schedule(
+  '50 23 * * *',
+  cronTasks.autoCheckoutEmployees,
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
 /* 🎉 CELEBRATION NOTIFICATIONS (push + email + admin summary) — 9:00 AM IST */
 exports.sendCelebrationNotifications = cron.schedule(
   '0 9 * * *',
@@ -304,6 +322,7 @@ exports.startCronJobs = async () => {
       exports.generateMonthlyReport,
       exports.notifyMorningPunchIn,
       exports.notifyEveningPunchOut,
+      exports.autoCheckoutEmployees,
       exports.sendCelebrationNotifications,
       exports.sendHolidayGreetings,
       exports.sendUpcomingHolidayReminders,
@@ -323,6 +342,7 @@ exports.stopCronJobs = () => {
     exports.generateMonthlyReport,
     exports.notifyMorningPunchIn,
     exports.notifyEveningPunchOut,
+    exports.autoCheckoutEmployees,
     exports.sendCelebrationNotifications,
     exports.sendHolidayGreetings,
     exports.sendUpcomingHolidayReminders,
@@ -338,6 +358,7 @@ exports.getCronStatus = () => {
     { name: 'generateMonthlyReport', task: exports.generateMonthlyReport },
     { name: 'notifyMorningPunchIn', task: exports.notifyMorningPunchIn },
     { name: 'notifyEveningPunchOut', task: exports.notifyEveningPunchOut },
+    { name: 'autoCheckoutEmployees', task: exports.autoCheckoutEmployees },
     { name: 'sendCelebrationNotifications', task: exports.sendCelebrationNotifications },
     { name: 'sendHolidayGreetings', task: exports.sendHolidayGreetings },
     { name: 'sendUpcomingHolidayReminders', task: exports.sendUpcomingHolidayReminders },

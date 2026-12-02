@@ -208,6 +208,16 @@ const attendanceSchema = new mongoose.Schema(
       default: 0,
     },
 
+    missedCheckout: {
+      type: Boolean,
+      default: false,
+    },
+
+    missedCheckoutNotifiedAt: {
+      type: Date,
+      default: null,
+    },
+
     remarks: String,
 
     approvedBy: {

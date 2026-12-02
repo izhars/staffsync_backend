@@ -124,6 +124,9 @@ exports.register = asyncHandler(async (req, res) => {
     spouseDetails, bloodGroup, address, emergencyContact,
     panNumber, pfNumber, uanNumber, documents, profilePicture,
     weekendType,
+    aadhaarNumber, esicNumber, workMode, workLocation,
+    noticePeriodDays, probationPeriodMonths,
+    highestQualification, totalExperienceYears,
   } = req.body;
 
   if (!employeeId || !email || !password || !firstName || !lastName
@@ -223,9 +226,16 @@ exports.register = asyncHandler(async (req, res) => {
     shiftId = shiftDoc._id;
   }
 
+  const probationMonths = typeof probationPeriodMonths === 'number'
+    ? probationPeriodMonths
+    : (probationPeriodMonths !== undefined && probationPeriodMonths !== '' ? Number(probationPeriodMonths) : 6);
+
   const probationStart = dateOfJoining ? new Date(dateOfJoining) : new Date();
   const probationEnd = new Date(probationStart);
-  probationEnd.setMonth(probationEnd.getMonth() + 6);
+  if (probationMonths > 0) {
+    probationEnd.setMonth(probationEnd.getMonth() + probationMonths);
+  }
+  const isProbationCompleted = probationMonths === 0;
 
   const userData = {
     employeeId: employeeId.trim().toUpperCase(),
@@ -262,8 +272,16 @@ exports.register = asyncHandler(async (req, res) => {
     },
     emergencyContact: emergencyContact || {},
     panNumber: panNumber ? panNumber.toUpperCase().trim() : '',
+    aadhaarNumber: aadhaarNumber ? aadhaarNumber.trim() : undefined,
     pfNumber: pfNumber ? pfNumber.trim() : '',
     uanNumber: uanNumber ? uanNumber.trim() : '',
+    esicNumber: esicNumber ? esicNumber.trim() : '',
+    workMode: workMode || 'on-site',
+    workLocation: workLocation ? workLocation.trim() : '',
+    noticePeriodDays: noticePeriodDays !== undefined && noticePeriodDays !== '' ? Number(noticePeriodDays) : 30,
+    probationPeriodMonths: probationMonths,
+    highestQualification: highestQualification ? highestQualification.trim() : '',
+    totalExperienceYears: totalExperienceYears !== undefined && totalExperienceYears !== '' ? Number(totalExperienceYears) : 0,
     documents: documents || [],
     profilePicture: profilePicture || '',
     createdBy: req.user._id,
@@ -271,7 +289,7 @@ exports.register = asyncHandler(async (req, res) => {
     weekendType: weekendType || 'sunday',
     probationStartDate: probationStart,
     probationEndDate: probationEnd,
-    isProbationCompleted: false,
+    isProbationCompleted,
     leaveBalance: { casual: 0, combo: 0 },
     shift: shiftId,
     shiftAssignedAt: shiftId ? new Date() : null,

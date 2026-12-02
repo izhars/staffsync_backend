@@ -292,7 +292,7 @@ exports.faceCheckIn = async (req, res) => {
         const registeredImage = formatImageForGoogleVision(storedImage);
         const comparison = await googleVisionService.compareFaces(registeredImage, formattedImage);
 
-        const VERIFICATION_THRESHOLD = 0.75;
+        const VERIFICATION_THRESHOLD = parseFloat(process.env.FACE_MATCH_THRESHOLD || '0.68');
         const isVerified = comparison.success && comparison.similarity >= VERIFICATION_THRESHOLD;
 
         if (!isVerified) {
@@ -638,7 +638,7 @@ exports.faceCheckOut = async (req, res) => {
         const registeredImage = formatImageForGoogleVision(storedImage);
         const comparison = await googleVisionService.compareFaces(registeredImage, formattedImage);
 
-        const VERIFICATION_THRESHOLD = 0.75;
+        const VERIFICATION_THRESHOLD = parseFloat(process.env.FACE_MATCH_THRESHOLD || '0.68');
         const isVerified = comparison.success && comparison.similarity >= VERIFICATION_THRESHOLD;
 
         if (!isVerified) {
@@ -1116,7 +1116,7 @@ exports.verifyFaceStandalone = async (req, res) => {
         const registeredImage = formatImageForGoogleVision(storedImage);
         const comparison = await googleVisionService.compareFaces(registeredImage, formattedImage);
 
-        const VERIFICATION_THRESHOLD = 0.75;
+        const VERIFICATION_THRESHOLD = parseFloat(process.env.FACE_MATCH_THRESHOLD || '0.68');
         const isVerified = comparison.success && comparison.similarity >= VERIFICATION_THRESHOLD;
 
         // Update verification count if successful

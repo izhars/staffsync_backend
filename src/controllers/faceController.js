@@ -5,7 +5,7 @@ const User = require('../models/User');
 const Department = require('../models/Department');
 const Attendance = require('../models/Attendance');
 const notificationService = require('../firebase/notificationService');
-const { verifyFaceMatch, l2Normalize } = require('../utils/faceMatch');
+const { verifyFaceMatch, l2Normalize, DEFAULT_FACE_THRESHOLD, cosineSimilarity } = require('../utils/faceMatch');
 const { getISTMidnight } = require('../utils/dateUtils');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
@@ -53,6 +53,7 @@ exports.registerFace = async (req, res) => {
   try {
     const {
       embedding,
+      embeddings,
       model = 'mobilefacenet',
       livenessPassed = false,
       referenceImageUrl,
@@ -63,6 +64,19 @@ exports.registerFace = async (req, res) => {
     if (!check.ok) {
       console.warn(`${logPrefix} ❌ ${check.reason}`);
       return res.status(400).json({ success: false, ...check });
+    }
+
+    // Optional multi-sample gallery validation and normalization
+    let normalizedGallery = undefined;
+    if (Array.isArray(embeddings) && embeddings.length > 0) {
+      normalizedGallery = [];
+      for (const sample of embeddings) {
+        const c = validateEmbedding(sample);
+        if (c.ok) {
+          normalizedGallery.push(l2Normalize(sample));
+        }
+      }
+      if (normalizedGallery.length === 0) normalizedGallery = undefined;
     }
 
     if (!livenessPassed) {
@@ -97,6 +111,7 @@ exports.registerFace = async (req, res) => {
       {
         employee: req.user.id,
         embedding: normalized,
+        ...(normalizedGallery ? { embeddings: normalizedGallery } : {}),
         model,
         livenessPassed,
         enrolledAt: new Date(),
@@ -200,17 +215,30 @@ exports.verifyFace = async (req, res) => {
       });
     }
 
-    const result = verifyFaceMatch(embedding, record.embedding, 0.80);
+    const liveNorm = l2Normalize(embedding);
+    let bestSimilarity = cosineSimilarity(liveNorm, l2Normalize(record.embedding));
+    if (Array.isArray(record.embeddings) && record.embeddings.length > 0) {
+      for (const v of record.embeddings) {
+        if (Array.isArray(v) && v.length >= 128) {
+          const sim = cosineSimilarity(liveNorm, l2Normalize(v));
+          if (sim > bestSimilarity) bestSimilarity = sim;
+        }
+      }
+    }
 
-    if (!result.matched) {
+    const threshold = DEFAULT_FACE_THRESHOLD;
+    const similarity = parseFloat(bestSimilarity.toFixed(4));
+    const matched = similarity >= threshold;
+
+    if (!matched) {
       console.warn(`${logPrefix} ❌ FACE_MISMATCH`, {
-        similarity: result.similarity, threshold: result.threshold,
+        similarity, threshold,
       });
       return res.status(401).json({
         success: false, reason: 'FACE_MISMATCH',
         message: 'Face does not match registered profile.',
-        similarity: result.similarity,
-        threshold: result.threshold,
+        similarity,
+        threshold,
       });
     }
 
@@ -271,7 +299,7 @@ exports.deleteOwnFace = async (req, res) => {
  */
 exports.compareEmbeddings = async (req, res) => {
   try {
-    const { embeddingA, embeddingB, threshold = 0.80 } = req.body;
+    const { embeddingA, embeddingB, threshold = DEFAULT_FACE_THRESHOLD } = req.body;
 
     if (
       !Array.isArray(embeddingA) || !Array.isArray(embeddingB) ||
@@ -875,16 +903,28 @@ exports.adminVerifyAgainstEmployee = async (req, res) => {
       });
     }
 
-    const result = verifyFaceMatch(embedding, record.embedding, 0.80);
+    const liveNorm = l2Normalize(embedding);
+    let bestSimilarity = cosineSimilarity(liveNorm, l2Normalize(record.embedding));
+    if (Array.isArray(record.embeddings) && record.embeddings.length > 0) {
+      for (const v of record.embeddings) {
+        if (Array.isArray(v) && v.length >= 128) {
+          const sim = cosineSimilarity(liveNorm, l2Normalize(v));
+          if (sim > bestSimilarity) bestSimilarity = sim;
+        }
+      }
+    }
+
+    const similarity = parseFloat(bestSimilarity.toFixed(4));
+    const threshold = DEFAULT_FACE_THRESHOLD;
+    const matched = similarity >= threshold;
 
     return res.json({
       success: true,
       data: {
         employeeId,
-        matched: result.matched,
-        similarity: result.similarity,
-        distance: result.distance,
-        threshold: result.threshold,
+        matched,
+        similarity,
+        threshold,
       },
     });
   } catch (err) {

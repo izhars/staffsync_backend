@@ -1,35 +1,97 @@
 // middleware/upload.js
 const multer = require('multer');
 const path = require('path');
-const cloudinary = require('cloudinary').v2;
 const AppError = require('../utils/appError');
 const fs = require('fs');
+const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('../config/supabase');
 
-// --------------------
-// Cloudinary Config
-// --------------------
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
-
-
-// --------------------
-// APK Network Storage
-// --------------------
-const APK_FILES_PATH = '\\\\192.168.1.2\\appmedia\\hrms';
-
-const ensureDirectoryExists = (dirPath) => {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
+const detectMimeAndExt = (buffer, options = {}, fallbackResourceType = 'auto') => {
+  if (options.mimeType && options.ext) {
+    return { mimeType: options.mimeType, ext: options.ext };
   }
+  if (options.originalFilename || options.filename) {
+    const ext = path.extname(options.originalFilename || options.filename).toLowerCase();
+    const extMap = {
+      '.pdf': 'application/pdf',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.txt': 'text/plain',
+      '.csv': 'text/csv',
+      '.json': 'application/json',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.xls': 'application/vnd.ms-excel',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.mp4': 'video/mp4',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+    };
+    if (ext && extMap[ext]) {
+      return { mimeType: options.mimeType || extMap[ext], ext };
+    }
+  }
+
+  if (Buffer.isBuffer(buffer) && buffer.length >= 4) {
+    if (buffer.slice(0, 4).toString('utf8') === '%PDF') {
+      return { mimeType: 'application/pdf', ext: '.pdf' };
+    }
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return { mimeType: 'image/png', ext: '.png' };
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      return { mimeType: 'image/jpeg', ext: '.jpg' };
+    }
+    if (buffer.slice(0, 4).toString('utf8') === 'GIF8') {
+      return { mimeType: 'image/gif', ext: '.gif' };
+    }
+    if (buffer.slice(0, 4).toString('utf8') === 'RIFF' && buffer.slice(8, 12).toString('utf8') === 'WEBP') {
+      return { mimeType: 'image/webp', ext: '.webp' };
+    }
+    if (buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04) {
+      return {
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ext: '.docx',
+      };
+    }
+    const textHead = buffer.slice(0, 64).toString('utf8').trimStart();
+    if (textHead.startsWith('<svg')) {
+      return { mimeType: 'image/svg+xml', ext: '.svg' };
+    }
+  }
+
+  if (fallbackResourceType === 'image') {
+    return { mimeType: 'image/jpeg', ext: '.jpg' };
+  }
+  return { mimeType: options.mimeType || 'application/octet-stream', ext: '' };
 };
 
+
+// --------------------
+// APK Storage Path
+// --------------------
+const localApkDir = path.join(process.cwd(), 'uploads', 'apk');
+const defaultNetworkPath = '\\\\192.168.1.2\\appmedia\\hrms';
+
+let APK_FILES_PATH = process.env.APK_FILES_PATH || defaultNetworkPath;
+
 try {
-  ensureDirectoryExists(APK_FILES_PATH);
+  if (!fs.existsSync(APK_FILES_PATH)) {
+    fs.mkdirSync(APK_FILES_PATH, { recursive: true });
+  }
 } catch (err) {
-  console.error('[APK] Network path not accessible:', err.message);
+  console.warn(`[APK] Primary path (${APK_FILES_PATH}) not accessible, falling back to local: ${localApkDir}`);
+  APK_FILES_PATH = localApkDir;
+  try {
+    if (!fs.existsSync(APK_FILES_PATH)) {
+      fs.mkdirSync(APK_FILES_PATH, { recursive: true });
+    }
+  } catch (localErr) {
+    console.error('[APK] Failed to initialize fallback directory:', localErr.message);
+  }
 }
 
 
@@ -86,7 +148,11 @@ const uploadConfigs = {
       'text/csv',
       'application/json',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/vnd.ms-excel'
+      'application/vnd.ms-excel',
+      'text/plain',
+      'text/x-csv',
+      'application/csv',
+      'text/comma-separated-values'
     ],
     maxSize: 15 * 1024 * 1024, // 15MB
     folder: 'bulk_imports',
@@ -160,6 +226,19 @@ const uploadConfigs = {
     ],
     maxSize: 30 * 1024 * 1024, // 30MB
     folder: 'company_policies',
+    resourceType: 'auto',
+  },
+  resume: {
+    extensions: ['.pdf', '.doc', '.docx', '.txt', '.jpg', '.jpeg', '.png'],
+    mimeTypes: [
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'text/plain',
+      'image/jpeg', 'image/jpg', 'image/png',
+    ],
+    maxSize: 10 * 1024 * 1024, // 10MB
+    folder: 'recruitment_resumes',
     resourceType: 'auto',
   },
   apk: {
@@ -250,9 +329,9 @@ const upload = multer({
 // Specialized Upload Functions
 // --------------------
 
-// 1. General upload function with options
-const uploadToCloudinary = async (buffer, uploadType = 'expense', options = {}) => {
-  console.log(`[CLOUDINARY] Uploading file, type: ${uploadType}`);
+// 1. General upload function using Supabase Storage
+const uploadToSupabase = async (buffer, uploadType = 'expense', options = {}) => {
+  console.log(`[SUPABASE STORAGE] Uploading file, type: ${uploadType}`);
   const config = uploadConfigs[uploadType];
 
   if (!config) {
@@ -260,47 +339,53 @@ const uploadToCloudinary = async (buffer, uploadType = 'expense', options = {}) 
   }
 
   if (!Buffer.isBuffer(buffer)) {
-    console.log('[CLOUDINARY] Invalid buffer');
     throw new Error('Invalid file buffer');
   }
 
-  return new Promise((resolve, reject) => {
-    const uploadOptions = {
-      folder: options.folder || config.folder,
-      resource_type: options.resource_type || config.resourceType,
-      ...options
-    };
+  await ensureStorageBucket(SUPABASE_BUCKET);
+  const client = getSupabaseClient();
 
-    // Add transformations for images
-    if ((options.resource_type === 'image' || config.resourceType === 'image') && !options.transformation) {
-      uploadOptions.transformation = [{ quality: 'auto', fetch_format: 'auto' }];
-    }
+  const folder = String(options.folder || config.folder || 'uploads').replace(/^\/+|\/+$/g, '');
+  const { mimeType, ext } = detectMimeAndExt(buffer, options, options.resource_type || config.resourceType);
 
-    cloudinary.uploader.upload_stream(
-      uploadOptions,
-      (error, result) => {
-        if (error) {
-          console.log('[CLOUDINARY] Upload error:', error);
-          return reject(error);
-        }
+  const rawId = options.public_id
+    ? String(options.public_id).replace(/[^a-zA-Z0-9._-]/g, '_')
+    : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-        console.log('[CLOUDINARY] Upload successful:', result.secure_url);
-        console.log('[CLOUDINARY] Stored in folder:', options.folder || config.folder);
+  const fileName = rawId.endsWith(ext) || !ext ? rawId : `${rawId}${ext}`;
+  const storagePath = `${folder}/${fileName}`;
 
-        resolve({
-          url: result.secure_url,
-          publicId: result.public_id,
-          format: result.format,
-          bytes: result.bytes,
-          width: result.width,
-          height: result.height,
-          resourceType: result.resource_type,
-          originalFilename: result.original_filename
-        });
-      }
-    ).end(buffer);
-  });
+  const { error } = await client.storage
+    .from(SUPABASE_BUCKET)
+    .upload(storagePath, buffer, {
+      contentType: mimeType,
+      upsert: true,
+    });
+
+  if (error) {
+    console.error('[SUPABASE STORAGE] Upload error:', error.message);
+    throw new Error(`Storage upload failed: ${error.message}`);
+  }
+
+  const { data: pub } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(storagePath);
+  const publicUrl = pub?.publicUrl;
+
+  console.log('[SUPABASE STORAGE] Upload successful:', publicUrl);
+
+  return {
+    url: publicUrl,
+    publicId: storagePath,
+    format: ext ? ext.replace('.', '') : '',
+    bytes: buffer.length,
+    width: null,
+    height: null,
+    resourceType: mimeType.startsWith('image/') ? 'image' : mimeType.startsWith('video/') ? 'video' : 'raw',
+    originalFilename: options.originalFilename || fileName,
+  };
 };
+
+// Backward-compatible alias used by controllers
+const uploadToCloudinary = uploadToSupabase;
 
 // 2. Specialized Expense Upload
 const uploadExpenseFile = async (buffer, options = {}) => {
@@ -334,52 +419,38 @@ const uploadChatAttachment = async (buffer, fileType = 'auto', options = {}) => 
   });
 };
 
-// 4. Base64 Upload Function
+// 4. Base64 Upload Function (Supabase Storage)
 const uploadBase64ToCloudinary = async (base64String, options = {}) => {
-  // Ensure we have a clean base64 string without data URL prefix
   let cleanBase64 = base64String;
+  let detectedMime = '';
 
-  // Remove data URL prefix if present (e.g., "data:image/png;base64,")
-  if (cleanBase64.includes('base64,')) {
+  const mimeMatch = /^data:([^;]+);base64,/.exec(String(base64String || ''));
+  if (mimeMatch) {
+    detectedMime = mimeMatch[1];
+    cleanBase64 = base64String.split('base64,')[1];
+  } else if (String(cleanBase64).includes('base64,')) {
     cleanBase64 = cleanBase64.split('base64,')[1];
   }
 
-  // Ensure it's a valid base64 string
   if (!cleanBase64 || cleanBase64.trim() === '') {
     throw new Error('Invalid base64 data');
   }
 
-  return new Promise((resolve, reject) => {
-    const resourceType = options.resource_type || 'auto';
-    const mimeType = resourceType === 'image' ? 'image/jpeg' :
-      resourceType === 'video' ? 'video/mp4' :
-        'application/octet-stream';
+  const buffer = Buffer.from(cleanBase64, 'base64');
+  const extFromMime = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'application/pdf': '.pdf',
+  }[detectedMime];
 
-    cloudinary.uploader.upload(
-      `data:${mimeType};base64,${cleanBase64}`,
-      {
-        folder: options.folder || 'uploads',
-        resource_type: resourceType,
-        transformation: resourceType === 'image' ? [{ quality: 'auto', fetch_format: 'auto' }] : [],
-        ...options
-      },
-      (error, result) => {
-        if (error) {
-          console.log('[CLOUDINARY] Base64 upload error:', error);
-          return reject(error);
-        }
-        console.log('[CLOUDINARY] Base64 upload successful:', result.secure_url);
-        resolve({
-          url: result.secure_url,
-          publicId: result.public_id,
-          format: result.format,
-          bytes: result.bytes,
-          width: result.width,
-          height: result.height,
-          resourceType: result.resource_type
-        });
-      }
-    );
+  return uploadToSupabase(buffer, 'expense', {
+    folder: options.folder || 'uploads',
+    mimeType: detectedMime || undefined,
+    ext: extFromMime || undefined,
+    ...options,
   });
 };
 
@@ -515,6 +586,15 @@ const uploadOnboardingDocument = async (buffer, options = {}) => {
   });
 };
 
+// 15. Recruitment Resume Upload
+const uploadResume = async (buffer, options = {}) => {
+  return uploadToCloudinary(buffer, 'resume', {
+    folder: options.folder || 'recruitment_resumes',
+    resource_type: 'auto',
+    ...options,
+  });
+};
+
 
 // APK save: temp file ko final naam do
 const saveApkFile = async (file, versionCode, versionName) => {
@@ -574,51 +654,48 @@ const deleteApkFile = async (filename) => {
 // Helper Functions
 // --------------------
 
-// Delete file from Cloudinary
-const deleteFromCloudinary = async (publicId, options = {}) => {
-  console.log('[CLOUDINARY] Deleting file:', publicId);
-  try {
-    const result = await cloudinary.uploader.destroy(publicId, options);
-    console.log('[CLOUDINARY] Delete result:', result);
-    return result;
-  } catch (error) {
-    console.error('[CLOUDINARY] Delete error:', error);
-    throw error;
+// Delete file from Supabase Storage
+const deleteFromSupabase = async (publicId) => {
+  if (!publicId) return { result: 'skipped' };
+  const client = getSupabaseClient();
+  const cleanPath = String(publicId).replace(/^\/+/, '');
+  const { data, error } = await client.storage.from(SUPABASE_BUCKET).remove([cleanPath]);
+  if (error) {
+    console.warn('[SUPABASE STORAGE] Delete error:', error.message);
+    return { result: 'error', error: error.message };
   }
+  return { result: 'ok', data };
 };
+
+const deleteFromCloudinary = deleteFromSupabase;
 
 // Delete multiple files
-const deleteMultipleFromCloudinary = async (publicIds, options = {}) => {
-  console.log('[CLOUDINARY] Deleting multiple files:', publicIds.length);
-  try {
-    const result = await cloudinary.api.delete_resources(publicIds, options);
-    console.log('[CLOUDINARY] Multiple delete result:', result);
-    return result;
-  } catch (error) {
-    console.error('[CLOUDINARY] Multiple delete error:', error);
+const deleteMultipleFromCloudinary = async (publicIds) => {
+  if (!Array.isArray(publicIds) || !publicIds.length) return { result: 'skipped' };
+  const client = getSupabaseClient();
+  const paths = publicIds.map((p) => String(p).replace(/^\/+/, ''));
+  const { data, error } = await client.storage.from(SUPABASE_BUCKET).remove(paths);
+  if (error) {
+    console.warn('[SUPABASE STORAGE] Multiple delete error:', error.message);
     throw error;
   }
+  return data;
 };
 
-// Get Cloudinary resource info
-const getCloudinaryResourceInfo = async (publicId, options = {}) => {
-  try {
-    const result = await cloudinary.api.resource(publicId, options);
-    return result;
-  } catch (error) {
-    console.error('[CLOUDINARY] Get resource error:', error);
-    throw error;
-  }
+// Get file metadata / public URL
+const getCloudinaryResourceInfo = async (publicId) => {
+  const client = getSupabaseClient();
+  const cleanPath = String(publicId).replace(/^\/+/, '');
+  const { data } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(cleanPath);
+  return { publicId: cleanPath, url: data?.publicUrl || '' };
 };
 
-// Generate image URL with transformations
-const generateImageUrl = (publicId, transformations = []) => {
-  const defaultTransformations = [{ quality: 'auto', fetch_format: 'auto' }];
-  const allTransformations = [...defaultTransformations, ...transformations];
-
-  return cloudinary.url(publicId, {
-    transformation: allTransformations
-  });
+// Generate public URL
+const generateImageUrl = (publicId) => {
+  const client = getSupabaseClient();
+  const cleanPath = String(publicId).replace(/^\/+/, '');
+  const { data } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(cleanPath);
+  return data?.publicUrl || '';
 };
 
 // --------------------
@@ -650,7 +727,7 @@ function createFileFilter(uploadType) {
 
     const allowedMimeTypes = [...config.mimeTypes, 'application/octet-stream'];
 
-    if (allowedMimeTypes.includes(file.mimetype)) {
+    if (allowedMimeTypes.includes(file.mimetype) || (uploadType === 'bulk' && config.extensions.includes(fileExt))) {
       console.log(`[UPLOAD] ${uploadType} file accepted`);
       cb(null, true);
     } else {
@@ -740,6 +817,12 @@ const onboardingUpload = multer({
   limits: { fileSize: uploadConfigs.onboarding.maxSize },
 });
 
+const resumeUpload = multer({
+  storage,
+  fileFilter: createFileFilter('resume'),
+  limits: { fileSize: uploadConfigs.resume.maxSize },
+});
+
 // --------------------
 // Export
 // --------------------
@@ -756,6 +839,7 @@ module.exports = {
   singleUpload,
   multipleUpload,
   uploadToCloudinary,
+  uploadToSupabase,
   uploadExpenseFile,
   uploadChatAttachment,
   uploadBase64ToCloudinary,
@@ -767,16 +851,19 @@ module.exports = {
   uploadMessageAttachment,
   uploadMultipleFiles,
   deleteFromCloudinary,
+  deleteFromSupabase,
   deleteMultipleFromCloudinary,
   getCloudinaryResourceInfo,
   generateImageUrl,
   uploadConfigs,
-  cloudinary,
+  cloudinary: require('../config/cloudinary'),
   holidayUpload,
   uploadHolidayImage,
   uploadHolidayThumbnail,
   onboardingUpload,
   uploadOnboardingDocument,
+  resumeUpload,
+  uploadResume,
   apkUpload,
   saveApkFile,
   getLatestApkInfo,

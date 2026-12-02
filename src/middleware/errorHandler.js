@@ -1,5 +1,6 @@
 // middleware/errorHandler.js
 const AppError = require('../utils/appError');
+const { recordServerError } = require('../services/devDiagnosticsService');
 
 // ─────────────────────────────────────────────
 // Mongoose: Invalid ObjectId
@@ -96,6 +97,14 @@ const errorHandler = (err, req, res, next) => {
   }
 
   const statusCode = error.statusCode || 500;
+
+  // Record error in developer diagnostics ring buffer
+  recordServerError({
+    err,
+    req,
+    statusCode,
+    message: error.message,
+  });
 
   // ── Operational errors ──────────────────────
   const isOperational = error.isOperational === true;

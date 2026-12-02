@@ -1,4 +1,7 @@
 // src/app.js
+if ((process.env.DB_PROVIDER || 'mongodb').toLowerCase() === 'supabase') {
+  require('./lib/supabaseDb').patchMongooseForSupabase();
+}
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
@@ -79,9 +82,10 @@ function createApp() {
     });
   });
 
-  // Deep system health check (MongoDB, Redis, Memory, Uptime)
+  // Deep system health check (Database, Redis, Memory, Uptime)
   app.get('/api/health', (req, res) => {
-    const isMongoConnected = mongoose.connection.readyState === 1;
+    const isSupabase = (process.env.DB_PROVIDER || 'mongodb').toLowerCase() === 'supabase';
+    const isMongoConnected = isSupabase || mongoose.connection.readyState === 1;
     const redisAvailable = isRedisAvailable();
     const memory = process.memoryUsage();
 
@@ -94,7 +98,7 @@ function createApp() {
       services: {
         database: {
           status: isMongoConnected ? 'up' : 'down',
-          provider: 'MongoDB',
+          provider: isSupabase ? 'Supabase PostgreSQL' : 'MongoDB',
         },
         cacheAndQueues: {
           status: redisAvailable ? 'up' : 'in-memory-fallback',

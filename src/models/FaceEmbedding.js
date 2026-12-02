@@ -14,7 +14,7 @@ const faceEmbeddingSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
-    // 128-D vector from FaceNet / MobileFaceNet
+    // 128-D, 192-D, or 512-D vector from FaceNet / MobileFaceNet / ArcFace
     embedding: {
       type: [Number],
       required: true,
@@ -22,6 +22,11 @@ const faceEmbeddingSchema = new mongoose.Schema(
         validator: (v) => v.length === 128 || v.length === 192 || v.length === 512,
         message: 'Embedding must be 128, 192, or 512 dimensions',
       },
+    },
+    // Multi-sample gallery (stores clean enrollment samples for multi-angle template matching)
+    embeddings: {
+      type: [[Number]],
+      default: undefined,
     },
     model: {
       type: String,

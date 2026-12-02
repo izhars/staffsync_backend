@@ -19,8 +19,8 @@ const {
   PRIVILEGED_ROLES,
 } = require('../utils/punchVerification');
 const FaceEmbedding = require('../models/FaceEmbedding');
-const { verifyEmployeeFace } = require('../utils/faceMatch');
-const FACE_MATCH_THRESHOLD = 0.75;
+const { verifyEmployeeFace, DEFAULT_FACE_THRESHOLD } = require('../utils/faceMatch');
+const FACE_MATCH_THRESHOLD = DEFAULT_FACE_THRESHOLD;
 const ExcelJS = require('exceljs');
 const {
   TIMEZONE,
@@ -258,7 +258,7 @@ exports.checkIn = async (req, res) => {
         if (usedCount >= quota) {
           return res.status(400).json({
             success: false,
-            message: `You have exhausted your restricted holiday quota for ${currentYear} (${usedCount}/${quota} used)`,
+            message: `You have exhausted your restricted holiday quota for ${currentYear} (${usedCount}/${quota} used). An employee can take only ${quota} restricted holidays per year (no carry-forward).`,
           });
         }
 
@@ -775,26 +775,55 @@ exports.checkOut = async (req, res) => {
   }
 };
 
-// @desc    Mark missed checkouts
-// @access  Internal (e.g., cron job)
+// @desc    Mark missed checkouts & notify employees to raise regularization
+// @access  Internal (cron job / manual trigger)
 exports.markMissedCheckouts = async () => {
+  const { notifyMissedCheckout } = require('../utils/attendanceNotifications');
   const today = getISTMidnight();
-  const endOfDay = new Date(today);
-  endOfDay.setHours(23, 59, 59, 999);
+  const formattedDate = moment(today).tz(TIMEZONE).format('DD MMM YYYY');
 
-  const forgotCheckouts = await Attendance.find({
-    date: today,
-    checkIn: { $exists: true },
-    checkOut: { $exists: false },
-  });
+  const todayRows = await Attendance.find({ date: today });
+  const forgotCheckouts = todayRows.filter(
+    (att) => att.checkIn?.time && !att.checkOut?.time
+  );
+
+  let flaggedCount = 0;
+  let notifiedCount = 0;
 
   for (const attendance of forgotCheckouts) {
-    const workHours = ((endOfDay - attendance.checkIn.time) / (1000 * 60 * 60)).toFixed(2);
-    attendance.checkOut = { time: endOfDay };
-    attendance.workHours = parseFloat(workHours);
-    attendance.missedCheckout = true;
-    await attendance.save();
+    let changed = false;
+    if (!attendance.missedCheckout) {
+      attendance.missedCheckout = true;
+      if (!attendance.remarks) {
+        attendance.remarks = 'Missed punch-out — regularization required';
+      }
+      changed = true;
+      flaggedCount++;
+    }
+
+    if (!attendance.missedCheckoutNotifiedAt) {
+      attendance.missedCheckoutNotifiedAt = new Date();
+      changed = true;
+      try {
+        const empId = attendance.employee?._id || attendance.employee;
+        if (empId) {
+          await notifyMissedCheckout(empId, {
+            date: formattedDate,
+            checkInTime: attendance.checkIn.time,
+          });
+          notifiedCount++;
+        }
+      } catch (err) {
+        console.warn('Missed checkout notification failed:', err.message);
+      }
+    }
+
+    if (changed) {
+      await attendance.save();
+    }
   }
+
+  return { success: true, totalChecked: todayRows.length, flaggedCount, notifiedCount };
 };
 
 // Helper (put near top of file, after imports)
@@ -4186,10 +4215,10 @@ exports.exportEmployeeAttendanceExcel = async (req, res) => {
 exports.requestRegularization = async (req, res) => {
   try {
     const { date, requestedCheckIn, requestedCheckOut, reason } = req.body;
-    if (!date || !requestedCheckIn || !reason) {
+    if (!date || !reason || (!requestedCheckIn && !requestedCheckOut)) {
       return res.status(400).json({
         success: false,
-        message: 'Date, requested check-in time, and reason are required',
+        message: 'Date, reason, and at least one punch time (check-in or check-out) are required',
       });
     }
 
@@ -4217,23 +4246,39 @@ exports.requestRegularization = async (req, res) => {
       });
     }
 
-    // Parse checkIn and checkOut
-    let checkInDate = new Date(requestedCheckIn);
-    if (isNaN(checkInDate.getTime())) {
-      const match = requestedCheckIn.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
-      if (match) {
-        let hrs = parseInt(match[1], 10);
-        const mins = parseInt(match[2], 10);
-        const ampm = match[3] ? match[3].toUpperCase() : null;
-        if (ampm === 'PM' && hrs < 12) hrs += 12;
-        if (ampm === 'AM' && hrs === 12) hrs = 0;
-        checkInDate = regDate.clone().hour(hrs).minute(mins).second(0).toDate();
-      } else {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid check-in time format',
-        });
+    // Look up existing day attendance (helpful when employee only forgot punch-out)
+    const dayAttendance = await Attendance.findOne({
+      employee: req.user.id,
+      date: { $gte: regDate.toDate(), $lte: regDate.clone().endOf('day').toDate() },
+    });
+
+    // Parse checkIn (fall back to existing day check-in time if omitted for missed punch-out)
+    let checkInDate = null;
+    if (requestedCheckIn) {
+      checkInDate = new Date(requestedCheckIn);
+      if (isNaN(checkInDate.getTime())) {
+        const match = requestedCheckIn.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+        if (match) {
+          let hrs = parseInt(match[1], 10);
+          const mins = parseInt(match[2], 10);
+          const ampm = match[3] ? match[3].toUpperCase() : null;
+          if (ampm === 'PM' && hrs < 12) hrs += 12;
+          if (ampm === 'AM' && hrs === 12) hrs = 0;
+          checkInDate = regDate.clone().hour(hrs).minute(mins).second(0).toDate();
+        } else {
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid check-in time format',
+          });
+        }
       }
+    } else if (dayAttendance?.checkIn?.time) {
+      checkInDate = new Date(dayAttendance.checkIn.time);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Requested check-in time is required when no existing check-in record exists',
+      });
     }
 
     let checkOutDate = null;
@@ -4409,6 +4454,7 @@ exports.reviewRegularization = async (req, res) => {
 
       if (!attendance) {
         attendance = new Attendance({
+          organization: regularization.organization || getTenantId(req),
           employee: regularization.employee._id,
           date: startOfDay,
         });
@@ -4423,13 +4469,22 @@ exports.reviewRegularization = async (req, res) => {
         );
       }
 
-      attendance.checkIn = {
-        time: regularization.requestedCheckIn,
-        punchedFrom: 'desktop',
-        verificationMethod: 'MANUAL',
-        isGpsBypassed: true,
-        bypassReason: `Regularized: ${regularization.reason}`,
-      };
+      const existingCheckInTime = attendance.checkIn?.time
+        ? new Date(attendance.checkIn.time).getTime()
+        : null;
+      const reqCheckInTime = regularization.requestedCheckIn
+        ? new Date(regularization.requestedCheckIn).getTime()
+        : null;
+
+      if (!existingCheckInTime || existingCheckInTime !== reqCheckInTime) {
+        attendance.checkIn = {
+          time: regularization.requestedCheckIn,
+          punchedFrom: 'desktop',
+          verificationMethod: 'MANUAL',
+          isGpsBypassed: true,
+          bypassReason: `Regularized: ${regularization.reason}`,
+        };
+      }
 
       if (regularization.requestedCheckOut) {
         attendance.checkOut = {
@@ -4443,6 +4498,7 @@ exports.reviewRegularization = async (req, res) => {
 
       attendance.workHours = workHours;
       attendance.status = workHours >= 4.0 ? (workHours >= 7.0 ? 'present' : 'half-day') : 'present';
+      attendance.missedCheckout = false;
       attendance.isLate = false;
       attendance.lateBy = 0;
       attendance.isShortAttendance = false;

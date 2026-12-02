@@ -9,7 +9,11 @@ const admin = require('../src/firebase/firebase');
 async function initializeServices(app, server) {
   // 1. Database (fatal if fails)
   await connectDB();
-  console.log('✅ MongoDB connected');
+  console.log(
+    (process.env.DB_PROVIDER || 'mongodb').toLowerCase() === 'supabase'
+      ? '✅ Supabase connected'
+      : '✅ MongoDB connected'
+  );
 
   // 1b. Presence is process-local: socket state died with the previous
   //     process, so any user still flagged online is stale and would wrongly

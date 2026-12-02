@@ -16,6 +16,8 @@ const removeTempFile = (file) => {
 };
 
 const absoluteUrl = (req, relativePath) => {
+  if (!relativePath) return '';
+  if (/^https?:\/\//i.test(relativePath)) return relativePath;
   const base = (process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   return `${base}${relativePath}`;
 };
@@ -27,12 +29,27 @@ const withAbsoluteUrl = (req, doc) => {
 };
 
 const sendApkFile = (res, next, fileName, downloadName) => {
-  const filePath = path.join(APK_FILES_PATH, path.basename(fileName)); // prevent path traversal
-  if (!fs.existsSync(filePath)) {
+  const baseName = path.basename(fileName);
+  const candidatePaths = [
+    path.join(APK_FILES_PATH, baseName),
+    path.join(process.cwd(), 'uploads', 'apk', baseName),
+    path.join(__dirname, '..', '..', 'uploads', 'apk', baseName),
+    path.join(__dirname, '..', 'public', 'apk', baseName),
+  ];
+
+  let filePath = candidatePaths.find((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch (_) {
+      return false;
+    }
+  });
+
+  if (!filePath) {
     return next(new AppError('APK file not found on server', 404));
   }
   res.setHeader('Content-Type', APK_MIME);
-  return res.download(filePath, downloadName || path.basename(fileName), (err) => {
+  return res.download(filePath, downloadName || baseName, (err) => {
     if (err && !res.headersSent) next(err);
   });
 };
@@ -153,6 +170,9 @@ exports.downloadLatest = async (req, res, next) => {
     if (!latest) {
       return next(new AppError('No published version available', 404));
     }
+    if (latest.apkUrl && /^https?:\/\//i.test(latest.apkUrl)) {
+      return res.redirect(latest.apkUrl);
+    }
     sendApkFile(res, next, latest.fileName, `staffsync-v${latest.versionName}.apk`);
   } catch (err) {
     next(err);
@@ -165,6 +185,10 @@ exports.serveApkFile = async (req, res, next) => {
     const fileName = path.basename(req.params.filename);
     const apk = await ApkVersion.findOne({ fileName });
     if (!apk) return next(new AppError('APK not found', 404));
+
+    if (apk.apkUrl && /^https?:\/\//i.test(apk.apkUrl)) {
+      return res.redirect(apk.apkUrl);
+    }
 
     sendApkFile(res, next, apk.fileName, `staffsync-v${apk.versionName}.apk`);
   } catch (err) {
@@ -203,6 +227,29 @@ exports.deleteVersion = async (req, res, next) => {
 
     await apk.deleteOne();
     res.status(200).json({ success: true, message: 'APK version deleted' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// PATCH /api/apk/:id/url
+exports.updateApkUrl = async (req, res, next) => {
+  try {
+    const { apkUrl } = req.body;
+    if (!apkUrl) {
+      return next(new AppError('apkUrl is required', 400));
+    }
+    const apk = await ApkVersion.findById(req.params.id);
+    if (!apk) return next(new AppError('APK version not found', 404));
+
+    apk.apkUrl = apkUrl.trim();
+    await apk.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'APK URL updated successfully',
+      data: withAbsoluteUrl(req, apk),
+    });
   } catch (err) {
     next(err);
   }

@@ -1,5 +1,9 @@
 require('dotenv').config();
 
+if ((process.env.DB_PROVIDER || 'mongodb').toLowerCase() === 'supabase') {
+  require('./lib/supabaseDb').patchMongooseForSupabase();
+}
+
 const http = require('http');
 const createApp = require('./app');
 const { initializeServices } = require('./startup');

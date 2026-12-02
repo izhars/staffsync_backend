@@ -15,6 +15,7 @@ router.use(hrAndAbove); // NOTE: comments say SUPER_ADMIN only; swap for your su
 
 router.post('/upload', apkUpload.single('apk'), ctrl.uploadApk);
 router.patch('/publish/:id', ctrl.publishApk);
+router.patch('/:id/url', ctrl.updateApkUrl);
 router.get('/', ctrl.listVersions);
 router.delete('/:id', ctrl.deleteVersion);
 

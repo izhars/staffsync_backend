@@ -87,7 +87,10 @@ const validateAndComputeLeaveDays = async ({
 const validateRestrictedHolidays = async ({
   userId, userRole, restrictedDatesInLeave, restrictedHolidays, year,
 }) => {
-  for (const rhDateStr of restrictedDatesInLeave) {
+  const currentUsedCount = await RestrictedHolidayUsage.countDocuments({ employee: userId, year });
+
+  for (let i = 0; i < restrictedDatesInLeave.length; i++) {
+    const rhDateStr = restrictedDatesInLeave[i];
     const rh = restrictedHolidays.find((h) => toISTKey(h.date) === rhDateStr);
     if (!rh) continue;
 
@@ -103,10 +106,10 @@ const validateRestrictedHolidays = async ({
     }
 
     const quota = rh.maxAllowed && rh.maxAllowed > 0 ? rh.maxAllowed : RESTRICTED_HOLIDAY_DEFAULT_QUOTA;
-    const usedCount = await RestrictedHolidayUsage.countDocuments({ employee: userId, year });
-    if (usedCount >= quota) {
+    const prospectiveUsage = currentUsedCount + (i + 1);
+    if (prospectiveUsage > quota) {
       throw new LeaveValidationError(
-        `You have exhausted your restricted holiday quota for ${year} (${usedCount}/${quota} used). Cannot apply leave on ${rh.name}.`
+        `You have exhausted your restricted holiday quota for ${year} (${currentUsedCount}/${quota} used). An employee can take only ${quota} restricted holidays per year (no carry-forward). Cannot apply leave on ${rh.name}.`
       );
     }
   }

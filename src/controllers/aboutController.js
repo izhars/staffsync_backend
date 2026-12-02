@@ -1,7 +1,7 @@
 // controllers/aboutController.js
 const About = require('../models/About');
 const TeamMember = require('../models/TeamMember');
-const cloudinary = require('cloudinary').v2;
+const cloudinary = require('../config/cloudinary');
 const fs = require('fs').promises; // To delete temp files
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
