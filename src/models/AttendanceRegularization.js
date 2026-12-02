@@ -27,6 +27,18 @@ const attendanceRegularizationSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    originalCheckIn: {
+      type: Date,
+      default: null,
+    },
+    originalCheckOut: {
+      type: Date,
+      default: null,
+    },
+    requestedFields: {
+      checkIn: { type: Boolean, default: false },
+      checkOut: { type: Boolean, default: false },
+    },
     reason: {
       type: String,
       required: true,

@@ -35,7 +35,7 @@ const punchSubSchema = new mongoose.Schema(
     // ── Audit fields ───────────────────────────────────────────
     punchedFrom: {
       type: String,
-      enum: ['mobile', 'desktop'],
+      enum: ['mobile', 'desktop', 'regularization'],
       default: 'mobile',
     },
 
@@ -49,6 +49,7 @@ const punchSubSchema = new mongoose.Schema(
         'FACE_GPS',
         'FACE_ONLY',
         'MANUAL',
+        'REGULARIZED',
       ],
       default: 'GPS',
     },
@@ -86,6 +87,16 @@ const punchSubSchema = new mongoose.Schema(
     faceLivenessPassed: {
       type: Boolean,
       default: false,
+    },
+
+    isFallbackPunch: {
+      type: Boolean,
+      default: false,
+    },
+
+    fallbackReason: {
+      type: String,
+      default: null,
     },
   },
   { _id: false }
@@ -223,6 +234,27 @@ const attendanceSchema = new mongoose.Schema(
     approvedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
+    },
+
+    regularization: {
+      isRegularized: { type: Boolean, default: false },
+      regularizationId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'AttendanceRegularization',
+        default: null,
+      },
+      reason: { type: String, default: null },
+      approvedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null,
+      },
+      approvedAt: { type: Date, default: null },
+      reviewRemarks: { type: String, default: null },
+      originalCheckIn: { type: Date, default: null },
+      originalCheckOut: { type: Date, default: null },
+      correctedCheckIn: { type: Date, default: null },
+      correctedCheckOut: { type: Date, default: null },
     },
   },
   {

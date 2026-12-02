@@ -47,16 +47,69 @@ const {
   evaluateCheckOut,
 } = require('../utils/shiftUtils');
 
+// Shared policy gate for mobile face verification + Option 1 (failed-face GPS fallback)
+// + Option 2 (HR temporary face bypass). Location / geo-fence checks remain enforced.
+function resolveFacePunchPolicy({ user, verification, hasCoords, faceFallback, fallbackReason }) {
+  const needsMobileFace =
+    verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
+
+  if (!needsMobileFace) {
+    return { ok: true, requiresFace: false, isFallbackPunch: false, fallbackReason: null, fallbackSource: null };
+  }
+
+  const hasActiveHrBypass = Boolean(
+    user.faceBypassUntil && new Date(user.faceBypassUntil) > new Date()
+  );
+  if (hasActiveHrBypass) {
+    return {
+      ok: true,
+      requiresFace: false,
+      isFallbackPunch: true,
+      fallbackReason: user.faceBypassReason || 'HR temporary face bypass',
+      fallbackSource: 'hr_bypass',
+    };
+  }
+
+  if (faceFallback === true || faceFallback === 'true') {
+    if (!hasCoords) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'NO_LOCATION',
+        message: 'GPS location coordinates are required for location-only fallback punch',
+      };
+    }
+    const cleanReason = typeof fallbackReason === 'string' ? fallbackReason.trim() : '';
+    if (cleanReason.length < 3) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'FALLBACK_REASON_REQUIRED',
+        message: 'Please provide a brief reason (min 3 characters) for location-only fallback punch',
+      };
+    }
+    return {
+      ok: true,
+      requiresFace: false,
+      isFallbackPunch: true,
+      fallbackReason: cleanReason,
+      fallbackSource: 'failed_face_fallback',
+    };
+  }
+
+  return { ok: true, requiresFace: true, isFallbackPunch: false, fallbackReason: null, fallbackSource: null };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // CHECK-IN
 // ─────────────────────────────────────────────────────────────────────────────
 exports.checkIn = async (req, res) => {
   try {
-    const { latitude, longitude, address, deviceInfo, faceEmbedding } = req.body;
+    const { latitude, longitude, address, deviceInfo, faceEmbedding, faceFallback, fallbackReason } = req.body;
 
     // ── 0. Fetch user with shift & organization in ONE query ────────────────
     const user = await User.findById(req.user.id)
-      .select('weekendType department role organization shift')
+      .select('weekendType department role organization shift faceBypassUntil faceBypassReason')
       .populate('shift')
       .lean();
     if (!user) {
@@ -100,8 +153,21 @@ exports.checkIn = async (req, res) => {
       });
     }
 
-    const requiresFace =
-      verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
+    const facePolicy = resolveFacePunchPolicy({
+      user,
+      verification,
+      hasCoords,
+      faceFallback,
+      fallbackReason,
+    });
+    if (!facePolicy.ok) {
+      return res.status(facePolicy.status).json({
+        success: false,
+        reason: facePolicy.reason,
+        message: facePolicy.message,
+      });
+    }
+    const requiresFace = facePolicy.requiresFace;
 
     // ── 1b. Parallel pre-fetch for all independent database queries ───
     const tenantFilter = getTenantFilter(req);
@@ -347,7 +413,9 @@ exports.checkIn = async (req, res) => {
       punchedFrom: verification.punchedFrom,
       verificationMethod: requiresFace
         ? (hasCoords ? 'FACE_GPS' : 'FACE_ONLY')
-        : verification.method,
+        : facePolicy.isFallbackPunch
+          ? 'GPS'
+          : verification.method,
       isGpsBypassed: verification.bypass,
       bypassReason: verification.reason,
       clientIp: verification.clientIp,
@@ -356,6 +424,8 @@ exports.checkIn = async (req, res) => {
       faceThreshold: faceResult?.threshold ?? null,
       faceModel: faceResult?.model ?? null,
       faceLivenessPassed: requiresFace,
+      isFallbackPunch: facePolicy.isFallbackPunch,
+      fallbackReason: facePolicy.fallbackReason,
     };
 
     const status = isHalfDay ? 'half-day' : 'present';
@@ -459,13 +529,22 @@ exports.checkIn = async (req, res) => {
         timing: `${snap.startTime} - ${snap.endTime}`,
       },
       verification: {
-        method: verification.method,
+        method: requiresFace
+          ? (hasCoords ? 'FACE_GPS' : 'FACE_ONLY')
+          : facePolicy.isFallbackPunch
+            ? 'GPS'
+            : verification.method,
         bypassed: verification.bypass,
         punchedFrom: verification.punchedFrom,
       },
       face: requiresFace
         ? { verified: true, similarity: faceResult.similarity, threshold: faceResult.threshold }
-        : { verified: false },
+        : {
+            verified: false,
+            fallbackUsed: facePolicy.isFallbackPunch,
+            fallbackSource: facePolicy.fallbackSource,
+            fallbackReason: facePolicy.fallbackReason,
+          },
       ...responseExtras,
       attendance: {
         ...attendance.toObject(),
@@ -482,11 +561,11 @@ exports.checkIn = async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 exports.checkOut = async (req, res) => {
   try {
-    const { latitude, longitude, address, deviceInfo, faceEmbedding } = req.body;
+    const { latitude, longitude, address, deviceInfo, faceEmbedding, faceFallback, fallbackReason } = req.body;
 
     // ── 0. Fetch user with department, role, organization, shift in ONE query ─
     const user = await User.findById(req.user.id)
-      .select('department role organization shift')
+      .select('department role organization shift faceBypassUntil faceBypassReason')
       .populate('shift')
       .lean();
     if (!user) {
@@ -516,8 +595,21 @@ exports.checkOut = async (req, res) => {
       });
     }
 
-    const requiresFace =
-      verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
+    const facePolicy = resolveFacePunchPolicy({
+      user,
+      verification,
+      hasCoords,
+      faceFallback,
+      fallbackReason,
+    });
+    if (!facePolicy.ok) {
+      return res.status(facePolicy.status).json({
+        success: false,
+        reason: facePolicy.reason,
+        message: facePolicy.message,
+      });
+    }
+    const requiresFace = facePolicy.requiresFace;
 
     // ── 1b. Dates & Parallel Pre-fetch ────────────────────────────────
     const nowIST = moment(getISTDate()).tz(TZ);
@@ -675,7 +767,9 @@ exports.checkOut = async (req, res) => {
       punchedFrom: verification.punchedFrom,
       verificationMethod: requiresFace
         ? (hasCoords ? 'FACE_GPS' : 'FACE_ONLY')
-        : verification.method,
+        : facePolicy.isFallbackPunch
+          ? 'GPS'
+          : verification.method,
       isGpsBypassed: verification.bypass,
       bypassReason: verification.reason,
       clientIp: verification.clientIp,
@@ -684,6 +778,8 @@ exports.checkOut = async (req, res) => {
       faceThreshold: faceResult?.threshold ?? null,
       faceModel: faceResult?.model ?? null,
       faceLivenessPassed: requiresFace,
+      isFallbackPunch: facePolicy.isFallbackPunch,
+      fallbackReason: facePolicy.fallbackReason,
     };
 
     const workHours = parseFloat(
@@ -751,13 +847,22 @@ exports.checkOut = async (req, res) => {
         timing: `${snap.startTime} - ${snap.endTime}`,
       },
       verification: {
-        method: verification.method,
+        method: requiresFace
+          ? (hasCoords ? 'FACE_GPS' : 'FACE_ONLY')
+          : facePolicy.isFallbackPunch
+            ? 'GPS'
+            : verification.method,
         bypassed: verification.bypass,
         punchedFrom: verification.punchedFrom,
       },
       face: requiresFace
         ? { verified: true, similarity: faceResult.similarity, threshold: faceResult.threshold }
-        : { verified: false },
+        : {
+            verified: false,
+            fallbackUsed: facePolicy.isFallbackPunch,
+            fallbackSource: facePolicy.fallbackSource,
+            fallbackReason: facePolicy.fallbackReason,
+          },
       location: {
         matchedLocation: geoCheck.matchedLocation,
         distance: geoCheck.matchedLocation?.distance,
@@ -4303,12 +4408,27 @@ exports.requestRegularization = async (req, res) => {
       }
     }
 
+    const origCheckIn = dayAttendance?.checkIn?.time ? new Date(dayAttendance.checkIn.time) : null;
+    const origCheckOut = dayAttendance?.checkOut?.time ? new Date(dayAttendance.checkOut.time) : null;
+    const checkInChanged =
+      !origCheckIn || Math.abs(origCheckIn.getTime() - checkInDate.getTime()) > 60 * 1000;
+    const checkOutChanged =
+      Boolean(checkOutDate) &&
+      (!origCheckOut || Math.abs(origCheckOut.getTime() - checkOutDate.getTime()) > 60 * 1000);
+
     const regularization = await AttendanceRegularization.create({
       organization: getTenantId(req),
       employee: req.user.id,
       date: regDate.toDate(),
       requestedCheckIn: checkInDate,
       requestedCheckOut: checkOutDate,
+      originalCheckIn: origCheckIn,
+      originalCheckOut: origCheckOut,
+      requestedFields: {
+        checkIn: checkInChanged,
+        checkOut: checkOutChanged,
+      },
+      attendance: dayAttendance?._id || null,
       reason: reason.trim(),
       status: 'pending',
     });
@@ -4460,40 +4580,66 @@ exports.reviewRegularization = async (req, res) => {
         });
       }
 
-      // Compute work hours
-      let workHours = 8.0;
-      if (regularization.requestedCheckIn && regularization.requestedCheckOut) {
-        workHours = computeWorkHours(
-          regularization.requestedCheckIn,
-          regularization.requestedCheckOut
-        );
-      }
+      const prevCheckInTime = attendance.checkIn?.time
+        ? new Date(attendance.checkIn.time)
+        : regularization.originalCheckIn || null;
+      const prevCheckOutTime = attendance.checkOut?.time
+        ? new Date(attendance.checkOut.time)
+        : regularization.originalCheckOut || null;
 
-      const existingCheckInTime = attendance.checkIn?.time
+      const existingCheckInMs = attendance.checkIn?.time
         ? new Date(attendance.checkIn.time).getTime()
         : null;
-      const reqCheckInTime = regularization.requestedCheckIn
+      const reqCheckInMs = regularization.requestedCheckIn
         ? new Date(regularization.requestedCheckIn).getTime()
         : null;
 
-      if (!existingCheckInTime || existingCheckInTime !== reqCheckInTime) {
+      // Preserve authentic existing check-in (e.g. mobile Face+GPS) unless check-in
+      // was missing or materially changed (> 60s difference).
+      const checkInUnchanged =
+        Boolean(existingCheckInMs && reqCheckInMs) &&
+        Math.abs(existingCheckInMs - reqCheckInMs) <= 60 * 1000;
+
+      if (!existingCheckInMs || (reqCheckInMs && !checkInUnchanged)) {
+        const prevCi = attendance.checkIn?.toObject?.() || attendance.checkIn || {};
         attendance.checkIn = {
+          ...prevCi,
           time: regularization.requestedCheckIn,
-          punchedFrom: 'desktop',
-          verificationMethod: 'MANUAL',
-          isGpsBypassed: true,
-          bypassReason: `Regularized: ${regularization.reason}`,
+          punchedFrom: prevCi.punchedFrom || 'regularization',
+          verificationMethod: 'REGULARIZED',
+          isGpsBypassed: false,
+          bypassReason: null,
         };
       }
 
-      if (regularization.requestedCheckOut) {
+      const existingCheckOutMs = attendance.checkOut?.time
+        ? new Date(attendance.checkOut.time).getTime()
+        : null;
+      const reqCheckOutMs = regularization.requestedCheckOut
+        ? new Date(regularization.requestedCheckOut).getTime()
+        : null;
+      const checkOutUnchanged =
+        Boolean(existingCheckOutMs && reqCheckOutMs) &&
+        Math.abs(existingCheckOutMs - reqCheckOutMs) <= 60 * 1000;
+
+      if (reqCheckOutMs && (!existingCheckOutMs || !checkOutUnchanged)) {
+        const prevCo = attendance.checkOut?.toObject?.() || attendance.checkOut || {};
         attendance.checkOut = {
+          ...prevCo,
           time: regularization.requestedCheckOut,
-          punchedFrom: 'desktop',
-          verificationMethod: 'MANUAL',
-          isGpsBypassed: true,
-          bypassReason: `Regularized: ${regularization.reason}`,
+          punchedFrom: prevCo.punchedFrom || attendance.checkIn?.punchedFrom || 'regularization',
+          verificationMethod: 'REGULARIZED',
+          isGpsBypassed: false,
+          bypassReason: null,
         };
+      }
+
+      // Compute work hours against the preserved/corrected timestamps
+      const finalCheckIn = attendance.checkIn?.time || regularization.requestedCheckIn;
+      const finalCheckOut = attendance.checkOut?.time || regularization.requestedCheckOut;
+      let workHours = 8.0;
+      if (finalCheckIn && finalCheckOut) {
+        workHours = computeWorkHours(finalCheckIn, finalCheckOut);
       }
 
       attendance.workHours = workHours;
@@ -4504,6 +4650,18 @@ exports.reviewRegularization = async (req, res) => {
       attendance.isShortAttendance = false;
       attendance.remarks = `Regularized by ${req.user.firstName || 'Manager'}: ${regularization.reason}`;
       attendance.approvedBy = req.user.id;
+      attendance.regularization = {
+        isRegularized: true,
+        regularizationId: regularization._id,
+        reason: regularization.reason,
+        approvedBy: req.user.id,
+        approvedAt: regularization.reviewedAt,
+        reviewRemarks: regularization.reviewRemarks || null,
+        originalCheckIn: prevCheckInTime,
+        originalCheckOut: prevCheckOutTime,
+        correctedCheckIn: finalCheckIn ? new Date(finalCheckIn) : null,
+        correctedCheckOut: finalCheckOut ? new Date(finalCheckOut) : null,
+      };
 
       await attendance.save();
       regularization.attendance = attendance._id;

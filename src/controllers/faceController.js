@@ -151,12 +151,18 @@ exports.registerFace = async (req, res) => {
 exports.getFaceStatus = async (req, res) => {
   const logPrefix = `[getFaceStatus][user=${req.user?.id}]`;
   try {
-    const record = await FaceEmbedding.findOne({
-      employee: req.user.id,
-    }).select('model enrolledAt enrolledFrom livenessPassed isActive updatedAt');
+    const [record, callerUser] = await Promise.all([
+      FaceEmbedding.findOne({
+        employee: req.user.id,
+      }).select('model enrolledAt enrolledFrom livenessPassed isActive updatedAt'),
+      User.findById(req.user.id).select('faceBypassUntil faceBypassReason').lean(),
+    ]);
 
     const isEnrolledAndActive = !!(record && record.isActive);
     const hasRecord = !!record;
+    const faceBypassActive = Boolean(
+      callerUser?.faceBypassUntil && new Date(callerUser.faceBypassUntil) > new Date()
+    );
 
     return res.json({
       success: true,
@@ -165,6 +171,9 @@ exports.getFaceStatus = async (req, res) => {
       isActive: isEnrolledAndActive,
       status: !record ? 'not_enrolled' : (record.isActive ? 'active' : 'inactive'),
       canEnroll: !record || !record.isActive,
+      faceBypassActive,
+      faceBypassUntil: faceBypassActive ? callerUser.faceBypassUntil : null,
+      faceBypassReason: faceBypassActive ? callerUser.faceBypassReason : null,
       data: record
         ? {
             model: record.model,
@@ -450,7 +459,7 @@ exports.listEnrollments = async (req, res) => {
       FaceEmbedding.find(filter)
         .populate({
           path: 'employee',
-          select: 'firstName lastName email role department employeeId profilePicture',
+          select: 'firstName lastName email role department employeeId profilePicture faceBypassUntil faceBypassReason',
           populate: { path: 'department', select: 'name' },
         })
         .sort({ enrolledAt: -1 })
@@ -763,7 +772,7 @@ exports.listNotEnrolled = async (req, res) => {
     const [users, total] = await Promise.all([
       User.find(filter)
         .populate('department', 'name')
-        .select('firstName lastName email role department employeeId profilePicture createdAt')
+        .select('firstName lastName email role department employeeId profilePicture createdAt faceBypassUntil faceBypassReason')
         .sort({ firstName: 1, lastName: 1 })
         .skip(skip)
         .limit(parseInt(limit))
@@ -1011,6 +1020,84 @@ exports.bulkDeleteEnrollments = async (req, res) => {
       success: true,
       message: `${result.modifiedCount} enrollment(s) deactivated.`,
       data: { matched: result.matchedCount, modified: result.modifiedCount },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * PATCH /api/face/admin/bypass/:employeeId
+ * HR/Admin. Enable or revoke a temporary location-only face bypass for an employee.
+ */
+exports.setFaceBypass = async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const { enabled = true, durationHours = 24, until = null, reason = '' } = req.body || {};
+    const tenantFilter = getTenantFilter(req);
+
+    const empUser = await resolveEmployeeUser(employeeId, tenantFilter);
+    if (!empUser) {
+      return res.status(404).json({
+        success: false,
+        reason: 'EMPLOYEE_NOT_FOUND',
+        message: 'Employee not found in your organization',
+      });
+    }
+
+    let bypassUntil = null;
+    let bypassReason = null;
+    let approvedBy = null;
+
+    if (enabled) {
+      if (until) {
+        const parsedUntil = new Date(until);
+        if (Number.isNaN(parsedUntil.getTime()) || parsedUntil <= new Date()) {
+          return res.status(400).json({
+            success: false,
+            message: 'Bypass expiry date must be in the future',
+          });
+        }
+        bypassUntil = parsedUntil;
+      } else {
+        const hours = Math.min(24 * 30, Math.max(1, Number(durationHours) || 24));
+        bypassUntil = new Date(Date.now() + hours * 3600000);
+      }
+      bypassReason = String(reason || '').trim() || 'Temporary HR face bypass approved';
+      approvedBy = req.user.id;
+    }
+
+    await User.findByIdAndUpdate(empUser._id, {
+      faceBypassUntil: bypassUntil,
+      faceBypassReason: bypassReason,
+      faceBypassApprovedBy: approvedBy,
+    });
+
+    if (enabled) {
+      try {
+        await notificationService.sendNotification(empUser._id, {
+          title: '📍 Temporary Face Bypass Approved',
+          body: `You can punch in/out with GPS location only until ${bypassUntil.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.`,
+          type: 'attendance',
+          data: { type: 'face_bypass', faceBypassUntil: bypassUntil.toISOString() },
+        });
+      } catch (notifErr) {
+        console.warn('Face bypass notification skipped:', notifErr.message);
+      }
+    }
+
+    const empName = `${empUser.firstName || ''} ${empUser.lastName || ''}`.trim() || empUser.email;
+    return res.status(200).json({
+      success: true,
+      message: enabled
+        ? `Location-only punch enabled for ${empName}`
+        : `Face verification restored for ${empName}`,
+      data: {
+        employeeId: String(empUser._id),
+        faceBypassActive: Boolean(enabled),
+        faceBypassUntil: bypassUntil,
+        faceBypassReason: bypassReason,
+      },
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

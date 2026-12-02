@@ -26,6 +26,7 @@ const {
   purgeFace,
   sendEnrollmentReminder,
   sendBulkEnrollmentReminder,
+  setFaceBypass,
 } = require('../controllers/faceController');
 
 // All routes below require authentication
@@ -122,6 +123,12 @@ router.delete(
   '/admin/enrollments/bulk',
   hrAdminAndAbove,
   bulkDeleteEnrollments
+);
+
+router.patch(
+  '/admin/bypass/:employeeId',
+  hrAdminAndAbove,
+  setFaceBypass
 );
 
 module.exports = router;

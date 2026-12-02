@@ -370,6 +370,22 @@ const userSchema = new mongoose.Schema(
       boundingBox: mongoose.Schema.Types.Mixed,
       googleFaceId: String,
     },
+
+    // Temporary HR-approved bypass allowing location-only punch without face check
+    faceBypassUntil: {
+      type: Date,
+      default: null,
+    },
+    faceBypassReason: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    faceBypassApprovedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
   },
   {
     timestamps: true,
