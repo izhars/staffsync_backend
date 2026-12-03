@@ -620,6 +620,9 @@ userSchema.pre('save', function (next) {
 // Instance Methods
 // ────────────────────────────────────────────────────────────────
 userSchema.methods.matchPassword = async function (candidatePassword) {
+  if (!candidatePassword || !this.password) {
+    return false;
+  }
   return await bcrypt.compare(candidatePassword, this.password);
 };
 

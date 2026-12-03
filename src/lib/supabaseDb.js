@@ -702,26 +702,50 @@ function createSupabaseModel(RealModel, modelName, schema) {
     if (!rawDoc) return null;
     const clean = sanitizeForJson({ ...rawDoc });
     const selectedMap = buildSelectedFieldsMap(selectSpec);
-    const doc = isNew ? new RealModel(clean) : RealModel.hydrate(clean, selectedMap);
-
-    // Apply hidden field filtering if requested via select
     const visible = applySelect(clean, selectSpec, schema);
-    for (const h of getHiddenSchemaFields(schema)) {
-      if (!(h in visible)) {
-        doc[h] = undefined;
+
+    const hiddenFields = getHiddenSchemaFields(schema);
+    let effectiveSelectedMap = selectedMap;
+    if (!effectiveSelectedMap) {
+      const excludedHidden = hiddenFields.filter((h) => !(h in visible));
+      if (excludedHidden.length > 0) {
+        effectiveSelectedMap = {};
+        for (const h of excludedHidden) {
+          effectiveSelectedMap[h] = 0;
+        }
       }
     }
 
-    doc.save = async function () {
+    const preservedUnselected = {};
+    if (!isNew) {
+      for (const k of Object.keys(clean)) {
+        if (!(k in visible)) {
+          preservedUnselected[k] = clean[k];
+        }
+      }
+    }
+
+    const doc = isNew ? new RealModel(clean) : RealModel.hydrate(visible, effectiveSelectedMap);
+
+    doc.save = async function (options = {}) {
       const now = new Date();
       if (!this._id) this._id = new mongoose.Types.ObjectId();
       if (!this.createdAt) this.createdAt = now;
       this.updatedAt = now;
 
-      await this.validate();
+      if (options?.validateBeforeSave !== false) {
+        await this.validate();
+      }
       await runPreHooks(schema, 'save', this);
 
       const plain = sanitizeForJson(this.toObject({ depopulate: true, virtuals: false }));
+      if (!isNew) {
+        for (const [k, val] of Object.entries(preservedUnselected)) {
+          if (!this.isModified(k) && !(k in plain)) {
+            plain[k] = val;
+          }
+        }
+      }
       if (!plain._id) plain._id = new mongoose.Types.ObjectId().toString();
       if (!plain.createdAt) plain.createdAt = now.toISOString();
       plain.updatedAt = new Date().toISOString();
@@ -832,7 +856,7 @@ function createSupabaseModel(RealModel, modelName, schema) {
         return this._mode === 'findOne' ? projected[0] || null : projected;
       }
 
-      const hydrated = projected.map((d) =>
+      const hydrated = matched.map((d) =>
         hydrateDocument(d, { isNew: false, selectSpec: this._select })
       );
       if (this._populates.length > 0 && hydrated.length > 0) {
@@ -1175,13 +1199,7 @@ function createSupabaseModel(RealModel, modelName, schema) {
     return docs;
   };
 
-  ModelConstructor.startSession = async () => ({
-    startTransaction: () => {},
-    commitTransaction: async () => {},
-    abortTransaction: async () => {},
-    endSession: () => {},
-    withTransaction: async (fn) => fn(),
-  });
+  ModelConstructor.startSession = async () => createNoopSession();
 
   if (schema?.statics) {
     for (const [staticName, fn] of Object.entries(schema.statics)) {
@@ -1193,11 +1211,27 @@ function createSupabaseModel(RealModel, modelName, schema) {
   return ModelConstructor;
 }
 
+const createNoopSession = () => {
+  const session = {
+    startTransaction: () => {},
+    commitTransaction: async () => {},
+    abortTransaction: async () => {},
+    endSession: async () => {},
+    withTransaction: async (fn) => fn(session),
+  };
+  return session;
+};
+
 let patched = false;
 
 function patchMongooseForSupabase() {
   if (patched) return;
   patched = true;
+
+  mongoose.startSession = async () => createNoopSession();
+  if (mongoose.connection) {
+    mongoose.connection.startSession = async () => createNoopSession();
+  }
 
   const origModel = mongoose.model.bind(mongoose);
   mongoose.model = function (name, schema, collection, options) {
