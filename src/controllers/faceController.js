@@ -1027,6 +1027,119 @@ exports.bulkDeleteEnrollments = async (req, res) => {
 };
 
 /**
+ * Shared helper to enable or revoke a temporary location-only face bypass.
+ */
+async function applyFaceBypass({
+  empUser,
+  approvedById,
+  enabled = true,
+  durationHours = 24,
+  until = null,
+  reason = '',
+  defaultReason = 'Temporary face bypass approved',
+  maxHours = 24 * 30,
+  notifyUser = false,
+}) {
+  let bypassUntil = null;
+  let bypassReason = null;
+  let approvedBy = null;
+
+  if (enabled) {
+    if (until) {
+      const parsedUntil = new Date(until);
+      if (Number.isNaN(parsedUntil.getTime()) || parsedUntil <= new Date()) {
+        return {
+          ok: false,
+          status: 400,
+          message: 'Bypass expiry date must be in the future',
+        };
+      }
+      bypassUntil = parsedUntil;
+    } else {
+      const hours = Math.min(maxHours, Math.max(1, Number(durationHours) || 24));
+      bypassUntil = new Date(Date.now() + hours * 3600000);
+    }
+    bypassReason = String(reason || '').trim() || defaultReason;
+    approvedBy = approvedById;
+  }
+
+  await User.findByIdAndUpdate(empUser._id, {
+    faceBypassUntil: bypassUntil,
+    faceBypassReason: bypassReason,
+    faceBypassApprovedBy: approvedBy,
+  });
+
+  if (enabled && notifyUser) {
+    try {
+      await notificationService.sendNotification(empUser._id, {
+        title: '📍 Temporary Face Bypass Approved',
+        body: `You can punch in/out with GPS location only until ${bypassUntil.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.`,
+        type: 'attendance',
+        data: { type: 'face_bypass', faceBypassUntil: bypassUntil.toISOString() },
+      });
+    } catch (notifErr) {
+      console.warn('Face bypass notification skipped:', notifErr.message);
+    }
+  }
+
+  const empName = `${empUser.firstName || ''} ${empUser.lastName || ''}`.trim() || empUser.email;
+  return {
+    ok: true,
+    status: 200,
+    message: enabled
+      ? `Location-only punch enabled for ${empName}`
+      : `Face verification restored for ${empName}`,
+    data: {
+      employeeId: String(empUser._id),
+      faceBypassActive: Boolean(enabled),
+      faceBypassUntil: bypassUntil,
+      faceBypassReason: bypassReason,
+    },
+  };
+}
+
+/**
+ * PATCH /api/face/bypass
+ * Employee self-service. Enable or revoke a temporary location-only face bypass for req.user.
+ */
+exports.setOwnFaceBypass = async (req, res) => {
+  try {
+    const { enabled = true, durationHours = 24, until = null, reason = '' } = req.body || {};
+    const empUser = await User.findById(req.user.id);
+    if (!empUser) {
+      return res.status(404).json({
+        success: false,
+        reason: 'EMPLOYEE_NOT_FOUND',
+        message: 'Employee not found',
+      });
+    }
+
+    const result = await applyFaceBypass({
+      empUser,
+      approvedById: req.user.id,
+      enabled,
+      durationHours,
+      until,
+      reason,
+      defaultReason: 'Employee temporary location-only bypass',
+      maxHours: 24 * 7,
+      notifyUser: false,
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, message: result.message });
+    }
+    return res.status(200).json({
+      success: true,
+      message: result.message,
+      data: result.data,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
  * PATCH /api/face/admin/bypass/:employeeId
  * HR/Admin. Enable or revoke a temporary location-only face bypass for an employee.
  */
@@ -1045,59 +1158,25 @@ exports.setFaceBypass = async (req, res) => {
       });
     }
 
-    let bypassUntil = null;
-    let bypassReason = null;
-    let approvedBy = null;
-
-    if (enabled) {
-      if (until) {
-        const parsedUntil = new Date(until);
-        if (Number.isNaN(parsedUntil.getTime()) || parsedUntil <= new Date()) {
-          return res.status(400).json({
-            success: false,
-            message: 'Bypass expiry date must be in the future',
-          });
-        }
-        bypassUntil = parsedUntil;
-      } else {
-        const hours = Math.min(24 * 30, Math.max(1, Number(durationHours) || 24));
-        bypassUntil = new Date(Date.now() + hours * 3600000);
-      }
-      bypassReason = String(reason || '').trim() || 'Temporary HR face bypass approved';
-      approvedBy = req.user.id;
-    }
-
-    await User.findByIdAndUpdate(empUser._id, {
-      faceBypassUntil: bypassUntil,
-      faceBypassReason: bypassReason,
-      faceBypassApprovedBy: approvedBy,
+    const result = await applyFaceBypass({
+      empUser,
+      approvedById: req.user.id,
+      enabled,
+      durationHours,
+      until,
+      reason,
+      defaultReason: 'Temporary HR face bypass approved',
+      maxHours: 24 * 30,
+      notifyUser: String(empUser._id) !== String(req.user.id),
     });
 
-    if (enabled) {
-      try {
-        await notificationService.sendNotification(empUser._id, {
-          title: '📍 Temporary Face Bypass Approved',
-          body: `You can punch in/out with GPS location only until ${bypassUntil.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.`,
-          type: 'attendance',
-          data: { type: 'face_bypass', faceBypassUntil: bypassUntil.toISOString() },
-        });
-      } catch (notifErr) {
-        console.warn('Face bypass notification skipped:', notifErr.message);
-      }
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, message: result.message });
     }
-
-    const empName = `${empUser.firstName || ''} ${empUser.lastName || ''}`.trim() || empUser.email;
     return res.status(200).json({
       success: true,
-      message: enabled
-        ? `Location-only punch enabled for ${empName}`
-        : `Face verification restored for ${empName}`,
-      data: {
-        employeeId: String(empUser._id),
-        faceBypassActive: Boolean(enabled),
-        faceBypassUntil: bypassUntil,
-        faceBypassReason: bypassReason,
-      },
+      message: result.message,
+      data: result.data,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

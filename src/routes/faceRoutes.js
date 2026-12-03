@@ -27,6 +27,7 @@ const {
   sendEnrollmentReminder,
   sendBulkEnrollmentReminder,
   setFaceBypass,
+  setOwnFaceBypass,
 } = require('../controllers/faceController');
 
 // All routes below require authentication
@@ -39,6 +40,7 @@ router.post('/register', registerFace);
 router.post('/verify', verifyFace);
 router.get('/status', getFaceStatus);
 router.delete('/enrollments', deleteOwnFace);
+router.patch('/bypass', setOwnFaceBypass);
 // ─────────────────────────────────────────────
 // Debug / utility (any authenticated user)
 // ─────────────────────────────────────────────
