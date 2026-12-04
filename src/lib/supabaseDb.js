@@ -470,11 +470,68 @@ const extractRowColumns = (schema, plainDoc) => {
   return row;
 };
 
-const fetchTableRows = async (table, filter = {}) => {
+const missingTableColumns = new Map();
+
+const markMissingColumn = (table, col) => {
+  if (!table || !col) return;
+  let set = missingTableColumns.get(table);
+  if (!set) {
+    set = new Set();
+    missingTableColumns.set(table, set);
+  }
+  set.add(col);
+};
+
+const extractMissingColumn = (error) => {
+  const msg = String(error?.message || '');
+  const pgrstMatch = msg.match(/Could not find the '([^']+)' column/i);
+  if (pgrstMatch) return pgrstMatch[1];
+  const pgColMatch = msg.match(
+    /column\s+(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?(?:\s+of relation\s+"[^"]+")?\s+does not exist/i
+  );
+  if (pgColMatch) return pgColMatch[1];
+  return null;
+};
+
+const stripMissingColumns = (table, payload) => {
+  const missing = missingTableColumns.get(table);
+  if (!missing || missing.size === 0) return payload;
+  const cleanOne = (obj) => {
+    const copy = { ...obj };
+    for (const col of missing) delete copy[col];
+    return copy;
+  };
+  return Array.isArray(payload) ? payload.map(cleanOne) : cleanOne(payload);
+};
+
+const executeWriteWithSchemaFallback = async (table, payload, op) => {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const sanitized = stripMissingColumns(table, payload);
+    const { error } = await op(sanitized);
+    if (!error) return null;
+    const missingCol = extractMissingColumn(error);
+    if (missingCol && !['id', 'doc', 'created_at', 'updated_at'].includes(missingCol)) {
+      markMissingColumn(table, missingCol);
+      continue;
+    }
+    return error;
+  }
+  return new Error(`Exceeded schema column fallback retries on "${table}"`);
+};
+
+const fetchTableRows = async (table, filter = {}, { allowOrgFilter = true } = {}) => {
   const client = getSupabaseClient();
   const pageSize = 1000;
   let from = 0;
   const rows = [];
+
+  const canPushOrgFilter =
+    allowOrgFilter &&
+    !(missingTableColumns.get(table)?.has('organization')) &&
+    filter &&
+    typeof filter === 'object' &&
+    (typeof filter.organization === 'string' ||
+      filter.organization instanceof mongoose.Types.ObjectId);
 
   // Push selective index filters to PostgREST when simple
   const buildQuery = () => {
@@ -485,7 +542,7 @@ const fetchTableRows = async (table, filter = {}) => {
       else if (isPlainObject(filter._id) && Array.isArray(filter._id.$in) && filter._id.$in.length > 0) {
         q = q.in('id', filter._id.$in.map(toIdString));
       }
-      if (typeof filter.organization === 'string' || filter.organization instanceof mongoose.Types.ObjectId) {
+      if (canPushOrgFilter) {
         q = q.eq('organization', toIdString(filter.organization));
       }
     }
@@ -495,6 +552,11 @@ const fetchTableRows = async (table, filter = {}) => {
   while (true) {
     const { data, error } = await buildQuery().range(from, from + pageSize - 1);
     if (error) {
+      const missingCol = extractMissingColumn(error);
+      if (missingCol && canPushOrgFilter && missingCol === 'organization') {
+        markMissingColumn(table, missingCol);
+        return fetchTableRows(table, filter, { allowOrgFilter: false });
+      }
       throw new Error(`[SUPABASE DB] Query failed on table "${table}": ${error.message}`);
     }
     if (!data || data.length === 0) break;
@@ -752,7 +814,9 @@ function createSupabaseModel(RealModel, modelName, schema) {
 
       const row = extractRowColumns(schema, plain);
       const client = getSupabaseClient();
-      const { error } = await client.from(tableName).upsert(row, { onConflict: 'id' });
+      const error = await executeWriteWithSchemaFallback(tableName, row, (sanitized) =>
+        client.from(tableName).upsert(sanitized, { onConflict: 'id' })
+      );
       if (error) {
         throw new Error(`[SUPABASE DB] Save failed on "${tableName}": ${error.message}`);
       }
@@ -923,7 +987,9 @@ function createSupabaseModel(RealModel, modelName, schema) {
       hydrated.push(doc);
     }
     const client = getSupabaseClient();
-    const { error } = await client.from(tableName).upsert(rows, { onConflict: 'id' });
+    const error = await executeWriteWithSchemaFallback(tableName, rows, (sanitized) =>
+      client.from(tableName).upsert(sanitized, { onConflict: 'id' })
+    );
     if (error) {
       throw new Error(`[SUPABASE DB] insertMany failed on "${tableName}": ${error.message}`);
     }
@@ -948,10 +1014,11 @@ function createSupabaseModel(RealModel, modelName, schema) {
     }
     const updated = applyUpdate(target, update, false);
     const client = getSupabaseClient();
-    const { error } = await client
-      .from(tableName)
-      .update(extractRowColumns(schema, updated))
-      .eq('id', toIdString(updated._id));
+    const error = await executeWriteWithSchemaFallback(
+      tableName,
+      extractRowColumns(schema, updated),
+      (sanitized) => client.from(tableName).update(sanitized).eq('id', toIdString(updated._id))
+    );
     if (error) throw new Error(`[SUPABASE DB] updateOne failed: ${error.message}`);
     return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
   };
@@ -962,7 +1029,9 @@ function createSupabaseModel(RealModel, modelName, schema) {
     if (!targets.length) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
     const client = getSupabaseClient();
     const updatedRows = targets.map((t) => extractRowColumns(schema, applyUpdate(t, update, false)));
-    const { error } = await client.from(tableName).upsert(updatedRows, { onConflict: 'id' });
+    const error = await executeWriteWithSchemaFallback(tableName, updatedRows, (sanitized) =>
+      client.from(tableName).upsert(sanitized, { onConflict: 'id' })
+    );
     if (error) throw new Error(`[SUPABASE DB] updateMany failed: ${error.message}`);
     return { acknowledged: true, matchedCount: targets.length, modifiedCount: targets.length };
   };
@@ -985,10 +1054,11 @@ function createSupabaseModel(RealModel, modelName, schema) {
     }
     const updated = applyUpdate(target, update, false);
     const client = getSupabaseClient();
-    const { error } = await client
-      .from(tableName)
-      .update(extractRowColumns(schema, updated))
-      .eq('id', toIdString(updated._id));
+    const error = await executeWriteWithSchemaFallback(
+      tableName,
+      extractRowColumns(schema, updated),
+      (sanitized) => client.from(tableName).update(sanitized).eq('id', toIdString(updated._id))
+    );
     if (error) throw new Error(`[SUPABASE DB] findOneAndUpdate failed: ${error.message}`);
     const resultDoc = options.new || options.returnDocument === 'after' ? updated : target;
     return options.lean ? applySelect(resultDoc, null, schema) : hydrateDocument(resultDoc, { isNew: false });
