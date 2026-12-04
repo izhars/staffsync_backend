@@ -267,7 +267,7 @@ exports.verifyFace = async (req, res) => {
     return res.json({
       success: true,
       message: 'Face verified',
-      similarity: result.similarity,
+      similarity,
       action,
       attendanceState: {
         hasCheckedIn: !!attendance?.checkIn?.time,
