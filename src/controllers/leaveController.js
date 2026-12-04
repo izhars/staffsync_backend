@@ -74,14 +74,24 @@ exports.applyLeave = async (req, res) => {
     }
 
     const user = await User.findById(actorId(req)).select(
-      'firstName lastName employeeId email role department reportingManager leaveBalance probationEndDate'
+      'firstName lastName employeeId email role department reportingManager leaveBalance probationEndDate lastCasualResetYear leaveCreditedAt leaveHistory'
     );
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+    await leaveService.syncYearEndCasualReset(user);
 
     if (user.probationEndDate && moment().tz(TZ).isBefore(moment(user.probationEndDate).tz(TZ))) {
       return res.status(400).json({
         success: false,
         message: 'You are on probation. Leave is not allowed until probation completes.',
+      });
+    }
+
+    const activeYear = moment().tz(TZ).year();
+    if (leaveType === LEAVE_TYPES.CASUAL && end.year() > activeYear) {
+      return res.status(400).json({
+        success: false,
+        message: `Casual (paid) leaves expire on December 31 and do not carry forward to the new year. You can only apply for dates within ${activeYear}.`,
       });
     }
 
@@ -283,12 +293,17 @@ exports.cancelLeave = async (req, res) => {
     try {
       await session.withTransaction(async () => {
         if (leave.status === LEAVE_STATUS.APPROVED) {
-          // Refund balance
-          await User.findByIdAndUpdate(
-            leave.employee._id,
-            { $inc: { [`leaveBalance.${leave.leaveType}`]: leave.totalDays } },
-            { session }
-          );
+          // Refund balance (do not refund expired prior-year casual leaves after Dec 31)
+          const canRefund =
+            leave.leaveType !== LEAVE_TYPES.CASUAL ||
+            moment(leave.startDate).tz(TZ).year() === moment().tz(TZ).year();
+          if (canRefund) {
+            await User.findByIdAndUpdate(
+              leave.employee._id,
+              { $inc: { [`leaveBalance.${leave.leaveType}`]: leave.totalDays } },
+              { session }
+            );
+          }
 
           if (leave.leaveType === LEAVE_TYPES.COMBO) {
             await leaveService.releaseComboOffCredits(leave._id);
@@ -377,7 +392,7 @@ exports.approveLeave = async (req, res) => {
     const tenantFilter = getTenantFilter(req);
     const leave = await Leave.findOne({ _id: req.params.id, ...tenantFilter }).populate(
       'employee',
-      'firstName lastName employeeId email role leaveBalance'
+      'firstName lastName employeeId email role leaveBalance lastCasualResetYear leaveCreditedAt leaveHistory'
     );
     if (!leave) return res.status(404).json({ success: false, message: 'Leave not found' });
 
@@ -394,6 +409,8 @@ exports.approveLeave = async (req, res) => {
 
     const approver = await User.findById(actorId(req));
     if (!approver) return res.status(404).json({ success: false, message: 'Approver not found' });
+
+    await leaveService.syncYearEndCasualReset(leave.employee);
 
     // Re-check balance at approval time
     const currentBalance = leave.employee.leaveBalance?.[leave.leaveType] ?? 0;
@@ -639,8 +656,11 @@ exports.getLeave = async (req, res) => {
 // ====================================
 exports.getLeaveBalance = async (req, res) => {
   try {
-    const user = await User.findById(actorId(req)).select('leaveBalance');
+    const user = await User.findById(actorId(req)).select(
+      'leaveBalance lastCasualResetYear leaveCreditedAt leaveHistory'
+    );
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+    await leaveService.syncYearEndCasualReset(user);
     return res.status(200).json({ success: true, leaveBalance: user.leaveBalance });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

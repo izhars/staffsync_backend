@@ -265,6 +265,60 @@ const releaseComboOffCredits = async (leaveId) => {
   );
 };
 
+/**
+ * Ensures unused casual (paid) leaves from prior calendar years vanish at Dec 31
+ * (no carry-forward into the new year).
+ * In December, leaves remain usable for dates within that same year; once Jan 1
+ * arrives (currentYear > lastCasualResetYear or last credit year < currentYear),
+ * casual balance resets to 0.
+ */
+const syncYearEndCasualReset = async (user, { force = false, now = new Date() } = {}) => {
+  if (!user) return false;
+  const currentYear = moment(now).tz(TZ).year();
+  const lastCreditYear = user.leaveCreditedAt
+    ? moment(user.leaveCreditedAt).tz(TZ).year()
+    : null;
+
+  const needsReset =
+    (user.lastCasualResetYear != null && user.lastCasualResetYear < currentYear) ||
+    (lastCreditYear != null && lastCreditYear < currentYear) ||
+    (force && (user.lastCasualResetYear || 0) < currentYear);
+
+  if (!needsReset) {
+    if (user.lastCasualResetYear == null && (lastCreditYear === currentYear || !lastCreditYear)) {
+      user.lastCasualResetYear = currentYear;
+      if (typeof user.save === 'function') {
+        await user.save({ validateBeforeSave: false });
+      }
+    }
+    return false;
+  }
+
+  const prevCasual = Number(user.leaveBalance?.casual || 0);
+  if (!user.leaveBalance) {
+    user.leaveBalance = { casual: 0, combo: 0 };
+  }
+  user.leaveBalance.casual = 0;
+  user.lastCasualResetYear = currentYear;
+
+  if (prevCasual > 0) {
+    if (!Array.isArray(user.leaveHistory)) user.leaveHistory = [];
+    user.leaveHistory.push({
+      action: 'reset',
+      leaveType: 'casual',
+      amount: prevCasual,
+      balanceAfter: { ...(user.leaveBalance.toObject?.() ?? user.leaveBalance) },
+      reason: `Year-end lapse — ${prevCasual} unused casual leave(s) expired on Dec 31 (no carry-forward)`,
+      performedAt: now,
+    });
+  }
+
+  if (typeof user.save === 'function') {
+    await user.save({ validateBeforeSave: false });
+  }
+  return prevCasual > 0;
+};
+
 module.exports = {
   LeaveValidationError,
   calculateWorkingDays,
@@ -276,4 +330,5 @@ module.exports = {
   markAttendanceForLeave,
   consumeComboOffCredits,
   releaseComboOffCredits,
+  syncYearEndCasualReset,
 };

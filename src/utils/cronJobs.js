@@ -17,6 +17,7 @@ const {
 
 const { sendReminders } = require('../utils/attendanceNotifications');
 const { ADMIN_ROLES } = require('../constants/roles');
+const { syncYearEndCasualReset } = require('../services/leaveService');
 
 // ───────────────────────────────────────────────
 // Helpers
@@ -93,12 +94,58 @@ async function getEmployeesForEveningPunchOut() {
 // ───────────────────────────────────────────────
 const cronTasks = {
   /**
-   * Credit 2 casual leaves every month to post-probation employees
+   * Year-end lapse on Jan 1 (00:01 AM IST): reset unused casual leaves to 0
+   * so Dec 31 balances do not carry forward into the new year.
    */
-  creditProbationCompletionLeave: async () => {
+  resetYearEndCasualLeaves: async (nowOverride = null) => {
+    try {
+      await updateCronRun('resetYearEndCasualLeaves');
+      const now = nowOverride ? new Date(nowOverride) : new Date();
+      const employees = await User.find({
+        isActive: true,
+        status: 'active',
+        role: { $nin: ADMIN_ROLES },
+      });
+
+      let resetCount = 0;
+      for (const emp of employees) {
+        const didReset = await syncYearEndCasualReset(emp, { force: true, now });
+        if (didReset) resetCount++;
+      }
+      return { success: true, resetCount };
+    } catch (error) {
+      console.error('❌ Error resetting year-end casual leaves:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
+  /**
+   * Auto-complete 6-month probation and credit 2 casual leaves every 1 month after
+   * (respecting year-end lapse on Dec 31).
+   */
+  creditProbationCompletionLeave: async (nowOverride = null) => {
     try {
       await updateCronRun('creditProbationCompletionLeave');
-      const now = new Date();
+      const now = nowOverride ? new Date(nowOverride) : new Date();
+      const currentYear = moment(now).tz('Asia/Kolkata').year();
+
+      // 1. Auto-complete probation for employees whose 6-month probationEndDate has passed
+      const dueProbationUsers = await User.find({
+        isActive: true,
+        status: 'active',
+        role: { $nin: ADMIN_ROLES },
+        isProbationCompleted: false,
+        probationEndDate: { $lte: now },
+      });
+      for (const emp of dueProbationUsers) {
+        emp.isProbationCompleted = true;
+        if (!emp.leaveCreditedAt) {
+          emp.leaveCreditedAt = emp.probationEndDate;
+        }
+        await emp.save({ validateBeforeSave: false });
+      }
+
+      // 2. Credit 2 casual leaves for every completed month post-probation
       const oneMonthAgo = new Date(now);
       oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
 
@@ -114,34 +161,50 @@ const cronTasks = {
       let skipped = 0;
 
       for (const emp of employees) {
-        const lastCredit = emp.leaveCreditedAt || emp.probationEndDate;
+        await syncYearEndCasualReset(emp, { now });
+
+        let lastCredit = emp.leaveCreditedAt || emp.probationEndDate;
         if (!lastCredit) {
           console.warn(`⚠️ Skipping ${emp.employeeId}: no probationEndDate`);
           skipped++;
           continue;
         }
-        const nextCreditDue = addOneMonth(lastCredit);
+
+        let nextCreditDue = addOneMonth(lastCredit);
         if (now < nextCreditDue) continue;
 
-        emp.leaveBalance.casual = (emp.leaveBalance.casual || 0) + 2;
-        emp.leaveCreditedAt = now;
-        emp.leaveCreditType = 'monthly-accrual';
+        let changed = false;
+        let guard = 0;
+        while (nextCreditDue <= now && guard < 24) {
+          guard++;
+          const creditYear = moment(nextCreditDue).tz('Asia/Kolkata').year();
+          if (creditYear === currentYear) {
+            if (!emp.leaveBalance) emp.leaveBalance = { casual: 0, combo: 0 };
+            emp.leaveBalance.casual = (emp.leaveBalance.casual || 0) + 2;
+            emp.leaveCreditType = 'monthly-accrual';
+            if (!Array.isArray(emp.leaveHistory)) emp.leaveHistory = [];
+            emp.leaveHistory.push({
+              action: 'credit',
+              leaveType: 'casual',
+              amount: 2,
+              balanceAfter: { ...(emp.leaveBalance.toObject?.() ?? emp.leaveBalance) },
+              reason: 'Monthly accrual — 2 casual leaves credited',
+              performedAt: nextCreditDue,
+            });
+            credited++;
+          }
+          emp.leaveCreditedAt = nextCreditDue;
+          lastCredit = nextCreditDue;
+          nextCreditDue = addOneMonth(lastCredit);
+          changed = true;
+        }
 
-        if (!Array.isArray(emp.leaveHistory)) emp.leaveHistory = [];
-        emp.leaveHistory.push({
-          action: 'credit',
-          leaveType: 'casual',
-          amount: 2,
-          balanceAfter: { ...(emp.leaveBalance.toObject?.() ?? emp.leaveBalance) },
-          reason: 'Monthly accrual — 2 casual leaves credited',
-          performedAt: now,
-        });
-
-        await emp.save();
-        credited++;
+        if (changed) {
+          await emp.save({ validateBeforeSave: false });
+        }
       }
 
-      return { success: true, credited, skipped };
+      return { success: true, credited, skipped, probationCompleted: dueProbationUsers.length };
     } catch (error) {
       console.error('❌ Error crediting monthly casual leave:', error);
       return { success: false, error: error.message };
@@ -249,10 +312,17 @@ const cronTasks = {
 // Cron Schedules (all in IST)
 // ───────────────────────────────────────────────
 
+/* 📅 YEAR-END CASUAL LEAVE LAPSE — Jan 1, 12:01 AM IST */
+exports.resetYearEndCasualLeaves = cron.schedule(
+  '1 0 1 1 *',
+  () => cronTasks.resetYearEndCasualLeaves(),
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
 /* 📅 MONTHLY CASUAL LEAVE ACCRUAL — 12:05 AM IST daily */
 exports.creditProbationCompletionLeave = cron.schedule(
   '5 0 * * *',
-  cronTasks.creditProbationCompletionLeave,
+  () => cronTasks.creditProbationCompletionLeave(),
   { scheduled: false, timezone: 'Asia/Kolkata' }
 );
 
@@ -318,6 +388,7 @@ exports.sendMonthlyHolidaySummary = cron.schedule(
 exports.startCronJobs = async () => {
   try {
     const jobs = [
+      exports.resetYearEndCasualLeaves,
       exports.creditProbationCompletionLeave,
       exports.generateMonthlyReport,
       exports.notifyMorningPunchIn,
@@ -338,6 +409,7 @@ exports.startCronJobs = async () => {
 
 exports.stopCronJobs = () => {
   const jobs = [
+    exports.resetYearEndCasualLeaves,
     exports.creditProbationCompletionLeave,
     exports.generateMonthlyReport,
     exports.notifyMorningPunchIn,
@@ -354,6 +426,7 @@ exports.stopCronJobs = () => {
 
 exports.getCronStatus = () => {
   const jobs = [
+    { name: 'resetYearEndCasualLeaves', task: exports.resetYearEndCasualLeaves },
     { name: 'creditProbationCompletionLeave', task: exports.creditProbationCompletionLeave },
     { name: 'generateMonthlyReport', task: exports.generateMonthlyReport },
     { name: 'notifyMorningPunchIn', task: exports.notifyMorningPunchIn },

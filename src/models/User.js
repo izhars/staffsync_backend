@@ -265,6 +265,7 @@ const userSchema = new mongoose.Schema(
       combo: { type: Number, default: 0, min: 0 },
     },
     leaveCreditedAt: { type: Date, default: null },
+    lastCasualResetYear: { type: Number, default: null },
     leaveCreditType: {
       type: String,
       enum: ['none', 'probation-completion', 'monthly-accrual', 'manual-adjustment'],
@@ -542,6 +543,9 @@ userSchema.pre('save', function (next) {
 //    + Start monthly credit clock from probation end
 userSchema.pre('save', function (next) {
   if (this.isNew && !ADMIN_ROLES.includes(this.role)) {
+    if (!this.lastCasualResetYear) {
+      this.lastCasualResetYear = new Date().getFullYear();
+    }
     this.probationStartDate = this.dateOfJoining || new Date();
     const months = typeof this.probationPeriodMonths === 'number' ? this.probationPeriodMonths : PROBATION_MONTHS;
     if (months === 0) {
