@@ -141,6 +141,14 @@ exports.register = asyncHandler(async (req, res) => {
   const creatorRole = req.user?.role;
   const assignedRole = requestedRole || ACCESS_ROLES.EMPLOYEE;
   const allowed = ROLE_CREATION_MATRIX[creatorRole] || [];
+  const tenantFilter = getTenantFilter(req);
+  const orgId = getTenantId(req) || req.body?.organization || null;
+
+  if (!orgId) {
+    throw new AppError('Organization is required to create an employee.', 400, {
+      code: 'ORGANIZATION_REQUIRED',
+    });
+  }
 
   if (!allowed.includes(assignedRole)) {
     throw new AppError(
@@ -161,9 +169,10 @@ exports.register = asyncHandler(async (req, res) => {
 
   let deptDoc;
   if (mongoose.Types.ObjectId.isValid(department)) {
-    deptDoc = await Department.findById(department);
+    deptDoc = await Department.findOne({ _id: department, ...tenantFilter });
   } else {
     deptDoc = await Department.findOne({
+      ...tenantFilter,
       name: { $regex: new RegExp(`^${department.trim()}$`, 'i') },
     });
   }
@@ -178,6 +187,7 @@ exports.register = asyncHandler(async (req, res) => {
       .substring(0, 4);
 
     deptDoc = await Department.create({
+      organization: orgId,
       name: department.trim().toUpperCase(),
       code,
       head: req.user._id,
@@ -202,6 +212,7 @@ exports.register = asyncHandler(async (req, res) => {
 
     const manager = await User.findOne({
       ...managerQuery,
+      ...tenantFilter,
       isActive: true,
       role: {
         $in: [
@@ -217,7 +228,7 @@ exports.register = asyncHandler(async (req, res) => {
 
   let shiftId = null;
   if (shift && mongoose.Types.ObjectId.isValid(shift)) {
-    const shiftDoc = await Shift.findOne({ _id: shift, isActive: true });
+    const shiftDoc = await Shift.findOne({ _id: shift, ...tenantFilter, isActive: true });
     if (!shiftDoc) {
       throw new AppError('Invalid or inactive shift', 400, {
         code: 'INVALID_SHIFT',
@@ -238,6 +249,7 @@ exports.register = asyncHandler(async (req, res) => {
   const isProbationCompleted = probationMonths === 0;
 
   const userData = {
+    organization: orgId,
     employeeId: employeeId.trim().toUpperCase(),
     email: email.toLowerCase().trim(),
     password,
