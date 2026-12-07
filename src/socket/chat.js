@@ -275,13 +275,16 @@ const initChat = (io) => {
                 const messages = await Message.find({
                     conversationId: conversationId
                 })
-                    .sort({ timestamp: 1 }) // Ascending for chronological order
+                    .sort({ timestamp: -1 }) // Newest first for pagination
                     .skip((page - 1) * limit)
                     .limit(limit)
                     .lean();
 
+                // Reverse back to chronological order (oldest -> newest)
+                const chronological = messages.reverse();
+
                 // Format messages
-                const formattedMessages = messages.map(msg => formatMessage(msg));
+                const formattedMessages = chronological.map(msg => formatMessage(msg));
 
                 // FIXED: Send as object, not array
                 socket.emit('messages-loaded', {
@@ -290,8 +293,8 @@ const initChat = (io) => {
                     messages: formattedMessages,
                     page: page,
                     limit: limit,
-                    total: messages.length,
-                    hasMore: messages.length === limit,
+                    total: formattedMessages.length,
+                    hasMore: formattedMessages.length === limit,
                     timestamp: new Date().toISOString()
                 });
 
