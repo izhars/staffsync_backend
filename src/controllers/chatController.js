@@ -30,9 +30,26 @@ exports.getUserConversations = async (req, res) => {
       isArchived: false
     });
 
+    const enriched = conversations.map((conv) => {
+      const lm = conv.lastMessage;
+      const lmSender = lm?.senderId?._id || lm?.senderId;
+      const readBy = lm?.readBy;
+      const isRead = Array.isArray(readBy)
+        ? readBy.some((id) => String(id) === String(userId))
+        : String(readBy || '') === String(userId);
+      const hasUnreadFromOther =
+        lm && lmSender && String(lmSender) !== String(userId) && !isRead;
+      return {
+        ...conv,
+        unreadCount: hasUnreadFromOther
+          ? Math.max(Number(conv.unreadCount || 0), 1)
+          : 0,
+      };
+    });
+
     res.json({
       success: true,
-      data: conversations,
+      data: enriched,
       pagination: {
         page,
         limit,

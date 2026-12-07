@@ -683,6 +683,71 @@ const initChat = (io) => {
                     recipientOnline: isRecipientOnline
                 });
 
+                // If recipient is HR and marked unavailable, send an alert message
+                // into the chat when this conversation has prior history.
+                try {
+                    const hrRecipient = await User.findById(toUserId)
+                        .select('firstName lastName role isAvailable availabilityStatus nextAvailableAt profilePicture')
+                        .lean();
+                    const hrRole = String(hrRecipient?.role || '').toLowerCase();
+                    const isHrRecipient = hrRole === 'hr_admin' || hrRole === 'hr';
+                    if (isHrRecipient && hrRecipient.isAvailable === false && conversation.messageCount > 1) {
+                        const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
+                        const recentAlert = await Message.findOne({
+                            conversationId: conversation._id,
+                            'metadata.isAvailabilityAlert': true,
+                            timestamp: { $gte: tenMinAgo },
+                        }).lean();
+
+                        if (!recentAlert) {
+                            const hrName = `${hrRecipient.firstName || ''} ${hrRecipient.lastName || ''}`.trim() || 'HR';
+                            const statusText = hrRecipient.availabilityStatus
+                                ? ` (${hrRecipient.availabilityStatus})`
+                                : '';
+                            const nextText = hrRecipient.nextAvailableAt
+                                ? ` Next available: ${new Date(hrRecipient.nextAvailableAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}.`
+                                : '';
+                            const alertText = `${hrName} is currently not available${statusText}.${nextText}`;
+
+                            const alertMsg = new Message({
+                                sender: hrRecipient._id,
+                                to: sender.id,
+                                conversationId: conversation._id,
+                                text: alertText,
+                                messageType: 'system',
+                                senderName: hrName,
+                                senderRole: hrRecipient.role || 'hr_admin',
+                                senderAvatar: hrRecipient.profilePicture || '/default-avatar.png',
+                                metadata: {
+                                    isAvailabilityAlert: true,
+                                    nextAvailableAt: hrRecipient.nextAvailableAt || null,
+                                },
+                            });
+                            await alertMsg.save();
+
+                            const formattedAlert = {
+                                _id: alertMsg._id.toString(),
+                                id: alertMsg._id.toString(),
+                                conversationId: conversation._id.toString(),
+                                senderId: hrRecipient._id.toString(),
+                                senderName: hrName,
+                                senderRole: alertMsg.senderRole,
+                                senderAvatar: alertMsg.senderAvatar,
+                                toUserId: sender.id.toString(),
+                                text: alertText,
+                                messageType: 'system',
+                                timestamp: alertMsg.timestamp,
+                                status: 'delivered',
+                                metadata: alertMsg.metadata,
+                            };
+
+                            io.to(`user:${sender.id}`).emit('receive-message', formattedAlert);
+                        }
+                    }
+                } catch (availErr) {
+                    console.warn('[chat/availability-alert] error:', availErr.message);
+                }
+
             } catch (err) {
                 console.error('💥 send-message error:', err);
                 logEntry.events.push({
@@ -1320,6 +1385,15 @@ function formatConversation(conversation, userId) {
     const otherParticipant = convObj.participants?.find(p => p.user.toString() !== userId);
     const otherUser = otherParticipant?.user;
 
+    const lm = convObj.lastMessage;
+    const lmSender = lm?.senderId?._id || lm?.senderId;
+    const readBy = lm?.readBy;
+    const isRead = Array.isArray(readBy)
+        ? readBy.some((id) => String(id) === String(userId))
+        : String(readBy || '') === String(userId);
+    const hasUnreadFromOther =
+        lm && lmSender && String(lmSender) !== String(userId) && !isRead;
+
     return {
         id: convObj._id.toString(),
         name: convObj.name,
@@ -1327,7 +1401,7 @@ function formatConversation(conversation, userId) {
         avatar: convObj.avatar,
         lastMessage: convObj.lastMessage || null,
         messageCount: convObj.messageCount || 0,
-        unreadCount: convObj.unreadCount || 0,
+        unreadCount: hasUnreadFromOther ? Math.max(Number(convObj.unreadCount || 0), 1) : 0,
         updatedAt: convObj.updatedAt ? new Date(convObj.updatedAt).toISOString() : new Date().toISOString(),
         createdAt: convObj.createdAt ? new Date(convObj.createdAt).toISOString() : new Date().toISOString(),
         participants: convObj.participants || [],
