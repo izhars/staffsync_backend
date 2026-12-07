@@ -741,12 +741,32 @@ exports.getOrCreateDirectConversation = async (req, res) => {
 
     let conversation = await Conversation.findOne({
       type: 'direct',
-      isDirect: true,
       'participants.user': { $all: [userId, targetUserId] },
-      ...tenantFilter,
+      $or: [
+        ...(orgId ? [{ organization: orgId }] : []),
+        { organization: { $exists: false } },
+        { organization: null },
+      ],
     })
+      .sort({ messageCount: -1, updatedAt: -1 })
       .populate('participants.user', 'firstName lastName email role profilePicture')
       .lean();
+
+    if (conversation && ((orgId && !conversation.organization) || !conversation.isDirect)) {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        {
+          $set: {
+            ...(orgId && !conversation.organization ? { organization: orgId } : {}),
+            isDirect: true,
+          },
+        }
+      );
+      if (orgId && !conversation.organization) {
+        conversation.organization = orgId;
+      }
+      conversation.isDirect = true;
+    }
 
     if (!conversation) {
       const newConversation = new Conversation({

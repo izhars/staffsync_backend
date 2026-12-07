@@ -502,7 +502,7 @@ const initChat = (io) => {
                     }
                 }
 
-                // Create or get conversation
+                // Create or get conversation (prefer conversation with messages if duplicates exist)
                 let conversation = await Conversation.findOne({
                     type: 'direct',
                     participants: {
@@ -511,12 +511,14 @@ const initChat = (io) => {
                             { $elemMatch: { user: toUserId } }
                         ]
                     }
-                });
+                }).sort({ messageCount: -1, updatedAt: -1 });
 
                 // If no conversation exists, create one
                 if (!conversation) {
                     conversation = new Conversation({
                         type: 'direct',
+                        isDirect: true,
+                        ...(sender.organization ? { organization: sender.organization } : {}),
                         participants: [
                             { user: sender.id, role: 'member', joinedAt: new Date() },
                             { user: toUserId, role: 'member', joinedAt: new Date() }
@@ -535,6 +537,8 @@ const initChat = (io) => {
                     io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('new-conversation', {
                         conversation: formatConversation(conversation, userId)
                     });
+                } else if (sender.organization && !conversation.organization) {
+                    conversation.organization = sender.organization;
                 }
 
                 // ============================================================
