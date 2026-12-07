@@ -12,6 +12,8 @@ const activeUsers = new Map();
 const socketToUser = new Map();
 const typingUsers = new Map();
 const onlineUsers = new Map();
+const recentMessageAckCache = new Map();
+const validationCache = new Map();
 let ioInstance = null;
 
 const initChat = (io) => {
@@ -450,6 +452,16 @@ const initChat = (io) => {
                     throw new Error('Recipient ID is required');
                 }
 
+                // Deduplicate retried send-message events with the same clientId
+                if (clientId) {
+                    const dedupKey = `${sender.id}:${clientId}`;
+                    const cachedAck = recentMessageAckCache.get(dedupKey);
+                    if (cachedAck && Date.now() - cachedAck.ts < 120000) {
+                        socket.emit('message-sent', cachedAck.payload);
+                        return;
+                    }
+                }
+
                 // Validate communication & lookup conversation in parallel
                 const [canCommunicate, existingConversation] = await Promise.all([
                     validateCommunication(sender.id, toUserId),
@@ -632,11 +644,22 @@ const initChat = (io) => {
                 }
 
                 // Confirm to sender immediately
-                socket.emit('message-sent', {
+                const sentPayload = {
                     ...formattedMessage,
                     conversationId: conversation._id.toString(),
                     sentAt: nowTs.toISOString()
-                });
+                };
+                if (clientId) {
+                    recentMessageAckCache.set(`${sender.id}:${clientId}`, {
+                        ts: Date.now(),
+                        payload: sentPayload,
+                    });
+                    if (recentMessageAckCache.size > 2000) {
+                        const firstKey = recentMessageAckCache.keys().next().value;
+                        if (firstKey) recentMessageAckCache.delete(firstKey);
+                    }
+                }
+                socket.emit('message-sent', sentPayload);
 
                 // Update conversation list for both users immediately
                 io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('conversation-updated', {
@@ -858,11 +881,24 @@ const initChat = (io) => {
         });
 
         socket.on('mark-conversation-read', ({ conversationId }) => {
-
-            // Update conversation unread count
-            Conversation.findByIdAndUpdate(conversationId, {
-                $set: { 'lastMessage.readBy': userId }
-            }).catch(console.error);
+            if (!conversationId) return;
+            const now = new Date();
+            Promise.all([
+                Conversation.findByIdAndUpdate(conversationId, {
+                    $set: { 'lastMessage.readBy': userId }
+                }),
+                Message.updateMany(
+                    {
+                        conversationId,
+                        sender: { $ne: userId },
+                        readBy: { $ne: userId },
+                    },
+                    {
+                        $addToSet: { readBy: userId },
+                        $set: { readAt: now },
+                    }
+                ),
+            ]).catch(console.error);
         });
 
         socket.on('mark-as-read', async ({ messageId }) => {
@@ -971,6 +1007,7 @@ const initChat = (io) => {
                 }
 
                 // Create message
+                const nowTs = new Date();
                 const message = new Message({
                     sender: sender.id,
                     conversationId: groupId,
@@ -983,12 +1020,10 @@ const initChat = (io) => {
                     metadata: {
                         clientId,
                         isGroup: true,
-                        timestamp: new Date().toISOString(),
+                        timestamp: nowTs.toISOString(),
                         socketId: socket.id
                     }
                 });
-
-                await message.save();
 
                 // Update group last message
                 group.lastMessage = {
@@ -996,18 +1031,17 @@ const initChat = (io) => {
                     text: text || (attachmentData ? 'Sent an image' : ''),
                     senderId: sender.id,
                     senderName: sender.fullName,
-                    timestamp: message.timestamp,
+                    timestamp: message.timestamp || nowTs,
                     messageType: message.messageType
                 };
                 group.messageCount += 1;
-                group.updatedAt = new Date();
-                await group.save();
+                group.updatedAt = nowTs;
 
                 // Format message
                 const formattedMessage = {
                     ...message.toObject(),
                     _id: message._id.toString(),
-                    timestamp: message.timestamp.toISOString(),
+                    timestamp: (message.timestamp || nowTs).toISOString(),
                     metadata: {
                         ...message.metadata,
                         isGroup: true,
@@ -1015,7 +1049,7 @@ const initChat = (io) => {
                     }
                 };
 
-                // Send to all group members who are online
+                // Send to all group members who are online immediately
                 const onlineMembers = [];
 
                 for (const participant of group.participants) {
@@ -1036,33 +1070,37 @@ const initChat = (io) => {
                     onlineMembers.push(uid);
                 }
 
-                // Send confirmation to sender
+                // Send confirmation to sender immediately
                 socket.emit('group-message-sent', {
                     ...formattedMessage,
                     conversationId: groupId,
                     groupId: groupId,
                     onlineMembers,
-                    sentAt: new Date().toISOString()
+                    sentAt: nowTs.toISOString()
                 });
 
-                // Update conversations for all members
+                // Update conversations for all members immediately
                 for (const participant of group.participants) {
                     const uid = participant.user?.toString();
                     if (!uid) continue;
 
                     const userSockets = activeUsers.get(uid);
                     if (!(userSockets instanceof Set) || userSockets.size === 0) continue;
-                    if (userSockets?.size) {
-                        userSockets.forEach(sid => {
-                            io.to(sid).emit('conversation-updated', {
-                                conversationId: groupId,
-                                lastMessage: formattedMessage,
-                                updatedAt: group.updatedAt,
-                                groupId: groupId
-                            });
+                    userSockets.forEach(sid => {
+                        io.to(sid).emit('conversation-updated', {
+                            conversationId: groupId,
+                            lastMessage: formattedMessage,
+                            updatedAt: group.updatedAt,
+                            groupId: groupId
                         });
-                    }
+                    });
                 }
+
+                // Persist message & group in parallel after real-time emit
+                await Promise.all([
+                    message.save(),
+                    group.save(),
+                ]);
 
                 // Dispatch push notification to group members (except sender)
                 try {
@@ -1273,6 +1311,12 @@ const initChat = (io) => {
 
 async function validateCommunication(senderId, receiverId) {
     try {
+        const cacheKey = `${senderId}:${receiverId}`;
+        const cached = validationCache.get(cacheKey);
+        if (cached && Date.now() - cached.ts < 60000) {
+            return cached.allowed;
+        }
+
         const [sender, receiver] = await Promise.all([
             User.findById(senderId).select('role department status'),
             User.findById(receiverId).select('role department status')
@@ -1290,6 +1334,12 @@ async function validateCommunication(senderId, receiverId) {
                 receiverStatus: receiver.status
             });
             return false;
+        }
+
+        validationCache.set(cacheKey, { ts: Date.now(), allowed: true });
+        if (validationCache.size > 2000) {
+            const firstKey = validationCache.keys().next().value;
+            if (firstKey) validationCache.delete(firstKey);
         }
 
         const roles = [sender.role, receiver.role];

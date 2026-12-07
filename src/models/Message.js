@@ -97,6 +97,7 @@ messageSchema.index({ from: 1, to: 1, timestamp: -1 });
 messageSchema.index({ conversationId: 1, timestamp: -1 });
 messageSchema.index({ timestamp: -1 });
 messageSchema.index({ 'readBy.userId': 1 });
+messageSchema.index({ conversationId: 1, 'metadata.clientId': 1 }, { sparse: true });
 
 // Virtual for backward compatibility
 messageSchema.virtual('isDirect').get(function() {
