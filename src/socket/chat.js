@@ -450,8 +450,19 @@ const initChat = (io) => {
                     throw new Error('Recipient ID is required');
                 }
 
-                // Validate user roles can communicate
-                const canCommunicate = await validateCommunication(sender.id, toUserId);
+                // Validate communication & lookup conversation in parallel
+                const [canCommunicate, existingConversation] = await Promise.all([
+                    validateCommunication(sender.id, toUserId),
+                    Conversation.findOne({
+                        type: 'direct',
+                        participants: {
+                            $all: [
+                                { $elemMatch: { user: sender.id } },
+                                { $elemMatch: { user: toUserId } }
+                            ]
+                        }
+                    }).sort({ messageCount: -1, updatedAt: -1 }),
+                ]);
                 if (!canCommunicate) {
                     throw new Error('Not authorized to communicate with this user');
                 }
@@ -502,16 +513,8 @@ const initChat = (io) => {
                     }
                 }
 
-                // Create or get conversation (prefer conversation with messages if duplicates exist)
-                let conversation = await Conversation.findOne({
-                    type: 'direct',
-                    participants: {
-                        $all: [
-                            { $elemMatch: { user: sender.id } },
-                            { $elemMatch: { user: toUserId } }
-                        ]
-                    }
-                }).sort({ messageCount: -1, updatedAt: -1 });
+                // Use pre-fetched conversation (or create if none exists)
+                let conversation = existingConversation;
 
                 // If no conversation exists, create one
                 if (!conversation) {
@@ -552,7 +555,12 @@ const initChat = (io) => {
                     else resolvedMessageType = 'file';
                 }
 
-                // Create message
+                // Check if recipient is online BEFORE building message
+                const recipientSockets = activeUsers.get(toUserId);
+                const isRecipientOnline = recipientSockets?.size > 0;
+                const nowTs = new Date();
+
+                // Create message (with deliveredAt already set if recipient is online)
                 const message = new Message({
                     sender: sender.id,
                     to: toUserId,
@@ -563,14 +571,13 @@ const initChat = (io) => {
                     senderRole: role,
                     senderAvatar: avatar,
                     attachment: attachmentData,
+                    deliveredAt: isRecipientOnline ? nowTs : undefined,
                     metadata: {
                         clientId,
-                        timestamp: new Date().toISOString(),
+                        timestamp: nowTs.toISOString(),
                         socketId: socket.id
                     }
                 });
-
-                await message.save();
 
                 // Update conversation last message
                 conversation.lastMessage = {
@@ -580,54 +587,38 @@ const initChat = (io) => {
                         : ''),
                     senderId: sender.id,
                     senderName: fullName,
-                    timestamp: message.timestamp,
+                    timestamp: message.timestamp || nowTs,
                     messageType: message.messageType
                 };
                 conversation.messageCount += 1;
-                conversation.updatedAt = new Date();
-                await conversation.save();
+                conversation.updatedAt = nowTs;
 
-                // Check if recipient is online
-                const recipientSockets = activeUsers.get(toUserId);
-                const isRecipientOnline = recipientSockets?.size > 0;
-
-                // Mark delivered BEFORE formatting
-                if (isRecipientOnline) {
-                    message.deliveredAt = new Date();
-                    await message.save();
-                }
-
-                const formattedMessage = formatMessage(message, sender);   // moved down
+                const formattedMessage = formatMessage(message, sender);
 
                 logEntry.events.push({
                     type: 'MESSAGE_PROCESSED',
-                    timestamp: new Date(),
+                    timestamp: nowTs,
                     messageId: message._id.toString(),
                     recipientOnline: isRecipientOnline,
                     recipientSocketCount: recipientSockets?.size || 0,
                     processingTime: Date.now() - startTime
                 });
 
-                // Send to recipient if online
+                // Emit immediately for real-time delivery
                 if (recipientSockets?.size) {
-                    // Mark as delivered
-                    message.deliveredAt = new Date();
-                    await message.save();
-
-                    // Emit to recipient
+                    const deliveredIso = (message.deliveredAt || nowTs).toISOString();
                     recipientSockets.forEach(sid => {
                         io.to(sid).emit('receive-message', {
                             ...formattedMessage,
                             conversationId: conversation._id.toString(),
                             delivered: true,
-                            deliveredAt: message.deliveredAt.toISOString()
+                            deliveredAt: deliveredIso
                         });
                     });
 
-                    // Send delivery confirmation to sender
                     socket.emit('message-delivered', {
                         messageId: message._id.toString(),
-                        deliveredAt: message.deliveredAt.toISOString(),
+                        deliveredAt: deliveredIso,
                         conversationId: conversation._id.toString(),
                         recipientOnline: true
                     });
@@ -636,16 +627,30 @@ const initChat = (io) => {
                         messageId: message._id.toString(),
                         conversationId: conversation._id.toString(),
                         recipientOnline: false,
-                        timestamp: new Date().toISOString()
+                        timestamp: nowTs.toISOString()
                     });
                 }
 
-                // Send to sender (for their own UI)
+                // Confirm to sender immediately
                 socket.emit('message-sent', {
                     ...formattedMessage,
                     conversationId: conversation._id.toString(),
-                    sentAt: new Date().toISOString()
+                    sentAt: nowTs.toISOString()
                 });
+
+                // Update conversation list for both users immediately
+                io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('conversation-updated', {
+                    conversationId: conversation._id.toString(),
+                    lastMessage: formattedMessage,
+                    updatedAt: conversation.updatedAt,
+                    recipientOnline: isRecipientOnline
+                });
+
+                // Persist message & conversation in parallel after real-time emit
+                await Promise.all([
+                    message.save(),
+                    conversation.save(),
+                ]);
 
                 // Dispatch push notification to recipient (respects NotificationPreference: messages category, push switch, quiet hours)
                 try {
@@ -674,14 +679,6 @@ const initChat = (io) => {
                 } catch (pushErr) {
                     console.warn('[chat/push] direct message push dispatch failed:', pushErr.message);
                 }
-
-                // Update conversation list for both users
-                io.to(`user:${sender.id}`).to(`user:${toUserId}`).emit('conversation-updated', {
-                    conversationId: conversation._id.toString(),
-                    lastMessage: formattedMessage,
-                    updatedAt: conversation.updatedAt,
-                    recipientOnline: isRecipientOnline
-                });
 
                 // If recipient is HR and marked unavailable, send an alert message
                 // into the chat when this conversation has prior history.
