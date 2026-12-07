@@ -691,7 +691,7 @@ exports.toggleHRAvailability = asyncHandler(async (req, res) => {
   const updatedEmployee = await User.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, {
     new: true,
     runValidators: true,
-  }).select('-password');
+  });
 
   await User.findOneAndUpdate({ _id: id, ...tenantFilter }, {
     $push: {
