@@ -9,6 +9,7 @@ const Leave = require("../models/Leave");
 const AppError = require("../utils/appError");
 const asyncHandler = require("../utils/asyncHandler");
 const { getTenantFilter, getTenantId } = require("../utils/tenantFilter");
+const { isSiteEmployee } = require("../utils/employeeType");
 
 // ─────────────────────────────────────────────────────────────
 // Helper: Check if date is valid for Combo Off (weekend or holiday)
@@ -50,10 +51,18 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
   const date = moment.tz(workDate, "Asia/Kolkata").startOf("day").toDate();
 
   const user = await User.findOne({ _id: employeeId, ...tenantFilter }).select(
-    "weekendType probationEndDate isProbationCompleted isActive status"
+    "employeeId employeeType weekendType probationEndDate isProbationCompleted isActive status"
   );
   if (!user) {
     throw new AppError("User not found", 404, { code: "USER_NOT_FOUND" });
+  }
+
+  if (isSiteEmployee(user)) {
+    throw new AppError(
+      "Site employees (SCAIPLS) are not eligible for Combo Off.",
+      403,
+      { code: "SITE_COMBO_OFF_NOT_ALLOWED" }
+    );
   }
 
   const today = new Date();

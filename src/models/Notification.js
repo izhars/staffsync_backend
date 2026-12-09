@@ -59,6 +59,9 @@ const notificationSchema = new mongoose.Schema(
         'onboarding',
         'ticket',
         'policy',
+        'resignation',
+        'exit_clearance',
+        'settlement',
       ],
       default: 'general',     // ✅ default bhi 'general' karo
       index: true,

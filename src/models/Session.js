@@ -50,6 +50,8 @@ const sessionSchema = new mongoose.Schema(
         'user_revoked',
         'user_revoked_all',
         'expired',
+        'resigned',
+        'deactivated',
       ],
       default: null,
     },

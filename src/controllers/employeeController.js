@@ -6,6 +6,9 @@ const { isUserOnline, debugUserConnection } = require('../socket/chat');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { resolveEmployeeType } = require('../utils/employeeType');
+const Notification = require('../models/Notification');
+const { sendFcmToUsers } = require('../firebase/notificationService');
 const {
   ACCESS_ROLES,
   normalizeRoleName,
@@ -410,6 +413,23 @@ exports.createEmployee = asyncHandler(async (req, res) => {
     employeeData.organization = orgId;
   }
 
+  // Enforce employeeType ('office' | 'site') from employeeId prefix
+  const resolvedType = resolveEmployeeType(employeeData.employeeId);
+  employeeData.employeeType = resolvedType;
+  if (resolvedType === 'site') {
+    if (
+      employeeData.weekendType === 'sunday' ||
+      employeeData.weekendType === 'saturday_sunday'
+    ) {
+      throw new AppError(
+        'Site employees (SCAIPLS) cannot be assigned Sunday Off or Saturday-Sunday Off.',
+        400,
+        { code: 'SITE_WEEKEND_OFF_NOT_ALLOWED' }
+      );
+    }
+    employeeData.weekendType = 'none';
+  }
+
   // Enforce role creation matrix
   const actorRole = normalizeRoleName(req.user.role);
   const requestedRole = normalizeRoleName(employeeData.role);
@@ -478,6 +498,23 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
   const updateData = { ...req.body };
   delete updateData.password;
   delete updateData.organization;
+
+  const targetEmployeeId = updateData.employeeId || employee.employeeId;
+  const resolvedType = resolveEmployeeType(targetEmployeeId);
+  updateData.employeeType = resolvedType;
+  if (resolvedType === 'site') {
+    if (
+      updateData.weekendType === 'sunday' ||
+      updateData.weekendType === 'saturday_sunday'
+    ) {
+      throw new AppError(
+        'Site employees (SCAIPLS) cannot be assigned Sunday Off or Saturday-Sunday Off.',
+        400,
+        { code: 'SITE_WEEKEND_OFF_NOT_ALLOWED' }
+      );
+    }
+    updateData.weekendType = 'none';
+  }
   if (updateData.role) {
     const actorRole = normalizeRoleName(req.user.role);
     const allowedRoles = ROLE_CREATION_MATRIX[actorRole] || [];
@@ -751,5 +788,336 @@ exports.getAvailabilityStatus = asyncHandler(async (req, res) => {
     availabilityStatus: hr.availabilityStatus,
     nextAvailableAt: hr.isAvailable ? null : hr.nextAvailableAt,
     lastUpdated: hr.availabilityLastChanged,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PROBATION MANAGEMENT (HR Admin / Superadmin)
+// ---------------------------------------------------------------------------
+
+// GET /api/employees/probation
+exports.getProbationEmployees = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
+  const { status } = req.query;
+
+  const query = {
+    ...tenantFilter,
+    isActive: true,
+    role: { $nin: [ACCESS_ROLES.SUPERADMIN, ACCESS_ROLES.PLATFORM_SUPERADMIN, ACCESS_ROLES.PLATFORM_ADMIN] },
+    $or: [
+      { isProbationCompleted: false },
+      { probationStatus: { $in: ['In Probation', 'Extended', 'Pending Review', 'Confirmed'] } },
+    ],
+  };
+
+  const users = await User.find(query)
+    .select(
+      'firstName lastName email employeeId employeeType role designation department ' +
+      'probationPeriodMonths probationStartDate probationEndDate originalProbationEndDate ' +
+      'probationStatus isProbationCompleted probationLeaveCredited probationHistory ' +
+      'leaveBalance profilePicture createdAt'
+    )
+    .populate('department', 'name')
+    .populate('probationHistory.performedBy', 'firstName lastName email employeeId')
+    .lean();
+
+  const now = new Date();
+  const msPerDay = 1000 * 60 * 60 * 24;
+
+  let records = users
+    .filter((u) => u.probationStartDate || u.probationEndDate || !u.isProbationCompleted)
+    .map((u) => {
+      const startDate = u.probationStartDate || u.createdAt;
+      const endDate = u.probationEndDate || null;
+      const originalEndDate = u.originalProbationEndDate || endDate;
+      const remainingDays = endDate
+        ? Math.ceil((new Date(endDate).getTime() - now.getTime()) / msPerDay)
+        : null;
+
+      let computedStatus = u.probationStatus || (u.isProbationCompleted ? 'Confirmed' : 'In Probation');
+      if (!u.isProbationCompleted && remainingDays !== null && remainingDays <= 0 && computedStatus === 'In Probation') {
+        computedStatus = 'Pending Review';
+      }
+
+      return {
+        _id: u._id,
+        firstName: u.firstName,
+        lastName: u.lastName,
+        fullName: `${u.firstName || ''} ${u.lastName || ''}`.trim(),
+        email: u.email,
+        employeeId: u.employeeId,
+        employeeType: resolveEmployeeType(u),
+        role: u.role,
+        designation: u.designation || '',
+        department: u.department?.name || (typeof u.department === 'string' ? u.department : ''),
+        profilePicture: u.profilePicture || '',
+        probationPeriodMonths: u.probationPeriodMonths ?? 6,
+        probationStartDate: startDate,
+        originalProbationEndDate: originalEndDate,
+        probationEndDate: endDate,
+        remainingDays,
+        isEndingSoon: !u.isProbationCompleted && remainingDays !== null && remainingDays > 0 && remainingDays <= 7,
+        probationStatus: computedStatus,
+        isProbationCompleted: !!u.isProbationCompleted,
+        probationLeaveCredited: !!u.probationLeaveCredited,
+        leaveBalance: u.leaveBalance || { casual: 0, combo: 0 },
+        probationHistory: Array.isArray(u.probationHistory) ? u.probationHistory : [],
+      };
+    });
+
+  if (status && status !== 'All') {
+    if (status === 'Ending Soon') {
+      records = records.filter((r) => r.isEndingSoon);
+    } else {
+      records = records.filter((r) => r.probationStatus === status);
+    }
+  }
+
+  // Sort: Pending Review / Ending Soon first, then shortest remainingDays, Confirmed last
+  records.sort((a, b) => {
+    const rank = (r) =>
+      r.probationStatus === 'Pending Review'
+        ? 0
+        : r.isEndingSoon
+          ? 1
+          : r.probationStatus === 'Extended'
+            ? 2
+            : r.probationStatus === 'In Probation'
+              ? 3
+              : 4;
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    return (a.remainingDays ?? 9999) - (b.remainingDays ?? 9999);
+  });
+
+  res.status(200).json({
+    success: true,
+    count: records.length,
+    data: records,
+  });
+});
+
+// POST /api/employees/:id/probation/confirm
+exports.confirmProbation = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
+  const { remarks = '' } = req.body || {};
+
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
+  if (!employee) {
+    throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
+  }
+
+  const now = new Date();
+  const previousEndDate = employee.probationEndDate || null;
+
+  // Idempotent guard: only credit 2 paid leaves ONCE
+  const alreadyCredited =
+    Boolean(employee.probationLeaveCredited) ||
+    (Array.isArray(employee.leaveHistory) &&
+      employee.leaveHistory.some(
+        (h) =>
+          h.action === 'credit' &&
+          h.leaveType === 'casual' &&
+          typeof h.reason === 'string' &&
+          h.reason.toLowerCase().includes('probation confirmation')
+      ));
+
+  let leavesCreditedNow = 0;
+  if (!alreadyCredited) {
+    employee.creditLeave(
+      'casual',
+      2,
+      remarks ? `Probation confirmation credit: ${remarks}` : 'Probation confirmation credit (2 paid leaves)',
+      req.user.id
+    );
+    employee.probationLeaveCredited = true;
+    employee.leaveCreditType = 'probation-completion';
+    employee.leaveCreditedAt = now;
+    leavesCreditedNow = 2;
+  } else if (!employee.probationLeaveCredited) {
+    employee.probationLeaveCredited = true;
+  }
+
+  const wasAlreadyConfirmed = employee.probationStatus === 'Confirmed' && employee.isProbationCompleted;
+  employee.isProbationCompleted = true;
+  employee.probationStatus = 'Confirmed';
+  if (!employee.originalProbationEndDate && previousEndDate) {
+    employee.originalProbationEndDate = previousEndDate;
+  }
+
+  if (!wasAlreadyConfirmed) {
+    if (!Array.isArray(employee.probationHistory)) employee.probationHistory = [];
+    employee.probationHistory.push({
+      action: 'confirm',
+      previousEndDate,
+      newEndDate: employee.probationEndDate || now,
+      remarks: remarks || 'Probation confirmed by HR',
+      performedBy: req.user.id,
+      performedAt: now,
+    });
+  }
+
+  await employee.save({ validateBeforeSave: false });
+
+  // Notify employee when newly confirmed
+  if (!wasAlreadyConfirmed) {
+    const title = 'Probation Confirmed';
+    const message =
+      leavesCreditedNow > 0
+        ? 'Congratulations! Your probation has been confirmed by HR and 2 paid leaves have been credited to your balance.'
+        : 'Congratulations! Your probation has been confirmed by HR.';
+    Notification.create({
+      user: employee._id,
+      organization: employee.organization || getTenantId(req),
+      type: 'general',
+      title,
+      message,
+      metadata: { category: 'probation', action: 'confirm', leavesCredited: leavesCreditedNow },
+    }).catch(() => {});
+    sendFcmToUsers({
+      userIds: [String(employee._id)],
+      title,
+      body: message,
+      type: 'general',
+      data: { type: 'probation', action: 'confirm' },
+    }).catch(() => {});
+  }
+
+  res.status(200).json({
+    success: true,
+    message: wasAlreadyConfirmed
+      ? 'Probation was already confirmed (no duplicate leaves credited).'
+      : 'Probation confirmed and 2 paid leaves credited.',
+    data: {
+      employeeId: employee.employeeId,
+      probationStatus: employee.probationStatus,
+      isProbationCompleted: employee.isProbationCompleted,
+      probationLeaveCredited: employee.probationLeaveCredited,
+      leavesCreditedNow,
+      leaveBalance: employee.leaveBalance,
+    },
+  });
+});
+
+// POST /api/employees/:id/probation/extend
+exports.extendProbation = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
+  const { newEndDate, reason = '', remarks = '' } = req.body || {};
+
+  if (!newEndDate) {
+    throw new AppError('New probation end date is required', 400, { code: 'NEW_END_DATE_REQUIRED' });
+  }
+  const parsedEnd = new Date(newEndDate);
+  if (Number.isNaN(parsedEnd.getTime())) {
+    throw new AppError('Invalid new probation end date', 400, { code: 'INVALID_DATE' });
+  }
+
+  const finalReason = String(reason || remarks || '').trim();
+  if (!finalReason) {
+    throw new AppError('Reason for probation extension is required', 400, { code: 'REASON_REQUIRED' });
+  }
+
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
+  if (!employee) {
+    throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
+  }
+
+  const previousEndDate = employee.probationEndDate || null;
+  if (!employee.originalProbationEndDate && previousEndDate) {
+    employee.originalProbationEndDate = previousEndDate;
+  }
+
+  employee.probationEndDate = parsedEnd;
+  employee.isProbationCompleted = false;
+  employee.probationStatus = 'Extended';
+  employee.probationNotifiedStage = '';
+
+  if (!Array.isArray(employee.probationHistory)) employee.probationHistory = [];
+  employee.probationHistory.push({
+    action: 'extend',
+    previousEndDate,
+    newEndDate: parsedEnd,
+    remarks: finalReason,
+    performedBy: req.user.id,
+    performedAt: new Date(),
+  });
+
+  await employee.save({ validateBeforeSave: false });
+
+  const formattedDate = parsedEnd.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  const title = 'Probation Extended';
+  const message = `Your probation period has been extended to ${formattedDate}. Reason: ${finalReason}`;
+  Notification.create({
+    user: employee._id,
+    organization: employee.organization || getTenantId(req),
+    type: 'general',
+    title,
+    message,
+    metadata: { category: 'probation', action: 'extend', newEndDate: parsedEnd.toISOString() },
+  }).catch(() => {});
+  sendFcmToUsers({
+    userIds: [String(employee._id)],
+    title,
+    body: message,
+    type: 'general',
+    data: { type: 'probation', action: 'extend' },
+  }).catch(() => {});
+
+  res.status(200).json({
+    success: true,
+    message: 'Probation period extended successfully (leaves not credited until confirmed).',
+    data: {
+      employeeId: employee.employeeId,
+      originalProbationEndDate: employee.originalProbationEndDate,
+      probationEndDate: employee.probationEndDate,
+      probationStatus: employee.probationStatus,
+      isProbationCompleted: employee.isProbationCompleted,
+    },
+  });
+});
+
+// POST /api/employees/:id/probation/pending-review
+exports.markProbationPendingReview = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  assertValidObjectId(id, 'employee id');
+  const tenantFilter = getTenantFilter(req);
+  const { remarks = '' } = req.body || {};
+
+  const employee = await User.findOne({ _id: id, ...tenantFilter });
+  if (!employee) {
+    throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
+  }
+
+  employee.isProbationCompleted = false;
+  employee.probationStatus = 'Pending Review';
+  if (!Array.isArray(employee.probationHistory)) employee.probationHistory = [];
+  employee.probationHistory.push({
+    action: 'pending_review',
+    previousEndDate: employee.probationEndDate || null,
+    newEndDate: employee.probationEndDate || null,
+    remarks: String(remarks || '').trim() || 'Marked as Pending Review by HR',
+    performedBy: req.user.id,
+    performedAt: new Date(),
+  });
+
+  await employee.save({ validateBeforeSave: false });
+
+  res.status(200).json({
+    success: true,
+    message: 'Employee marked as Pending Review.',
+    data: {
+      employeeId: employee.employeeId,
+      probationStatus: employee.probationStatus,
+      isProbationCompleted: employee.isProbationCompleted,
+    },
   });
 });

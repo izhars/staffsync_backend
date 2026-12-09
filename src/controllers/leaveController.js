@@ -5,6 +5,7 @@ const Leave = require('../models/Leave');
 const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { isSiteEmployee } = require('../utils/employeeType');
 const {
   LEAVE_TYPES, LEAVE_STATUS, LEAVE_DURATION, HALF_DAY_TYPE,
 } = require('../constants/leave');
@@ -74,13 +75,25 @@ exports.applyLeave = async (req, res) => {
     }
 
     const user = await User.findById(actorId(req)).select(
-      'firstName lastName employeeId email role department reportingManager leaveBalance probationEndDate lastCasualResetYear leaveCreditedAt leaveHistory'
+      'firstName lastName employeeId employeeType email role department reportingManager leaveBalance probationEndDate isProbationCompleted lastCasualResetYear leaveCreditedAt leaveHistory'
     );
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
+    const siteEmployee = isSiteEmployee(user);
+    if (siteEmployee && leaveType === LEAVE_TYPES.COMBO) {
+      return res.status(403).json({
+        success: false,
+        message: 'Site employees (SCAIPLS) are not eligible for Combo Off leave.',
+      });
+    }
+
     await leaveService.syncYearEndCasualReset(user);
 
-    if (user.probationEndDate && moment().tz(TZ).isBefore(moment(user.probationEndDate).tz(TZ))) {
+    if (
+      !user.isProbationCompleted &&
+      user.probationEndDate &&
+      moment().tz(TZ).isBefore(moment(user.probationEndDate).tz(TZ))
+    ) {
       return res.status(400).json({
         success: false,
         message: 'You are on probation. Leave is not allowed until probation completes.',
@@ -99,7 +112,7 @@ exports.applyLeave = async (req, res) => {
     let computed;
     try {
       computed = await leaveService.validateAndComputeLeaveDays({
-        start, end, leaveDuration, halfDayType,
+        start, end, leaveDuration, halfDayType, includeWeekends: siteEmployee,
       });
     } catch (err) { return handleValidationError(res, err); }
 
@@ -448,7 +461,9 @@ exports.approveLeave = async (req, res) => {
           { session }
         );
 
-        await leaveService.markAttendanceForLeave(leave, session);
+        await leaveService.markAttendanceForLeave(leave, session, {
+          includeWeekends: isSiteEmployee(leave.employee),
+        });
       });
       await session.endSession();
     } catch (txErr) {

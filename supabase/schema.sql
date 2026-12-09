@@ -1,6 +1,6 @@
 -- ============================================================================
 -- StaffSync Full PostgreSQL Schema for Supabase
--- Generated from 64 Mongoose models
+-- Generated from 66 Mongoose models
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -519,6 +519,7 @@ CREATE INDEX IF NOT EXISTS "idx_notificationpreferences_doc_gin" ON public."noti
 -- Model: Onboarding -> Table: onboardings
 CREATE TABLE IF NOT EXISTS public."onboardings" (
   id TEXT PRIMARY KEY,
+  organization TEXT,
   employee TEXT,
   status TEXT,
   doc JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -526,6 +527,7 @@ CREATE TABLE IF NOT EXISTS public."onboardings" (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 ALTER TABLE public."onboardings" ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS "idx_onboardings_org" ON public."onboardings" (organization);
 CREATE INDEX IF NOT EXISTS "idx_onboardings_status" ON public."onboardings" (status);
 CREATE INDEX IF NOT EXISTS "idx_onboardings_doc_gin" ON public."onboardings" USING GIN (doc);
 
@@ -632,6 +634,22 @@ ALTER TABLE public."pollvotes" ENABLE ROW LEVEL SECURITY;
 CREATE INDEX IF NOT EXISTS "idx_pollvotes_org" ON public."pollvotes" (organization);
 CREATE INDEX IF NOT EXISTS "idx_pollvotes_doc_gin" ON public."pollvotes" USING GIN (doc);
 
+-- Model: PreOnboarding -> Table: preonboardings
+CREATE TABLE IF NOT EXISTS public."preonboardings" (
+  id TEXT PRIMARY KEY,
+  organization TEXT,
+  email TEXT,
+  status TEXT,
+  doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE public."preonboardings" ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS "idx_preonboardings_org" ON public."preonboardings" (organization);
+CREATE INDEX IF NOT EXISTS "idx_preonboardings_status" ON public."preonboardings" (status);
+CREATE INDEX IF NOT EXISTS "idx_preonboardings_email" ON public."preonboardings" (email);
+CREATE INDEX IF NOT EXISTS "idx_preonboardings_doc_gin" ON public."preonboardings" USING GIN (doc);
+
 -- Model: ProfileLog -> Table: profilelogs
 CREATE TABLE IF NOT EXISTS public."profilelogs" (
   id TEXT PRIMARY KEY,
@@ -712,6 +730,21 @@ ALTER TABLE public."reimbursements" ENABLE ROW LEVEL SECURITY;
 CREATE INDEX IF NOT EXISTS "idx_reimbursements_org" ON public."reimbursements" (organization);
 CREATE INDEX IF NOT EXISTS "idx_reimbursements_status" ON public."reimbursements" (status);
 CREATE INDEX IF NOT EXISTS "idx_reimbursements_doc_gin" ON public."reimbursements" USING GIN (doc);
+
+-- Model: Resignation -> Table: resignations
+CREATE TABLE IF NOT EXISTS public."resignations" (
+  id TEXT PRIMARY KEY,
+  organization TEXT,
+  employee TEXT,
+  status TEXT,
+  doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE public."resignations" ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS "idx_resignations_org" ON public."resignations" (organization);
+CREATE INDEX IF NOT EXISTS "idx_resignations_status" ON public."resignations" (status);
+CREATE INDEX IF NOT EXISTS "idx_resignations_doc_gin" ON public."resignations" USING GIN (doc);
 
 -- Model: RestrictedHolidayUsage -> Table: restrictedholidayusages
 CREATE TABLE IF NOT EXISTS public."restrictedholidayusages" (

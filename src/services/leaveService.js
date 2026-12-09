@@ -22,8 +22,10 @@ class LeaveValidationError extends Error {
   }
 }
 
-/** Total working days for a leave request, respecting weekends + mandatory holidays. */
-const calculateWorkingDays = ({ start, end, leaveDuration, halfDayType, mandatorySet }) => {
+/** Total working days for a leave request, respecting weekends (unless includeWeekends=true for Site employees) + mandatory holidays. */
+const calculateWorkingDays = ({
+  start, end, leaveDuration, halfDayType, mandatorySet, includeWeekends = false,
+}) => {
   if (leaveDuration === LEAVE_DURATION.HALF) {
     if (!start.isSame(end, 'day')) {
       throw new LeaveValidationError('Half-day leave can only be applied for a single day.');
@@ -32,7 +34,7 @@ const calculateWorkingDays = ({ start, end, leaveDuration, halfDayType, mandator
       throw new LeaveValidationError('halfDayType must be "first_half" or "second_half".');
     }
     const key = start.format('YYYY-MM-DD');
-    if (isWeekendKey(key)) {
+    if (!includeWeekends && isWeekendKey(key)) {
       throw new LeaveValidationError('Half-day leave cannot be applied on a weekend.');
     }
     if (mandatorySet.has(key)) {
@@ -42,7 +44,7 @@ const calculateWorkingDays = ({ start, end, leaveDuration, halfDayType, mandator
   }
 
   const keys = buildLeaveDayKeys(start, end, mandatorySet);
-  return keys.reduce((acc, k) => acc + (isWeekendKey(k) ? 0 : 1), 0);
+  return keys.reduce((acc, k) => acc + (!includeWeekends && isWeekendKey(k) ? 0 : 1), 0);
 };
 
 /**
@@ -50,7 +52,7 @@ const calculateWorkingDays = ({ start, end, leaveDuration, halfDayType, mandator
  *   { totalDays, leaveDayKeys, restrictedDatesInLeave, restrictedHolidays, mandatorySet }
  */
 const validateAndComputeLeaveDays = async ({
-  start, end, leaveDuration, halfDayType,
+  start, end, leaveDuration, halfDayType, includeWeekends = false,
 }) => {
   const holidays = await Holiday.find({
     date: { $gte: start.toDate(), $lte: end.endOf('day').toDate() },
@@ -64,7 +66,7 @@ const validateAndComputeLeaveDays = async ({
   const restrictedSet = new Set(restrictedHolidays.map((h) => toISTKey(h.date)));
 
   const totalDays = calculateWorkingDays({
-    start, end, leaveDuration, halfDayType, mandatorySet,
+    start, end, leaveDuration, halfDayType, mandatorySet, includeWeekends,
   });
 
   if (totalDays === 0) {
@@ -76,7 +78,7 @@ const validateAndComputeLeaveDays = async ({
 
   const leaveDayKeys = leaveDuration === LEAVE_DURATION.HALF
     ? [start.format('YYYY-MM-DD')]
-    : buildLeaveDayKeys(start, end, mandatorySet).filter((k) => !isWeekendKey(k));
+    : buildLeaveDayKeys(start, end, mandatorySet).filter((k) => includeWeekends || !isWeekendKey(k));
 
   const restrictedDatesInLeave = leaveDayKeys.filter((k) => restrictedSet.has(k));
 
@@ -195,7 +197,7 @@ const releaseRestrictedHolidayUsage = async ({ userId, leaveId }) => {
 };
 
 /** Marks attendance for every working day in an approved leave. */
-const markAttendanceForLeave = async (leave, session = null) => {
+const markAttendanceForLeave = async (leave, session = null, { includeWeekends = false } = {}) => {
   const cur = moment(leave.startDate).tz(TZ).startOf('day');
   const last = moment(leave.endDate).tz(TZ).startOf('day');
   const status = leave.leaveDuration === LEAVE_DURATION.HALF
@@ -207,7 +209,7 @@ const markAttendanceForLeave = async (leave, session = null) => {
   const ops = [];
   while (cur.isSameOrBefore(last, 'day')) {
     const key = cur.format('YYYY-MM-DD');
-    if (isWeekendKey(key)) { cur.add(1, 'day'); continue; }
+    if (!includeWeekends && isWeekendKey(key)) { cur.add(1, 'day'); continue; }
     ops.push({
       updateOne: {
         filter: { employee: leave.employee, date: cur.toDate() },

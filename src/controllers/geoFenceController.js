@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Department = require('../models/Department');
 const mongoose = require('mongoose');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { NON_ADMIN_ROLES } = require('../constants/roles');
 
 // ─────────────────────────────────────────────────────────────
 // Helpers
@@ -480,7 +481,11 @@ exports.getAssignableUsers = async (req, res) => {
     const { search } = req.query;
     const tenantFilter = getTenantFilter(req);
 
-    const empQuery = { isActive: { $ne: false }, ...tenantFilter };
+    const empQuery = {
+      isActive: { $ne: false },
+      role: { $in: NON_ADMIN_ROLES },
+      ...tenantFilter,
+    };
     if (search) {
       empQuery.$or = [
         { firstName: { $regex: search, $options: 'i' } },

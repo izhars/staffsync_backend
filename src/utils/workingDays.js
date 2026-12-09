@@ -1,15 +1,21 @@
 // utils/workingDays.js
+const { isSiteEmployee } = require('./employeeType');
+
 const ALL_DAYS = [
   'monday', 'tuesday', 'wednesday', 'thursday',
   'friday', 'saturday', 'sunday',
 ];
 
 /**
- * Returns the array of working days for a user based on their weekendType.
+ * Returns the array of working days for a user based on their employeeType & weekendType.
+ * - Site employees (`SCAIPLS...` / weekendType === 'none') → all 7 days (no Sunday/Sat-Sun Off)
  * - 'sunday'          → Mon–Sat (only Sunday off)
  * - 'saturday_sunday' → Mon–Fri (Sat + Sun off)
  */
 function getWorkingDays(user) {
+  if (user && (isSiteEmployee(user) || user.weekendType === 'none')) {
+    return [...ALL_DAYS];
+  }
   if (!user || !user.weekendType) {
     return ALL_DAYS.filter((d) => d !== 'sunday');
   }

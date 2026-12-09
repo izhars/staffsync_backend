@@ -129,20 +129,81 @@ const cronTasks = {
       const now = nowOverride ? new Date(nowOverride) : new Date();
       const currentYear = moment(now).tz('Asia/Kolkata').year();
 
-      // 1. Auto-complete probation for employees whose 6-month probationEndDate has passed
-      const dueProbationUsers = await User.find({
+      // 1. Notify HR for upcoming probation completion (<= 7 days) and move expired probations to Pending Review
+      const sevenDaysFromNow = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const upcomingOrDueUsers = await User.find({
         isActive: true,
         status: 'active',
         role: { $nin: ADMIN_ROLES },
         isProbationCompleted: false,
-        probationEndDate: { $lte: now },
+        probationEndDate: { $lte: sevenDaysFromNow },
       });
-      for (const emp of dueProbationUsers) {
-        emp.isProbationCompleted = true;
-        if (!emp.leaveCreditedAt) {
-          emp.leaveCreditedAt = emp.probationEndDate;
+
+      const Notification = require('../models/Notification');
+      const { sendFcmToUsers } = require('../firebase/notificationService');
+
+      // Cache HR recipients per org so we notify cleanly without N+1 queries
+      const hrCache = new Map();
+      const getOrgHrIds = async (orgId) => {
+        const key = String(orgId || 'global');
+        if (hrCache.has(key)) return hrCache.get(key);
+        const hrs = await User.find({
+          ...(orgId ? { organization: orgId } : {}),
+          role: { $in: ['hr_admin', 'hr', 'superadmin'] },
+          isActive: true,
+        }).select('_id').lean();
+        const ids = hrs.map((h) => String(h._id));
+        hrCache.set(key, ids);
+        return ids;
+      };
+
+      let movedToReview = 0;
+      for (const emp of upcomingOrDueUsers) {
+        const isDue = emp.probationEndDate && new Date(emp.probationEndDate) <= now;
+        const stageNeeded = isDue ? 'ended' : 'upcoming';
+        let dirty = false;
+
+        if (isDue && emp.probationStatus === 'In Probation') {
+          emp.probationStatus = 'Pending Review';
+          movedToReview++;
+          dirty = true;
         }
-        await emp.save({ validateBeforeSave: false });
+
+        if (emp.probationNotifiedStage !== stageNeeded) {
+          emp.probationNotifiedStage = stageNeeded;
+          dirty = true;
+
+          const hrIds = await getOrgHrIds(emp.organization);
+          if (hrIds.length > 0) {
+            const empName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.employeeId;
+            const title = isDue ? 'Probation Review Required' : 'Probation Ending Soon';
+            const body = isDue
+              ? `${empName} (${emp.employeeId}) has completed their probation period and is awaiting HR confirmation.`
+              : `${empName} (${emp.employeeId}) probation ends on ${moment(emp.probationEndDate).tz('Asia/Kolkata').format('DD MMM YYYY')}.`;
+
+            for (const hrId of hrIds) {
+              Notification.create({
+                user: hrId,
+                organization: emp.organization,
+                type: 'general',
+                title,
+                message: body,
+                metadata: { category: 'probation', employeeId: String(emp._id), stage: stageNeeded },
+              }).catch(() => {});
+            }
+            sendFcmToUsers({
+              userIds: hrIds,
+              title,
+              body,
+              type: 'general',
+              data: { type: 'probation', employeeId: String(emp._id), stage: stageNeeded },
+            }).catch(() => {});
+          }
+        }
+
+        if (dirty) {
+          await emp.save({ validateBeforeSave: false });
+        }
       }
 
       // 2. Credit 2 casual leaves for every completed month post-probation
@@ -204,7 +265,7 @@ const cronTasks = {
         }
       }
 
-      return { success: true, credited, skipped, probationCompleted: dueProbationUsers.length };
+      return { success: true, credited, skipped, movedToReview };
     } catch (error) {
       console.error('❌ Error crediting monthly casual leave:', error);
       return { success: false, error: error.message };

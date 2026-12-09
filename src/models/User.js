@@ -1,6 +1,7 @@
 // models/User.js
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const { resolveEmployeeType } = require('../utils/employeeType');
 const Session = require('./Session');
 require('./Organization');
 const jwt = require('jsonwebtoken');
@@ -134,11 +135,17 @@ const userSchema = new mongoose.Schema(
     },
     weekendType: {
       type: String,
-      enum: ['sunday', 'saturday_sunday'],
+      enum: ['sunday', 'saturday_sunday', 'none'],
       default: 'sunday',
       required: function () {
         return !ADMIN_ROLES.includes(this.role);
       },
+    },
+    employeeType: {
+      type: String,
+      enum: ['office', 'site'],
+      default: 'office',
+      index: true,
     },
     status: {
       type: String,
@@ -158,7 +165,24 @@ const userSchema = new mongoose.Schema(
     probationPeriodMonths: { type: Number, default: 6, min: 0 },
     probationStartDate: { type: Date },
     probationEndDate: { type: Date },
+    originalProbationEndDate: { type: Date },
+    probationStatus: {
+      type: String,
+      enum: ['In Probation', 'Extended', 'Pending Review', 'Confirmed'],
+      default: 'In Probation',
+      index: true,
+    },
     isProbationCompleted: { type: Boolean, default: false, index: true },
+    probationLeaveCredited: { type: Boolean, default: false },
+    probationNotifiedStage: { type: String, default: '' },
+    probationHistory: [{
+      action: { type: String, enum: ['confirm', 'extend', 'pending_review', 'note'] },
+      previousEndDate: { type: Date },
+      newEndDate: { type: Date },
+      remarks: { type: String, default: '' },
+      performedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      performedAt: { type: Date, default: Date.now },
+    }],
 
     dateOfLeaving: Date,
     phone: {
@@ -534,6 +558,22 @@ userSchema.pre('save', function (next) {
     this.probationStartDate = undefined;
     this.probationEndDate = undefined;
     this.isProbationCompleted = true;
+    return next();
+  }
+
+  // Auto-detect Office ('SCAIPLH') vs Site ('SCAIPLS') from employeeId prefix
+  this.employeeType = resolveEmployeeType(this.employeeId);
+  if (this.employeeType === 'site') {
+    this.weekendType = 'none';
+  } else if (!this.weekendType || this.weekendType === 'none') {
+    this.weekendType = 'sunday';
+  }
+
+  if (this.probationEndDate && !this.originalProbationEndDate) {
+    this.originalProbationEndDate = this.probationEndDate;
+  }
+  if (this.isProbationCompleted && this.probationStatus !== 'Confirmed') {
+    this.probationStatus = 'Confirmed';
   }
   next();
 });

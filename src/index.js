@@ -48,6 +48,8 @@ const routes = [
   { path: '/shifts', router: require('./routes/shiftsRoutes') },
   { path: '/test_notifications', router: require('./routes/notifications.test') },
   { path: '/onboarding', router: require('./routes/onboardingRoutes') },
+  { path: '/pre-onboarding', router: require('./routes/preOnboardingRoutes') },
+  { path: '/resignations', router: require('./routes/resignationRoutes') },
   { path: '/recruitment', router: require('./routes/recruitmentRoutes') },
   { path: '/dev', router: require('./routes/devRoutes') },
   { path: '/notifications-preferences', router: require('./routes/notificationPrefrenceRoutes') },

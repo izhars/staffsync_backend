@@ -13,6 +13,10 @@ const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('../
 const DRY_RUN = process.argv.includes('--dry-run');
 const SKIP_MEDIA = process.argv.includes('--skip-media');
 const SWITCH_ENV = process.argv.includes('--switch-env');
+const ONLY_ARG = process.argv.find((a) => a.startsWith('--only='));
+const ONLY_TABLES = ONLY_ARG
+  ? new Set(ONLY_ARG.slice('--only='.length).split(',').map((s) => s.trim()).filter(Boolean))
+  : null;
 
 const mediaUrlCache = new Map();
 
@@ -177,6 +181,7 @@ async function run() {
   for (const modelName of modelNames) {
     const model = mongoose.model(modelName);
     const table = model.collection.collectionName;
+    if (ONLY_TABLES && !ONLY_TABLES.has(table)) continue;
     const rawDocs = await db.collection(table).find({}).toArray();
     stats.collections++;
     stats.docsRead += rawDocs.length;
