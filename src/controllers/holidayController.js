@@ -15,6 +15,29 @@ function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function normalizeHolidayName(name) {
+  return String(name || '')
+    .trim()
+    .replace(/\b(19|20)\d{2}\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function copyHolidayImage(image) {
+  if (!image?.url) return null;
+  return {
+    url: image.url,
+    publicId: image.publicId || null,
+    format: image.format || null,
+    bytes: image.bytes ?? null,
+    width: image.width ?? null,
+    height: image.height ?? null,
+    originalFilename: image.originalFilename || null,
+    uploadedAt: image.uploadedAt || new Date()
+  };
+}
+
 /**
  * Find the most recent holiday with the same name in the tenant that already has an image.
  * Returns a clean image object to copy onto a newly created holiday, or null if none exists.
@@ -37,18 +60,80 @@ async function findReusableHolidayImage(name, tenantFilter, session = null) {
   }
 
   const match = await query;
-  if (!match?.image?.url) return null;
+  if (match?.image?.url) {
+    return copyHolidayImage(match.image);
+  }
 
-  return {
-    url: match.image.url,
-    publicId: match.image.publicId || null,
-    format: match.image.format || null,
-    bytes: match.image.bytes ?? null,
-    width: match.image.width ?? null,
-    height: match.image.height ?? null,
-    originalFilename: match.image.originalFilename || null,
-    uploadedAt: match.image.uploadedAt || new Date()
-  };
+  const normalized = normalizeHolidayName(trimmedName);
+  if (!normalized) return null;
+
+  let fallbackQuery = Holiday.find({
+    ...tenantFilter,
+    'image.url': { $exists: true, $nin: [null, ''] }
+  })
+    .sort({ date: -1, createdAt: -1 })
+    .select('name image')
+    .lean();
+
+  if (session) {
+    fallbackQuery = fallbackQuery.session(session);
+  }
+
+  const candidates = await fallbackQuery;
+  const fallbackMatch = candidates.find(
+    (c) => normalizeHolidayName(c.name) === normalized
+  );
+  return fallbackMatch ? copyHolidayImage(fallbackMatch.image) : null;
+}
+
+/**
+ * Populate missing holiday images from matching holidays in the same tenant at read time.
+ * Mutates Mongoose documents in-place so virtuals (hasImage, imageThumbnail) reflect the image.
+ */
+async function attachReusableHolidayImages(holidays, tenantFilter) {
+  const list = Array.isArray(holidays) ? holidays : (holidays ? [holidays] : []);
+  const missing = list.filter((h) => h && (!h.image || !h.image.url));
+  if (missing.length === 0) return holidays;
+
+  const candidates = await Holiday.find({
+    ...tenantFilter,
+    'image.url': { $exists: true, $nin: [null, ''] }
+  })
+    .sort({ date: -1, createdAt: -1 })
+    .select('name image')
+    .lean();
+
+  if (candidates.length === 0) return holidays;
+
+  const exactMap = new Map();
+  const normalizedMap = new Map();
+
+  for (const c of candidates) {
+    const exactKey = String(c.name || '').trim().toLowerCase();
+    const normKey = normalizeHolidayName(c.name);
+    if (exactKey && !exactMap.has(exactKey)) {
+      exactMap.set(exactKey, c.image);
+    }
+    if (normKey && !normalizedMap.has(normKey)) {
+      normalizedMap.set(normKey, c.image);
+    }
+  }
+
+  for (const h of missing) {
+    const exactKey = String(h.name || '').trim().toLowerCase();
+    const normKey = normalizeHolidayName(h.name);
+    const matched = exactMap.get(exactKey) || normalizedMap.get(normKey);
+    if (matched) {
+      const copied = copyHolidayImage(matched);
+      if (typeof h.set === 'function') {
+        h.set('image', copied);
+      } else {
+        h.image = copied;
+      }
+    }
+  }
+
+  return holidays;
 }
 
 /**
@@ -202,6 +287,8 @@ exports.getTodayHoliday = async (req, res) => {
         data: null
       });
     }
+
+    await attachReusableHolidayImages(holiday, tenantFilter);
 
     res.json({
       success: true,
@@ -510,6 +597,8 @@ exports.getHolidays = async (req, res) => {
       .sort({ date: 1 })
       .select('-__v');
 
+    await attachReusableHolidayImages(holidays, tenantFilter);
+
     res.json({
       success: true,
       count: holidays.length,
@@ -539,10 +628,11 @@ exports.getHolidaysByYear = async (req, res) => {
     const startDate = new Date(parseInt(year), 0, 1);
     const endDate = new Date(parseInt(year) + 1, 0, 1);
 
+    const tenantFilter = getTenantFilter(req);
     let filter = {
       date: { $gte: startDate, $lt: endDate },
       isActive: true,
-      ...getTenantFilter(req),
+      ...tenantFilter,
     };
 
     if (type) filter.type = type;
@@ -558,6 +648,8 @@ exports.getHolidaysByYear = async (req, res) => {
       .find(filter)
       .sort({ date: 1 })
       .select('-__v');
+
+    await attachReusableHolidayImages(holidays, tenantFilter);
 
     res.json({
       year: parseInt(year),
@@ -578,13 +670,16 @@ exports.getUpcomingHolidays = async (req, res) => {
     const thirtyDaysFromNow = new Date(today);
     thirtyDaysFromNow.setDate(today.getDate() + 30);
 
+    const tenantFilter = getTenantFilter(req);
     const holidays = await Holiday.find({
       date: { $gte: today, $lte: thirtyDaysFromNow },
       isActive: true,
-      ...getTenantFilter(req),
+      ...tenantFilter,
     })
       .sort({ date: 1 })
       .select('-__v');
+
+    await attachReusableHolidayImages(holidays, tenantFilter);
 
     res.json({
       period: {
@@ -612,13 +707,16 @@ exports.getHolidaysByType = async (req, res) => {
       });
     }
 
+    const tenantFilter = getTenantFilter(req);
     const holidays = await Holiday.find({
       type,
       isActive: true,
-      ...getTenantFilter(req),
+      ...tenantFilter,
     })
       .sort({ date: 1 })
       .select('-__v');
+
+    await attachReusableHolidayImages(holidays, tenantFilter);
 
     res.json({
       type,
@@ -640,6 +738,8 @@ exports.getHolidayById = async (req, res) => {
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
+
+    await attachReusableHolidayImages(holiday, tenantFilter);
 
     res.json(holiday);
   } catch (error) {
@@ -1112,7 +1212,8 @@ exports.getHolidaysByCategory = async (req, res) => {
       });
     }
 
-    const filter = { category, isActive: true, ...getTenantFilter(req) };
+    const tenantFilter = getTenantFilter(req);
+    const filter = { category, isActive: true, ...tenantFilter };
 
     if (year) {
       const startDate = new Date(parseInt(year), 0, 1);
@@ -1123,6 +1224,8 @@ exports.getHolidaysByCategory = async (req, res) => {
     const holidays = await Holiday.find(filter)
       .sort({ date: 1 })
       .select('-__v');
+
+    await attachReusableHolidayImages(holidays, tenantFilter);
 
     res.json({
       success: true,
@@ -1163,6 +1266,8 @@ exports.getRestrictedHolidaySummary = async (req, res) => {
       date: { $gte: startDate, $lt: endDate },
       ...tenantFilter,
     }).sort({ date: 1 }).select('-__v');
+
+    await attachReusableHolidayImages([...restrictedHolidays, ...mandatoryHolidays], tenantFilter);
 
     // Calculate employee's own usage for the requested year if authenticated
     let myUsage = null;
@@ -1267,6 +1372,8 @@ exports.getHolidayImage = async (req, res) => {
     if (!holiday) {
       return res.status(404).json({ message: 'Holiday not found' });
     }
+
+    await attachReusableHolidayImages(holiday, tenantFilter);
 
     if (!holiday.image || !holiday.image.url) {
       return res.status(404).json({ message: 'Holiday has no image' });
