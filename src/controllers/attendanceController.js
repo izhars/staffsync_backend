@@ -13,7 +13,7 @@ const { isWithinAnyGeoFence } = require('../utils/geoFence');
 const { ACCESS_ROLES, NON_ADMIN_ROLES } = require('../constants/roles');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { onPunchIn, onPunchOut } = require('../utils/attendanceNotifications');
-const { sendNotification } = require('../firebase/notificationService');
+const { sendNotification, sendRoleBasedNotification } = require('../firebase/notificationService');
 const {
   evaluatePunchVerification,
   PRIVILEGED_ROLES,
@@ -509,6 +509,49 @@ exports.checkIn = async (req, res) => {
         quota: restrictedHolidayQuota,
         remaining: Math.max(0, restrictedHolidayQuota - usedCount),
       };
+    }
+
+    // ── 8c. Check pending leave conflict on punch-in ──────────────────
+    try {
+      const pendingLeavesToday = await Leave.find({
+        employee: req.user.id,
+        status: 'pending',
+        startDate: { $lte: tomorrowStart },
+        endDate: { $gte: todayStart },
+      });
+      for (const lv of pendingLeavesToday) {
+        const conflictsWithPunch =
+          lv.leaveDuration === 'full' ||
+          (lv.leaveDuration === 'half' && lv.halfDayType === 'first_half');
+        if (conflictsWithPunch) {
+          lv.attendanceConflict = {
+            hasConflict: true,
+            reason: `Employee punched in at ${formatISTTime(checkInTime)} while ${lv.leaveDuration === 'half' ? 'First Half' : 'Full Day'} leave was pending`,
+            detectedAt: new Date(),
+            punchedInAt: checkInTime,
+          };
+          lv.auditLogs = lv.auditLogs || [];
+          lv.auditLogs.push({
+            action: 'attendance_conflict_detected',
+            performedBy: req.user.id,
+            previousStatus: lv.status,
+            newStatus: lv.status,
+            details: lv.attendanceConflict.reason,
+          });
+          await lv.save();
+          sendRoleBasedNotification({
+            title: 'Leave vs Attendance Conflict',
+            message: `${req.user.firstName || ''} ${req.user.lastName || ''} punched in at ${formatISTTime(checkInTime)} while a ${lv.leaveDuration === 'half' ? 'First Half' : 'Full Day'} leave request is pending.`,
+            type: 'leave',
+            targetRoles: [ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN],
+            targetUsers: req.user.reportingManager ? [req.user.reportingManager] : [],
+            meta: { leaveId: lv._id, employeeId: req.user.id },
+            createdBy: req.user.id,
+          }).catch(() => {});
+        }
+      }
+    } catch (conflictErr) {
+      console.warn('⚠️ Pending leave conflict check failed:', conflictErr.message);
     }
 
     // ✅ Fire punch-in confirmation notification (fire-and-forget)

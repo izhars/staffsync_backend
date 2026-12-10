@@ -1,7 +1,4 @@
-version: '3.8'
-
 services:
-  # StaffSync Backend Node.js API Service
   api:
     build:
       context: .
@@ -10,33 +7,54 @@ services:
     restart: always
     ports:
       - "7000:7000"
+    env_file:
+      - .env
     environment:
       - NODE_ENV=production
       - PORT=7000
-      - MONGO_URI=mongodb://mongo:27017/staffsync
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - JWT_SECRET=${JWT_SECRET:-production-super-secret-jwt-key-replace-me}
-      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-production-super-secret-refresh-key-replace-me}
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
     depends_on:
-      mongo:
-        condition: service_healthy
       redis:
         condition: service_healthy
     volumes:
       - uploads-data:/app/uploads
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:7000/api/health"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:7000/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 25s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
 
-  # Primary Database: MongoDB
+  redis:
+    image: redis:7-alpine
+    container_name: staffsync-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional local MongoDB (only starts with: docker compose --profile local-mongo up -d)
   mongo:
     image: mongo:7.0
     container_name: staffsync-mongo
     restart: always
+    profiles: ["local-mongo"]
     ports:
       - "27017:27017"
     volumes:
@@ -47,26 +65,16 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-
-  # Distributed Cache, Pub/Sub & Queues: Redis
-  redis:
-    image: redis:7-alpine
-    container_name: staffsync-redis
-    restart: always
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
-  mongo-data:
+  uploads-data:
     driver: local
   redis-data:
     driver: local
-  uploads-data:
+  mongo-data:
     driver: local

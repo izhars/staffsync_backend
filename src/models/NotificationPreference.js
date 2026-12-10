@@ -4,7 +4,7 @@ const mongoose = require('mongoose');
 const CATEGORY_KEYS = [
   'attendance', 'leave', 'payroll', 'announcements', 'tasks', 'expenses', 'assets',
   'celebrations', 'security', 'messages', 'calls', 'employeeInteractions',
-  'scheduleUpdates', 'onboarding', 'tickets',
+  'scheduleUpdates', 'onboarding', 'tickets', 'polls',
 ];
 
 // notification `type` -> preference category. Types not listed are always delivered.
@@ -68,6 +68,9 @@ const TYPE_TO_CATEGORY = Object.freeze({
 
   ticket: 'tickets',
   tickets: 'tickets',
+
+  poll: 'polls',
+  polls: 'polls',
 });
 
 const resolveCategory = (type) => {

@@ -7,7 +7,7 @@ const User = require('../models/User');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { isSiteEmployee } = require('../utils/employeeType');
 const {
-  LEAVE_TYPES, LEAVE_STATUS, LEAVE_DURATION, HALF_DAY_TYPE,
+  LEAVE_TYPES, LEAVE_STATUS, LEAVE_DURATION, HALF_DAY_TYPE, ATTENDANCE_STATUS,
 } = require('../constants/leave');
 const { ACCESS_ROLES, isManager, normalizeRoleName } = require('../constants/roles');
 const { canActOnLeave } = require('../utils/leavePermissions');
@@ -74,9 +74,9 @@ exports.applyLeave = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Combo leave cannot be half-day.' });
     }
 
-    const user = await User.findById(actorId(req)).select(
-      'firstName lastName employeeId employeeType email role department reportingManager leaveBalance probationEndDate isProbationCompleted lastCasualResetYear leaveCreditedAt leaveHistory'
-    );
+    const user = await User.findById(actorId(req))
+      .select('firstName lastName employeeId employeeType email role department reportingManager shift leaveBalance probationEndDate isProbationCompleted lastCasualResetYear leaveCreditedAt leaveHistory')
+      .populate('shift', 'endTime name');
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
     const siteEmployee = isSiteEmployee(user);
@@ -159,6 +159,7 @@ exports.applyLeave = async (req, res) => {
 
     // ---- Create ----
     const orgId = getTenantId(req);
+    const approvalDeadline = leaveService.computeApprovalDeadline(endDateObj, user.shift);
     const leave = await Leave.create({
       employee: user._id,
       ...(orgId ? { organization: orgId } : {}),
@@ -170,6 +171,22 @@ exports.applyLeave = async (req, res) => {
       totalDays,
       reason: sanitizeText(reason, 2000),
       documents: sanitizeDocumentUrls(documents),
+      approvalDeadline,
+      balanceDeducted: false,
+      auditLogs: [
+        {
+          action: 'applied',
+          performedBy: user._id,
+          performedByName: `${user.firstName} ${user.lastName}`.trim(),
+          newStatus: LEAVE_STATUS.PENDING,
+          attendanceStatusApplied: ATTENDANCE_STATUS.LEAVE_PENDING,
+          details: `Applied ${leaveDuration}${halfDayType ? ` (${halfDayType})` : ''} ${leaveType} leave. Approval deadline: ${toISTDisplay(approvalDeadline)}`,
+        },
+      ],
+    });
+
+    await leaveService.markPendingAttendanceForLeave(leave, null, {
+      includeWeekends: siteEmployee,
     });
 
     await leave.populate(
@@ -339,7 +356,17 @@ exports.cancelLeave = async (req, res) => {
         leave.status = LEAVE_STATUS.CANCELLED;
         leave.cancellationReason =
           sanitizeText(req.body.cancellationReason, 500) || 'Cancelled by employee';
+        leave.auditLogs = leave.auditLogs || [];
+        leave.auditLogs.push({
+          action: 'cancelled',
+          performedBy: actorId(req),
+          performedByName: `${leave.employee.firstName} ${leave.employee.lastName}`.trim(),
+          previousStatus: oldStatus,
+          newStatus: LEAVE_STATUS.CANCELLED,
+          remarks: leave.cancellationReason,
+        });
         await leave.save({ session });
+        await leaveService.revertPendingAttendanceForLeave(leave, session);
       });
       await session.endSession();
     } catch (txErr) {
@@ -409,8 +436,27 @@ exports.approveLeave = async (req, res) => {
     );
     if (!leave) return res.status(404).json({ success: false, message: 'Leave not found' });
 
-    if (leave.status !== LEAVE_STATUS.PENDING) {
+    if (leave.status !== LEAVE_STATUS.PENDING || leave.balanceDeducted) {
       return res.status(400).json({ success: false, message: 'Leave already processed' });
+    }
+
+    // Revalidate attendance eligibility during approval (prevent Full Day / First Half approval if employee already punched in)
+    const punchedOnLeave = await Attendance.find({
+      employee: leave.employee._id,
+      date: { $gte: leave.startDate, $lte: leave.endDate },
+      'checkIn.time': { $ne: null },
+    }).lean();
+
+    if (
+      punchedOnLeave.length > 0 &&
+      (leave.leaveDuration === LEAVE_DURATION.FULL ||
+        (leave.leaveDuration === LEAVE_DURATION.HALF && leave.halfDayType === HALF_DAY_TYPE.FIRST))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          'Attendance conflict: employee has already punched in on the leave date. Only Second Half leave can be approved after punch-in.',
+      });
     }
 
     if (!(await canActOnLeave(req.user, leave.employee._id))) {
@@ -447,12 +493,31 @@ exports.approveLeave = async (req, res) => {
       }
     }
 
+    const appliedAttStatus =
+      leave.leaveDuration === LEAVE_DURATION.HALF
+        ? leave.halfDayType === HALF_DAY_TYPE.FIRST
+          ? ATTENDANCE_STATUS.FIRST_HALF_LEAVE
+          : ATTENDANCE_STATUS.SECOND_HALF_LEAVE
+        : ATTENDANCE_STATUS.FULL_DAY_LEAVE;
+
     const session = await mongoose.startSession();
     try {
       await session.withTransaction(async () => {
         leave.status = LEAVE_STATUS.APPROVED;
         leave.approvedBy = actorId(req);
         leave.approvedAt = Date.now();
+        leave.balanceDeducted = true;
+        leave.auditLogs = leave.auditLogs || [];
+        leave.auditLogs.push({
+          action: 'approved',
+          performedBy: actorId(req),
+          performedByName: `${approver.firstName} ${approver.lastName}`.trim(),
+          previousStatus: LEAVE_STATUS.PENDING,
+          newStatus: LEAVE_STATUS.APPROVED,
+          attendanceStatusApplied: appliedAttStatus,
+          remarks: sanitizeText(req.body?.remarks || '', 500),
+          details: `Approved & synced attendance as ${appliedAttStatus}`,
+        });
         await leave.save({ session });
 
         await User.findByIdAndUpdate(
@@ -535,8 +600,27 @@ exports.rejectLeave = async (req, res) => {
     );
     if (!leave) return res.status(404).json({ success: false, message: 'Leave not found' });
 
-    if (leave.status !== LEAVE_STATUS.PENDING) {
+    if (leave.status !== LEAVE_STATUS.PENDING || leave.balanceDeducted) {
       return res.status(400).json({ success: false, message: 'Leave already processed' });
+    }
+
+    // Revalidate attendance eligibility during approval (prevent Full Day / First Half approval if employee already punched in)
+    const punchedOnLeave = await Attendance.find({
+      employee: leave.employee._id,
+      date: { $gte: leave.startDate, $lte: leave.endDate },
+      'checkIn.time': { $ne: null },
+    }).lean();
+
+    if (
+      punchedOnLeave.length > 0 &&
+      (leave.leaveDuration === LEAVE_DURATION.FULL ||
+        (leave.leaveDuration === LEAVE_DURATION.HALF && leave.halfDayType === HALF_DAY_TYPE.FIRST))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          'Attendance conflict: employee has already punched in on the leave date. Only Second Half leave can be approved after punch-in.',
+      });
     }
 
     if (!(await canActOnLeave(req.user, leave.employee._id))) {
@@ -553,7 +637,19 @@ exports.rejectLeave = async (req, res) => {
     leave.approvedBy = actorId(req);
     leave.approvedAt = Date.now();
     leave.rejectionReason = sanitizeText(req.body.rejectionReason, 500) || 'No reason provided';
+    leave.auditLogs = leave.auditLogs || [];
+    leave.auditLogs.push({
+      action: 'rejected',
+      performedBy: actorId(req),
+      performedByName: `${rejecter.firstName} ${rejecter.lastName}`.trim(),
+      previousStatus: LEAVE_STATUS.PENDING,
+      newStatus: LEAVE_STATUS.REJECTED,
+      remarks: leave.rejectionReason,
+      details: 'Rejected by HR/Manager; temporary LEAVE_PENDING reverted to normal attendance rules.',
+    });
     await leave.save();
+
+    await leaveService.revertPendingAttendanceForLeave(leave);
 
     // RH usage was recorded at apply time — release it
     await leaveService.releaseRestrictedHolidayUsage({
@@ -748,9 +844,39 @@ exports.getAllLeaves = async (req, res) => {
     const leaves = await Leave.find(query)
       .sort({ createdAt: -1 })
       .populate('employee', 'firstName lastName employeeId email department profilePicture')
-      .populate('approvedBy', 'firstName lastName email');
+      .populate('approvedBy', 'firstName lastName email')
+      .lean();
 
-    return res.status(200).json({ success: true, count: leaves.length, leaves });
+    // Enrich with current attendance status on the leave startDate for HR Dashboard visibility
+    const empIds = [...new Set(leaves.map((l) => String(l.employee?._id || l.employee)).filter(Boolean))];
+    const attRows = empIds.length
+      ? await Attendance.find({
+          employee: { $in: empIds },
+          ...tenantFilter,
+        })
+          .select('employee date status checkIn checkOut')
+          .lean()
+      : [];
+
+    const attByEmpDate = new Map();
+    for (const a of attRows) {
+      const k = `${String(a.employee)}_${moment(a.date).tz(TZ).format('YYYY-MM-DD')}`;
+      attByEmpDate.set(k, a);
+    }
+
+    const enriched = leaves.map((l) => {
+      const empId = String(l.employee?._id || l.employee || '');
+      const dateKey = moment(l.startDate).tz(TZ).format('YYYY-MM-DD');
+      const att = attByEmpDate.get(`${empId}_${dateKey}`);
+      return {
+        ...l,
+        currentAttendanceStatus: att?.status || (l.status === LEAVE_STATUS.PENDING ? ATTENDANCE_STATUS.LEAVE_PENDING : 'absent'),
+        hasPunchedInOnDate: Boolean(att?.checkIn?.time),
+        checkInTime: att?.checkIn?.time || null,
+      };
+    });
+
+    return res.status(200).json({ success: true, count: enriched.length, leaves: enriched });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

@@ -76,7 +76,7 @@ function createApp() {
   app.get('/api/test-connection', (req, res) => {
     res.json({
       success: true,
-      message: 'Server is running',
+      message: 'Server is running smoothly',
       timestamp: new Date().toISOString(),
       socketEnabled: true,
     });

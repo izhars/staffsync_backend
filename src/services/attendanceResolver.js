@@ -238,9 +238,15 @@ async function buildMonthMap({
           res.payableFraction = 0;
           res.source = 'attendance';
         }
-      } else if (a.status === 'on-leave') {
+      } else if (a.status === 'on-leave' || a.status === 'FULL_DAY_LEAVE') {
         res.status = 'leave';
         res.payableFraction = 1;
+        res.source = 'attendance';
+      } else if (
+        ['FIRST_HALF_LEAVE', 'SECOND_HALF_LEAVE', 'half-day-first', 'half-day-second'].includes(a.status)
+      ) {
+        res.status = a.checkIn?.time ? 'half-day' : 'leave';
+        res.payableFraction = a.checkIn?.time ? 1 : 0.5;
         res.source = 'attendance';
       } else if (a.status === 'weekly-off') {
         // Explicit weekly-off record — honor it

@@ -3,7 +3,10 @@ const crypto = require('crypto');
 const path = require('path');
 const PreOnboarding = require('../models/PreOnboarding');
 const User = require('../models/User');
+const Organization = require('../models/Organization');
 const Notification = require('../models/Notification');
+const emailService = require('../services/emailService');
+const { generateOfferLetterHtml } = require('../utils/offerLetterGenerator');
 const { getSupabaseClient } = require('../config/supabase');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
@@ -534,6 +537,144 @@ exports.deleteCandidate = asyncHandler(async (req, res) => {
   }
   await PreOnboarding.deleteOne({ _id: candidate._id });
   res.status(200).json({ success: true, message: 'Candidate deleted.' });
+});
+
+const ensureAllRequiredDocsApproved = (candidate) => {
+  const reqDocs = candidate.requiredDocuments || [];
+  const allApproved =
+    candidate.status === 'Approved' ||
+    (reqDocs.length > 0 &&
+      reqDocs.every((type) =>
+        (candidate.documents || []).some((d) => d.type === type && d.status === 'approved')
+      ));
+  if (!allApproved) {
+    throw new AppError(
+      'All required documents must be verified and approved before generating or sending an offer letter.',
+      400
+    );
+  }
+};
+
+// GET /api/pre-onboarding/:id/offer-letter
+exports.generateOfferLetter = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
+  const candidate = await PreOnboarding.findOne({ _id: req.params.id, ...tenantFilter })
+    .populate('department', 'name');
+  if (!candidate) throw new AppError('Candidate not found', 404);
+  ensureAllRequiredDocsApproved(candidate);
+
+  const organization = await Organization.findById(candidate.organization).lean();
+  const offeredSalary =
+    req.query.offeredSalary !== undefined
+      ? Number(req.query.offeredSalary)
+      : Number(candidate.offerLetter?.offeredSalary || 0);
+  const joiningDate = req.query.joiningDate || candidate.offerLetter?.joiningDate || candidate.expectedJoiningDate;
+  const workLocation = req.query.workLocation !== undefined ? String(req.query.workLocation) : candidate.offerLetter?.workLocation || '';
+  const remarks = req.query.remarks !== undefined ? String(req.query.remarks) : candidate.offerLetter?.remarks || '';
+  const refNo =
+    candidate.offerLetter?.referenceNumber ||
+    `OFFER-${new Date().getFullYear()}-${String(candidate._id).slice(-5).toUpperCase()}`;
+
+  candidate.offerLetter = {
+    ...(candidate.offerLetter || {}),
+    referenceNumber: refNo,
+    offeredSalary,
+    joiningDate: joiningDate ? new Date(joiningDate) : null,
+    workLocation,
+    remarks,
+    generatedAt: new Date(),
+    generatedBy: req.user._id,
+  };
+  await candidate.save();
+
+  const html = generateOfferLetterHtml({
+    candidate,
+    organization,
+    offeredSalary,
+    joiningDate,
+    workLocation,
+    remarks,
+    referenceNumber: refNo,
+  });
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="Offer-Letter-${String(candidate.firstName || 'Candidate').replace(/\s+/g, '_')}.html"`
+  );
+  res.send(html);
+});
+
+// POST /api/pre-onboarding/:id/offer-letter/send
+exports.sendOfferLetterEmail = asyncHandler(async (req, res) => {
+  const tenantFilter = getTenantFilter(req);
+  const candidate = await PreOnboarding.findOne({ _id: req.params.id, ...tenantFilter })
+    .populate('department', 'name');
+  if (!candidate) throw new AppError('Candidate not found', 404);
+  ensureAllRequiredDocsApproved(candidate);
+
+  const organization = await Organization.findById(candidate.organization).lean();
+  const orgName = organization?.name || 'StaffSync';
+  const body = req.body || {};
+
+  const offeredSalary =
+    body.offeredSalary !== undefined
+      ? Number(body.offeredSalary)
+      : Number(candidate.offerLetter?.offeredSalary || 0);
+  const joiningDate = body.joiningDate || candidate.offerLetter?.joiningDate || candidate.expectedJoiningDate;
+  const workLocation = body.workLocation !== undefined ? String(body.workLocation) : candidate.offerLetter?.workLocation || '';
+  const remarks = body.remarks !== undefined ? String(body.remarks) : candidate.offerLetter?.remarks || '';
+  const refNo =
+    candidate.offerLetter?.referenceNumber ||
+    `OFFER-${new Date().getFullYear()}-${String(candidate._id).slice(-5).toUpperCase()}`;
+
+  const offerHtml = generateOfferLetterHtml({
+    candidate,
+    organization,
+    offeredSalary,
+    joiningDate,
+    workLocation,
+    remarks,
+    referenceNumber: refNo,
+  });
+
+  const fullName = `${candidate.firstName || ''} ${candidate.lastName || ''}`.trim();
+  const subject = body.subject || `Offer of Employment — ${orgName} (${refNo})`;
+  const emailResult = await emailService.sendEmail({
+    to: candidate.email,
+    subject,
+    html: offerHtml,
+    text: `Dear ${fullName}, congratulations! Your pre-onboarding documents have been verified. Please find your Offer Letter (${refNo}) from ${orgName}.`,
+    attachments: [
+      {
+        filename: `Offer-Letter-${fullName.replace(/\s+/g, '_')}.html`,
+        content: offerHtml,
+        contentType: 'text/html',
+      },
+    ],
+  });
+
+  candidate.offerLetter = {
+    ...(candidate.offerLetter || {}),
+    referenceNumber: refNo,
+    offeredSalary,
+    joiningDate: joiningDate ? new Date(joiningDate) : null,
+    workLocation,
+    remarks,
+    generatedAt: candidate.offerLetter?.generatedAt || new Date(),
+    generatedBy: candidate.offerLetter?.generatedBy || req.user._id,
+    sentAt: new Date(),
+    sentBy: req.user._id,
+    sentTo: candidate.email,
+  };
+  await candidate.save();
+
+  res.status(200).json({
+    success: true,
+    message: `Offer letter sent to ${candidate.email}`,
+    emailResult,
+    data: await serializeForHr(candidate),
+  });
 });
 
 // ============================================================================

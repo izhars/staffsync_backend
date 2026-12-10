@@ -82,7 +82,9 @@ async function getEmployeesForEveningPunchOut() {
   for (const emp of employees) {
     if (await isEmployeeOnLeave(emp._id)) continue;
     const att = await Attendance.findOne({ employee: emp._id, date: today }).lean();
-    if (att?.eveningCheckIn?.time && !att?.eveningCheckOut?.time) {
+    const hasOpenPunch = Boolean(att?.checkIn?.time && !att?.checkOut?.time);
+    const hasOpenEvening = Boolean(att?.eveningCheckIn?.time && !att?.eveningCheckOut?.time);
+    if (hasOpenPunch || hasOpenEvening) {
       toNotify.push(emp._id);
     }
   }
@@ -324,6 +326,75 @@ const cronTasks = {
     }
   },
 
+  /**
+   * Smart Leave Reconciliation (runs after HR approval deadline in Asia/Kolkata):
+   * Resolves expired pending leaves without marking Absent prematurely before the deadline.
+   */
+  reconcilePendingLeaves: async () => {
+    try {
+      await updateCronRun('reconcilePendingLeaves');
+      const Leave = require('../models/Leave');
+      const leaveService = require('../services/leaveService');
+      const { sendRoleBasedNotification } = require('../firebase/notificationService');
+
+      const now = new Date();
+      const expiredLeaves = await Leave.find({
+        status: 'pending',
+        approvalDeadline: { $ne: null, $lte: now },
+      });
+
+      let reconciled = 0;
+      for (const leave of expiredLeaves) {
+        const punched = await Attendance.findOne({
+          employee: leave.employee,
+          date: { $gte: leave.startDate, $lte: leave.endDate },
+          'checkIn.time': { $ne: null },
+        }).lean();
+
+        const reason = punched
+          ? 'Auto-rejected after HR approval deadline: employee punched in for work.'
+          : 'Auto-rejected after HR approval deadline passed without approval; attendance reverted to absent.';
+
+        leave.status = 'rejected';
+        leave.rejectionReason = reason;
+        leave.reconciledAt = now;
+        leave.reconciledAction = punched ? 'auto_rejected_attended' : 'auto_rejected_deadline_expired';
+        leave.auditLogs = leave.auditLogs || [];
+        leave.auditLogs.push({
+          action: 'reconciled_after_deadline',
+          performedByName: 'System Reconciliation',
+          previousStatus: 'pending',
+          newStatus: 'rejected',
+          remarks: reason,
+          details: `Approval deadline (${leave.approvalDeadline.toISOString()}) passed.`,
+        });
+        await leave.save();
+
+        await leaveService.releaseRestrictedHolidayUsage({
+          userId: leave.employee,
+          leaveId: leave._id,
+        });
+        await leaveService.revertPendingAttendanceForLeave(leave);
+
+        sendRoleBasedNotification({
+          title: 'Pending Leave Expired After Deadline',
+          message: `Your pending ${leave.leaveType} leave request was auto-closed after the HR approval deadline. ${reason}`,
+          type: 'leave',
+          targetUsers: [leave.employee],
+          meta: { leaveId: leave._id },
+          createdBy: leave.employee,
+        }).catch(() => {});
+
+        reconciled++;
+      }
+
+      return { success: true, reconciled };
+    } catch (error) {
+      console.error('❌ Error reconciling pending leaves:', error);
+      return { success: false, error: error.message };
+    }
+  },
+
   // ─── Celebrations (push + email + admin summary — all in one) ───
 
   sendCelebrationNotifications: async () => {
@@ -443,6 +514,13 @@ exports.sendMonthlyHolidaySummary = cron.schedule(
   { scheduled: false, timezone: 'Asia/Kolkata' }
 );
 
+/* 🔄 SMART LEAVE DEADLINE RECONCILIATION — 7:00 PM IST (after 6:30 PM approval deadline) */
+exports.reconcilePendingLeaves = cron.schedule(
+  '0 19 * * *',
+  cronTasks.reconcilePendingLeaves,
+  { scheduled: false, timezone: 'Asia/Kolkata' }
+);
+
 // ───────────────────────────────────────────────
 // Lifecycle
 // ───────────────────────────────────────────────
@@ -459,6 +537,7 @@ exports.startCronJobs = async () => {
       exports.sendHolidayGreetings,
       exports.sendUpcomingHolidayReminders,
       exports.sendMonthlyHolidaySummary,
+      exports.reconcilePendingLeaves,
     ];
 
     jobs.forEach((job) => job.start());
@@ -480,6 +559,7 @@ exports.stopCronJobs = () => {
     exports.sendHolidayGreetings,
     exports.sendUpcomingHolidayReminders,
     exports.sendMonthlyHolidaySummary,
+    exports.reconcilePendingLeaves,
   ];
   jobs.forEach((job) => job.stop());
   console.log('🛑 Cron jobs stopped');
@@ -492,6 +572,7 @@ exports.getCronStatus = () => {
     { name: 'generateMonthlyReport', task: exports.generateMonthlyReport },
     { name: 'notifyMorningPunchIn', task: exports.notifyMorningPunchIn },
     { name: 'notifyEveningPunchOut', task: exports.notifyEveningPunchOut },
+    { name: 'reconcilePendingLeaves', task: exports.reconcilePendingLeaves },
     { name: 'autoCheckoutEmployees', task: exports.autoCheckoutEmployees },
     { name: 'sendCelebrationNotifications', task: exports.sendCelebrationNotifications },
     { name: 'sendHolidayGreetings', task: exports.sendHolidayGreetings },

@@ -55,13 +55,19 @@ const countAbsentToday = (allEmployees, todayAttendance) => {
  * Build comprehensive dashboard stats for HR / Admin / Management / Finance
  */
 const getAdminStats = async (orgId = null) => {
+  const cacheKey = String(orgId || 'all');
+  if (!global.__adminStatsCache) global.__adminStatsCache = new Map();
+  const cached = global.__adminStatsCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 10_000) {
+    return cached.data;
+  }
+
   const today = getStartOfDay();
   const startOfMonth = getStartOfMonth();
   const activeStaffRoles = ['employee', 'manager', 'team_lead', 'finance', 'hr_admin'];
   const orgFilter = orgId ? { organization: orgId } : {};
 
   const [
-    totalEmployees,
     totalDepartments,
     pendingLeaves,
     recentAnnouncements,
@@ -82,7 +88,6 @@ const getAdminStats = async (orgId = null) => {
     paidPayrollSpendAgg,
     pendingPayrollDisbursementAgg,
   ] = await Promise.all([
-    User.countDocuments({ ...orgFilter, isActive: true, role: { $in: activeStaffRoles } }),
     Department.countDocuments({ ...orgFilter, isActive: true }),
     Leave.countDocuments({ ...orgFilter, status: LEAVE_STATUS.PENDING }),
     Announcement.find({ ...orgFilter, isActive: true })
@@ -118,12 +123,13 @@ const getAdminStats = async (orgId = null) => {
     ]).catch(() => []),
   ]);
 
+  const totalEmployees = allEmployees.length;
   const attendanceCounts = countTodayAttendance(todayAttendance);
   const absentToday = countAbsentToday(allEmployees, todayAttendance);
   const monthlyPayrollSpend = Math.round((paidPayrollSpendAgg[0]?.total || 0) * 100) / 100;
   const pendingPayrollDisbursementAmount = Math.round((pendingPayrollDisbursementAgg[0]?.total || 0) * 100) / 100;
 
-  return {
+  const result = {
     totalEmployees,
     totalDepartments,
     ...attendanceCounts,
@@ -145,6 +151,8 @@ const getAdminStats = async (orgId = null) => {
     recentAnnouncements,
     departments,
   };
+  global.__adminStatsCache.set(cacheKey, { data: result, ts: Date.now() });
+  return result;
 };
 
 module.exports = { getAdminStats, countTodayAttendance, countAbsentToday };

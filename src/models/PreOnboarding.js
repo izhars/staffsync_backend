@@ -114,6 +114,19 @@ const preOnboardingSchema = new mongoose.Schema(
     activatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
 
     hrNotes: { type: String, trim: true, default: '' },
+
+    offerLetter: {
+      referenceNumber: { type: String, default: '' },
+      offeredSalary: { type: Number, default: 0 },
+      joiningDate: { type: Date, default: null },
+      workLocation: { type: String, trim: true, default: '' },
+      remarks: { type: String, trim: true, default: '' },
+      generatedAt: { type: Date, default: null },
+      generatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      sentAt: { type: Date, default: null },
+      sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      sentTo: { type: String, default: '' },
+    },
   },
   {
     timestamps: true,

@@ -196,6 +196,73 @@ const releaseRestrictedHolidayUsage = async ({ userId, leaveId }) => {
   await RestrictedHolidayUsage.deleteMany({ employee: userId, leave: leaveId });
 };
 
+/** Computes HR approval deadline in Asia/Kolkata (default: end of working day 18:30 IST or shift.endTime). */
+const computeApprovalDeadline = (endDate, shift = null) => {
+  const endTime = shift?.endTime || process.env.HR_LEAVE_DEADLINE_TIME || '18:30';
+  const [hhStr, mmStr] = String(endTime).split(':');
+  const hh = Math.min(23, Math.max(0, parseInt(hhStr, 10) || 18));
+  const mm = Math.min(59, Math.max(0, parseInt(mmStr, 10) || 30));
+  return moment(endDate).tz(TZ).hour(hh).minute(mm).second(59).millisecond(0).toDate();
+};
+
+/** Marks temporary LEAVE_PENDING attendance for working days without an existing punch-in. */
+const markPendingAttendanceForLeave = async (leave, session = null, { includeWeekends = false } = {}) => {
+  const cur = moment(leave.startDate).tz(TZ).startOf('day');
+  const last = moment(leave.endDate).tz(TZ).startOf('day');
+  const days = [];
+  while (cur.isSameOrBefore(last, 'day')) {
+    const key = cur.format('YYYY-MM-DD');
+    if (includeWeekends || !isWeekendKey(key)) {
+      days.push(cur.toDate());
+    }
+    cur.add(1, 'day');
+  }
+  if (!days.length) return;
+
+  for (const dayDate of days) {
+    const existing = await Attendance.findOne({ employee: leave.employee, date: dayDate }).lean();
+    if (existing?.checkIn?.time) continue; // never overwrite actual punch-in
+    await Attendance.updateOne(
+      { employee: leave.employee, date: dayDate },
+      {
+        $set: {
+          employee: leave.employee,
+          date: dayDate,
+          status: ATTENDANCE_STATUS.LEAVE_PENDING,
+          leave: leave._id,
+          ...(leave.organization ? { organization: leave.organization } : {}),
+        },
+      },
+      { upsert: true, ...(session ? { session } : {}) }
+    );
+  }
+};
+
+/** Reverts temporary LEAVE_PENDING records when a leave is rejected, cancelled, or expired. */
+const revertPendingAttendanceForLeave = async (leave, session = null) => {
+  const pendingRows = await Attendance.find({
+    employee: leave.employee,
+    leave: leave._id,
+    status: ATTENDANCE_STATUS.LEAVE_PENDING,
+  }).lean();
+
+  for (const row of pendingRows) {
+    if (row.checkIn?.time) {
+      await Attendance.updateOne(
+        { _id: row._id },
+        { $set: { leave: null } },
+        session ? { session } : {}
+      );
+    } else {
+      await Attendance.updateOne(
+        { _id: row._id },
+        { $set: { status: 'absent', leave: null } },
+        session ? { session } : {}
+      );
+    }
+  }
+};
+
 /** Marks attendance for every working day in an approved leave. */
 const markAttendanceForLeave = async (leave, session = null, { includeWeekends = false } = {}) => {
   const cur = moment(leave.startDate).tz(TZ).startOf('day');
@@ -330,6 +397,9 @@ module.exports = {
   recordRestrictedHolidayUsage,
   releaseRestrictedHolidayUsage,
   markAttendanceForLeave,
+  markPendingAttendanceForLeave,
+  revertPendingAttendanceForLeave,
+  computeApprovalDeadline,
   consumeComboOffCredits,
   releaseComboOffCredits,
   syncYearEndCasualReset,

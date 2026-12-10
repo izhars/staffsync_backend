@@ -52,6 +52,32 @@ const leaveSchema = new mongoose.Schema({
   approvedAt: Date,
   rejectionReason: String,
 
+  // Smart Leave Approval & Attendance Sync fields
+  approvalDeadline: { type: Date, default: null, index: true },
+  balanceDeducted: { type: Boolean, default: false },
+  attendanceConflict: {
+    hasConflict: { type: Boolean, default: false },
+    reason: { type: String, default: '' },
+    detectedAt: { type: Date, default: null },
+    punchedInAt: { type: Date, default: null },
+  },
+  reconciledAt: { type: Date, default: null },
+  reconciledAction: { type: String, default: '' },
+  auditLogs: [
+    {
+      action: { type: String, required: true },
+      performedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      performedByName: { type: String, default: '' },
+      previousStatus: { type: String, default: '' },
+      newStatus: { type: String, default: '' },
+      attendanceStatusApplied: { type: String, default: '' },
+      remarks: { type: String, default: '' },
+      details: { type: String, default: '' },
+      performedAt: { type: Date, default: Date.now },
+      _id: false,
+    },
+  ],
+
   documents: [
     {
       fileName: String,

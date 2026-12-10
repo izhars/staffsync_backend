@@ -121,7 +121,8 @@ const equalsValue = (a, b) => {
   const na = normalizeComparable(a);
   const nb = normalizeComparable(b);
   if (na === nb) return true;
-  if (String(a) === String(b)) return true;
+  if (typeof na === 'object' || typeof nb === 'object') return false;
+  if (String(na) === String(nb)) return true;
   return false;
 };
 
@@ -131,7 +132,12 @@ const matchesCondition = (fieldVal, cond) => {
     if (isPlainObject(cond)) {
       if (cond.$size !== undefined && fieldVal.length !== cond.$size) return false;
       if (cond.$all !== undefined) {
-        const allOk = cond.$all.every((reqItem) => fieldVal.some((el) => equalsValue(el, reqItem)));
+        const allOk = cond.$all.every((reqItem) => {
+          if (isPlainObject(reqItem) && reqItem.$elemMatch !== undefined) {
+            return fieldVal.some((el) => matchesFilter(el, reqItem.$elemMatch));
+          }
+          return fieldVal.some((el) => equalsValue(el, reqItem));
+        });
         if (!allOk) return false;
       }
       if (cond.$elemMatch !== undefined) {
@@ -519,43 +525,101 @@ const executeWriteWithSchemaFallback = async (table, payload, op) => {
   return new Error(`Exceeded schema column fallback retries on "${table}"`);
 };
 
-const fetchTableRows = async (table, filter = {}, { allowOrgFilter = true } = {}) => {
+const PUSHABLE_DOC_FIELDS = new Set([
+  'sessionId',
+  'status',
+  'email',
+  'employeeId',
+  'user',
+  'employee',
+  'role',
+  'reportingManager',
+  'department',
+  'type',
+  'category',
+]);
+
+const analyzePushableFilters = (table, filter, allowOrgFilter = true) => {
+  const ops = [];
+  let allPushed = true;
+
+  if (!filter || typeof filter !== 'object' || Object.keys(filter).length === 0) {
+    return { ops, allPushed: true };
+  }
+
+  for (const [key, val] of Object.entries(filter)) {
+    if (key === '_id') {
+      if (typeof val === 'string' || val instanceof mongoose.Types.ObjectId) {
+        ops.push({ kind: 'eq', col: 'id', val: toIdString(val) });
+      } else if (isPlainObject(val) && Array.isArray(val.$in) && val.$in.length > 0) {
+        ops.push({ kind: 'in', col: 'id', val: val.$in.map(toIdString) });
+      } else {
+        allPushed = false;
+      }
+      continue;
+    }
+
+    if (key === 'organization') {
+      const canPushOrg =
+        allowOrgFilter &&
+        !(missingTableColumns.get(table)?.has('organization'));
+      if (
+        canPushOrg &&
+        (typeof val === 'string' || val instanceof mongoose.Types.ObjectId)
+      ) {
+        ops.push({ kind: 'eq', col: 'organization', val: toIdString(val) });
+      } else {
+        allPushed = false;
+      }
+      continue;
+    }
+
+    if (PUSHABLE_DOC_FIELDS.has(key)) {
+      const col = `doc->>${key}`;
+      if (typeof val === 'string' || typeof val === 'number' || val instanceof mongoose.Types.ObjectId) {
+        ops.push({ kind: 'eq', col, val: String(toIdString(val)) });
+      } else if (isPlainObject(val) && Array.isArray(val.$in) && val.$in.length > 0 && val.$in.every((x) => typeof x === 'string' || typeof x === 'number' || x instanceof mongoose.Types.ObjectId)) {
+        ops.push({ kind: 'in', col, val: val.$in.map((x) => String(toIdString(x))) });
+      } else {
+        allPushed = false;
+      }
+      continue;
+    }
+
+    allPushed = false;
+  }
+
+  return { ops, allPushed };
+};
+
+const applyPushableOps = (q, ops) => {
+  let out = q;
+  for (const op of ops) {
+    if (op.kind === 'eq') out = out.eq(op.col, op.val);
+    else if (op.kind === 'in') out = out.in(op.col, op.val);
+  }
+  return out;
+};
+
+const fetchTableRows = async (table, filter = {}, { allowOrgFilter = true, maxRows = 0 } = {}) => {
   const client = getSupabaseClient();
-  const pageSize = 1000;
+  const pageSize = maxRows > 0 && maxRows < 1000 ? maxRows : 1000;
   let from = 0;
   const rows = [];
 
-  const canPushOrgFilter =
-    allowOrgFilter &&
-    !(missingTableColumns.get(table)?.has('organization')) &&
-    filter &&
-    typeof filter === 'object' &&
-    (typeof filter.organization === 'string' ||
-      filter.organization instanceof mongoose.Types.ObjectId);
+  const { ops } = analyzePushableFilters(table, filter, allowOrgFilter);
 
-  // Push selective index filters to PostgREST when simple
-  const buildQuery = () => {
-    let q = client.from(table).select('id, doc, created_at, updated_at');
-    if (filter && typeof filter === 'object') {
-      if (typeof filter._id === 'string') q = q.eq('id', filter._id);
-      else if (filter._id instanceof mongoose.Types.ObjectId) q = q.eq('id', filter._id.toString());
-      else if (isPlainObject(filter._id) && Array.isArray(filter._id.$in) && filter._id.$in.length > 0) {
-        q = q.in('id', filter._id.$in.map(toIdString));
-      }
-      if (canPushOrgFilter) {
-        q = q.eq('organization', toIdString(filter.organization));
-      }
-    }
-    return q;
-  };
+  const buildQuery = () =>
+    applyPushableOps(client.from(table).select('id, doc, created_at, updated_at'), ops);
 
   while (true) {
-    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    const end = maxRows > 0 ? Math.min(from + pageSize - 1, maxRows - 1) : from + pageSize - 1;
+    const { data, error } = await buildQuery().range(from, end);
     if (error) {
       const missingCol = extractMissingColumn(error);
-      if (missingCol && canPushOrgFilter && missingCol === 'organization') {
+      if (missingCol && allowOrgFilter && missingCol === 'organization') {
         markMissingColumn(table, missingCol);
-        return fetchTableRows(table, filter, { allowOrgFilter: false });
+        return fetchTableRows(table, filter, { allowOrgFilter: false, maxRows });
       }
       throw new Error(`[SUPABASE DB] Query failed on table "${table}": ${error.message}`);
     }
@@ -568,6 +632,7 @@ const fetchTableRows = async (table, filter = {}, { allowOrgFilter = true } = {}
       rows.push(doc);
     }
     if (data.length < pageSize) break;
+    if (maxRows > 0 && rows.length >= maxRows) break;
     from += pageSize;
   }
 
@@ -900,7 +965,14 @@ function createSupabaseModel(RealModel, modelName, schema) {
     }
 
     async exec() {
-      const allRows = await fetchTableRows(tableName, this._filter);
+      const { allPushed } = analyzePushableFilters(tableName, this._filter, true);
+      let maxRows = 0;
+      if (allPushed && !this._sort) {
+        if (this._mode === 'findOne') maxRows = (this._skip || 0) + 1;
+        else if (this._limit > 0) maxRows = (this._skip || 0) + this._limit;
+      }
+
+      const allRows = await fetchTableRows(tableName, this._filter, { maxRows });
       let matched = allRows.filter((d) => matchesFilter(d, this._filter));
 
       if (this._sort) matched = sortDocs(matched, this._sort);
@@ -1036,6 +1108,53 @@ function createSupabaseModel(RealModel, modelName, schema) {
     return { acknowledged: true, matchedCount: targets.length, modifiedCount: targets.length };
   };
 
+  ModelConstructor.bulkWrite = async (ops = []) => {
+    let matchedCount = 0;
+    let modifiedCount = 0;
+    let upsertedCount = 0;
+    let insertedCount = 0;
+    let deletedCount = 0;
+
+    for (const op of ops || []) {
+      if (op.updateOne) {
+        const { filter, update, upsert } = op.updateOne;
+        const r = await ModelConstructor.updateOne(filter || {}, update || {}, { upsert: Boolean(upsert) });
+        matchedCount += r.matchedCount || 0;
+        modifiedCount += r.modifiedCount || 0;
+        upsertedCount += r.upsertedCount || 0;
+      } else if (op.updateMany) {
+        const { filter, update } = op.updateMany;
+        const r = await ModelConstructor.updateMany(filter || {}, update || {});
+        matchedCount += r.matchedCount || 0;
+        modifiedCount += r.modifiedCount || 0;
+      } else if (op.insertOne) {
+        await ModelConstructor.create(op.insertOne.document);
+        insertedCount += 1;
+      } else if (op.deleteOne) {
+        const r = await ModelConstructor.deleteOne(op.deleteOne.filter || {});
+        deletedCount += r.deletedCount || 0;
+      } else if (op.deleteMany) {
+        const r = await ModelConstructor.deleteMany(op.deleteMany.filter || {});
+        deletedCount += r.deletedCount || 0;
+      } else if (op.replaceOne) {
+        const { filter, replacement, upsert } = op.replaceOne;
+        const r = await ModelConstructor.updateOne(filter || {}, { $set: replacement || {} }, { upsert: Boolean(upsert) });
+        matchedCount += r.matchedCount || 0;
+        modifiedCount += r.modifiedCount || 0;
+        upsertedCount += r.upsertedCount || 0;
+      }
+    }
+
+    return {
+      acknowledged: true,
+      matchedCount,
+      modifiedCount,
+      upsertedCount,
+      insertedCount,
+      deletedCount,
+    };
+  };
+
   ModelConstructor.findOneAndUpdate = async (filter, update, options = {}) => {
     const rows = await fetchTableRows(tableName, filter);
     const target = rows.find((d) => matchesFilter(d, filter));
@@ -1106,6 +1225,16 @@ function createSupabaseModel(RealModel, modelName, schema) {
   };
 
   ModelConstructor.countDocuments = async (filter = {}) => {
+    const { ops, allPushed } = analyzePushableFilters(tableName, filter, true);
+    if (allPushed) {
+      const client = getSupabaseClient();
+      const q = applyPushableOps(
+        client.from(tableName).select('id', { count: 'exact', head: true }),
+        ops
+      );
+      const { count, error } = await q;
+      if (!error) return count || 0;
+    }
     const rows = await fetchTableRows(tableName, filter);
     return rows.filter((d) => matchesFilter(d, filter)).length;
   };
@@ -1136,7 +1265,8 @@ function createSupabaseModel(RealModel, modelName, schema) {
   };
 
   ModelConstructor.aggregate = async (pipeline = []) => {
-    let docs = await fetchTableRows(tableName, {});
+    const initialMatch = pipeline[0]?.$match || {};
+    let docs = await fetchTableRows(tableName, initialMatch);
 
     for (const stage of pipeline) {
       if (stage.$match) {

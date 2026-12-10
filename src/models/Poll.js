@@ -20,6 +20,12 @@ const optionSchema = new mongoose.Schema({
 });
 
 const pollSchema = new mongoose.Schema({
+  organization: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Organization',
+    index: true,
+  },
+
   question: {
     type: String,
     required: [true, 'Question is required'],

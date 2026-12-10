@@ -1,6 +1,8 @@
 // controllers/pollController.js
 const Poll = require('../models/Poll');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { sendRoleBasedNotification } = require('../firebase/notificationService');
+const { NON_ADMIN_ROLES } = require('../constants/roles');
 
 // Helper to format poll response for frontend
 const formatPollForUser = (poll, userId) => {
@@ -48,6 +50,15 @@ exports.create = async (req, res) => {
       organization: orgId,
       createdBy: req.user.id
     });
+
+    sendRoleBasedNotification({
+      title: 'New Poll Created',
+      message: String(q).trim(),
+      type: 'poll',
+      targetRoles: NON_ADMIN_ROLES,
+      meta: { pollId: poll._id, question: poll.question },
+      createdBy: req.user.id,
+    }).catch((err) => console.warn('Poll notification error:', err.message));
 
     res.status(201).json({
       success: true,

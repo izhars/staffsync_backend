@@ -23,9 +23,16 @@ module.exports = {
   }),
 
   ATTENDANCE_STATUS: Object.freeze({
-    ON_LEAVE: 'on-leave',
-    HALF_FIRST: 'half-day-first',
-    HALF_SECOND: 'half-day-second',
+    ON_LEAVE: 'FULL_DAY_LEAVE',
+    FULL_DAY_LEAVE: 'FULL_DAY_LEAVE',
+    HALF_FIRST: 'FIRST_HALF_LEAVE',
+    FIRST_HALF_LEAVE: 'FIRST_HALF_LEAVE',
+    HALF_SECOND: 'SECOND_HALF_LEAVE',
+    SECOND_HALF_LEAVE: 'SECOND_HALF_LEAVE',
+    LEAVE_PENDING: 'LEAVE_PENDING',
+    LEGACY_ON_LEAVE: 'on-leave',
+    LEGACY_HALF_FIRST: 'half-day-first',
+    LEGACY_HALF_SECOND: 'half-day-second',
   }),
 
   HOLIDAY_CATEGORY: Object.freeze({

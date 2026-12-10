@@ -11,6 +11,63 @@ const {
   deleteFromCloudinary
 } = require('../middleware/upload');
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Find the most recent holiday with the same name in the tenant that already has an image.
+ * Returns a clean image object to copy onto a newly created holiday, or null if none exists.
+ */
+async function findReusableHolidayImage(name, tenantFilter, session = null) {
+  const trimmedName = String(name || '').trim();
+  if (!trimmedName) return null;
+
+  let query = Holiday.findOne({
+    ...tenantFilter,
+    name: new RegExp(`^${escapeRegex(trimmedName)}$`, 'i'),
+    'image.url': { $exists: true, $nin: [null, ''] }
+  })
+    .sort({ date: -1, createdAt: -1 })
+    .select('image')
+    .lean();
+
+  if (session) {
+    query = query.session(session);
+  }
+
+  const match = await query;
+  if (!match?.image?.url) return null;
+
+  return {
+    url: match.image.url,
+    publicId: match.image.publicId || null,
+    format: match.image.format || null,
+    bytes: match.image.bytes ?? null,
+    width: match.image.width ?? null,
+    height: match.image.height ?? null,
+    originalFilename: match.image.originalFilename || null,
+    uploadedAt: match.image.uploadedAt || new Date()
+  };
+}
+
+/**
+ * Delete a Cloudinary asset only when no other holiday document still references the same publicId.
+ */
+async function deleteCloudinaryImageIfUnused(publicId, excludeHolidayId) {
+  if (!publicId) return false;
+  const inUseElsewhere = await Holiday.exists({
+    _id: { $ne: excludeHolidayId },
+    'image.publicId': publicId
+  });
+  if (inUseElsewhere) {
+    console.log('ℹ️ Keeping Cloudinary image (still referenced by another holiday):', publicId);
+    return false;
+  }
+  await deleteFromCloudinary(publicId);
+  return true;
+}
+
 // Add one or multiple holidays
 exports.addHoliday = async (req, res) => {
   try {
@@ -73,6 +130,11 @@ exports.addHoliday = async (req, res) => {
           continue;
         }
 
+        let resolvedImage = image;
+        if (!resolvedImage || !resolvedImage.url) {
+          resolvedImage = await findReusableHolidayImage(name, tenantFilter, session);
+        }
+
         const holiday = await Holiday.create([{
           organization: orgId || null,
           name,
@@ -82,7 +144,7 @@ exports.addHoliday = async (req, res) => {
           category,
           maxAllowed: category === 'Restricted' ? maxAllowed : null,
           applicableTo,
-          image, // ✅ NEW
+          image: resolvedImage, // ✅ Reuses matching holiday image if none provided
           createdBy: req.user?._id
         }], { session });
 
@@ -172,11 +234,13 @@ exports.uploadHolidayImage = async (req, res) => {
       return res.status(404).json({ message: 'Holiday not found' });
     }
 
-    // Delete old image if exists
+    // Delete old image if exists and not shared with another holiday
     if (holiday.image && holiday.image.publicId) {
       try {
-        await deleteFromCloudinary(holiday.image.publicId);
-        console.log('🗑️ Old holiday image deleted:', holiday.image.publicId);
+        const deleted = await deleteCloudinaryImageIfUnused(holiday.image.publicId, holiday._id);
+        if (deleted) {
+          console.log('🗑️ Old holiday image deleted:', holiday.image.publicId);
+        }
       } catch (err) {
         console.error('Failed to delete old image:', err.message);
         // Continue even if delete fails
@@ -232,12 +296,14 @@ exports.deleteHolidayImage = async (req, res) => {
       return res.status(404).json({ message: 'Holiday not found' });
     }
 
-    if (!holiday.image || !holiday.image.publicId) {
+    if (!holiday.image || (!holiday.image.publicId && !holiday.image.url)) {
       return res.status(400).json({ message: 'Holiday has no image to delete' });
     }
 
-    // Delete from Cloudinary
-    await deleteFromCloudinary(holiday.image.publicId);
+    // Delete from Cloudinary only if no other holiday shares this image
+    if (holiday.image.publicId) {
+      await deleteCloudinaryImageIfUnused(holiday.image.publicId, holiday._id);
+    }
 
     // Remove image data from holiday
     holiday.image = {
@@ -353,10 +419,10 @@ exports.updateHolidayImage = async (req, res) => {
       return res.status(404).json({ message: 'Holiday not found' });
     }
 
-    // Delete old image if exists
+    // Delete old image if exists and not shared with another holiday
     if (holiday.image && holiday.image.publicId) {
       try {
-        await deleteFromCloudinary(holiday.image.publicId);
+        await deleteCloudinaryImageIfUnused(holiday.image.publicId, holiday._id);
       } catch (err) {
         console.error('Failed to delete old image:', err.message);
       }
@@ -596,11 +662,13 @@ exports.deleteHoliday = async (req, res) => {
       });
     }
 
-    // Delete image from Cloudinary if exists
+    // Delete image from Cloudinary if exists and not shared with another holiday
     if (holiday.image && holiday.image.publicId) {
       try {
-        await deleteFromCloudinary(holiday.image.publicId);
-        console.log('🗑️ Holiday image deleted from Cloudinary:', holiday.image.publicId);
+        const deleted = await deleteCloudinaryImageIfUnused(holiday.image.publicId, holiday._id);
+        if (deleted) {
+          console.log('🗑️ Holiday image deleted from Cloudinary:', holiday.image.publicId);
+        }
       } catch (err) {
         console.error('⚠️ Failed to delete Cloudinary image:', err.message);
         // Continue — don't block holiday deletion if image cleanup fails
@@ -637,11 +705,13 @@ exports.permanentDeleteHoliday = async (req, res) => {
       return res.status(404).json({ message: 'Holiday not found' });
     }
 
-    // Delete image from Cloudinary if exists
+    // Delete image from Cloudinary if exists and not shared with another holiday
     if (holiday.image && holiday.image.publicId) {
       try {
-        await deleteFromCloudinary(holiday.image.publicId);
-        console.log('🗑️ Holiday image permanently deleted:', holiday.image.publicId);
+        const deleted = await deleteCloudinaryImageIfUnused(holiday.image.publicId, holiday._id);
+        if (deleted) {
+          console.log('🗑️ Holiday image permanently deleted:', holiday.image.publicId);
+        }
       } catch (err) {
         console.error('Failed to delete holiday image:', err.message);
       }
@@ -918,6 +988,11 @@ exports.bulkImportHolidays = async (req, res) => {
             format: imageUrlRaw.split('.').pop()?.split('?')[0] || 'jpg',
             uploadedAt: new Date()
           };
+        } else {
+          const reusedImage = await findReusableHolidayImage(name, tenantFilter);
+          if (reusedImage) {
+            holidayPayload.image = reusedImage;
+          }
         }
 
         const holiday = await Holiday.create(holidayPayload);

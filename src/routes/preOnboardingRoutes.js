@@ -12,6 +12,8 @@ const {
   regenerateInviteLink,
   reviewDocument,
   createEmployeeFromCandidate,
+  generateOfferLetter,
+  sendOfferLetterEmail,
   deleteCandidate,
   getCandidatePortal,
   updateCandidatePersonalDetails,
@@ -38,6 +40,8 @@ router.get('/:id', getCandidate);
 router.post('/:id/regenerate-link', regenerateInviteLink);
 router.post('/:id/documents/:docId/review', reviewDocument);
 router.post('/:id/create-employee', createEmployeeFromCandidate);
+router.get('/:id/offer-letter', generateOfferLetter);
+router.post('/:id/offer-letter/send', sendOfferLetterEmail);
 router.delete('/:id', deleteCandidate);
 
 module.exports = router;

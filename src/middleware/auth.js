@@ -53,9 +53,12 @@ exports.protect = async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(decoded.id)
-      .select('-password')
-      .populate({ path: 'organization', populate: { path: 'plan' } });
+    const [user, session] = await Promise.all([
+      User.findById(decoded.id).select('-password'),
+      decoded.sessionId
+        ? Session.findOne({ user: decoded.id, sessionId: decoded.sessionId })
+        : Promise.resolve(null),
+    ]);
     if (!user) {
       return res.status(401).json({ success: false, message: 'User not found' });
     }
@@ -65,6 +68,29 @@ exports.protect = async (req, res, next) => {
         success: false,
         message: 'Account is deactivated. Please contact HR.',
       });
+    }
+
+    // Resolve Organization + Plan via short-TTL cache (30s) to avoid 2 extra DB round-trips per request
+    const needsOrgLookup =
+      user.organization &&
+      (typeof user.organization === 'string' ||
+        Boolean(user.organization._bsontype) ||
+        user.organization.isActive === undefined);
+
+    if (needsOrgLookup) {
+      const orgKey = String(user.organization._id || user.organization);
+      if (!global.__orgPlanCache) global.__orgPlanCache = new Map();
+      const cached = global.__orgPlanCache.get(orgKey);
+      if (cached && Date.now() - cached.ts < 30_000) {
+        user.organization = cached.org;
+      } else {
+        const Organization = require('../models/Organization');
+        const orgDoc = await Organization.findById(orgKey).populate('plan');
+        if (orgDoc) {
+          global.__orgPlanCache.set(orgKey, { org: orgDoc, ts: Date.now() });
+          user.organization = orgDoc;
+        }
+      }
     }
 
     // Check organization active state if user belongs to an organization
@@ -80,10 +106,6 @@ exports.protect = async (req, res, next) => {
 
     // ── SESSION CHECK ─────────────────────────────────────────
     if (decoded.sessionId) {
-      const session = await Session.findOne({
-        user: user._id,
-        sessionId: decoded.sessionId,
-      });
 
       if (!session || session.revokedAt || session.expiresAt <= new Date()) {
         return res.status(401).json({
