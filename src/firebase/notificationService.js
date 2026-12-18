@@ -415,7 +415,7 @@ class NotificationService {
       const id = toStr(u._id);
       if (seen.has(id)) return;
       seen.add(id);
-      rows.push({ title, message, type, user: u._id, role: u.role, isGlobal, meta, createdBy, organization: orgId, ...extra });
+      rows.push({ title, message, type, user: u._id, role: null, isGlobal, meta, createdBy, organization: orgId, ...extra });
     };
 
     if (targetUsers?.length) {
@@ -604,10 +604,19 @@ class NotificationService {
     const orgFilter = orgId ? { organization: orgId } : {};
 
     if (role === ACCESS_ROLES.SUPER_ADMIN) {
-      return { deleted: false, ...orgFilter };
+      return {
+        deleted: false,
+        ...orgFilter,
+        $or: [
+          ...(userObjId ? [{ user: userObjId }] : []),
+          { user: userId },
+          { isGlobal: true },
+          { user: null },
+        ],
+      };
     }
 
-    // Own tier is covered by `user: userId`; only lower tiers (and 'all') are visible role-wide.
+    // Own tier is covered by `user: userId`; role-wide entries only apply when not tied to a specific user.
     const visible = this._visibleRoles(role).filter((r) => r !== role);
     return {
       deleted: false,
@@ -616,7 +625,7 @@ class NotificationService {
         ...(userObjId ? [{ user: userObjId }] : []),
         { user: userId },
         { isGlobal: true },
-        ...visible.map((r) => ({ role: r })),
+        ...visible.map((r) => ({ role: r, user: null })),
       ],
     };
   }
@@ -627,10 +636,12 @@ class NotificationService {
     const userOrg = (user.organization?._id || user.organization || '').toString();
     const notifOrg = (notification.organization?._id || notification.organization || '').toString();
     if (userOrg && notifOrg && userOrg !== notifOrg) return false;
-    if (role === ACCESS_ROLES.SUPER_ADMIN) return true;
+    if (role === ACCESS_ROLES.SUPER_ADMIN) {
+      return !notification.user || notification.user.toString() === user._id.toString() || Boolean(notification.isGlobal);
+    }
     if (notification.user && notification.user.toString() === user._id.toString()) return true;
     if (notification.isGlobal) return true;
-    return !!notification.role && this._visibleRoles(role).includes(notification.role);
+    return !notification.user && !!notification.role && this._visibleRoles(role).includes(notification.role);
   }
 
   /** Roles whose role-targeted notifications a given role may see/act on (own tier and below, plus 'all'). */

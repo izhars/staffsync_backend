@@ -657,6 +657,7 @@ exports.search = async (req, res) => {
       const users = await User.find({
         _id: { $ne: userId },
         ...tenantFilter,
+        role: { $nin: ['platform_superadmin', 'platform superadmin'] },
         $or: [
           { firstName: searchRegex },
           { lastName: searchRegex },
@@ -1156,11 +1157,12 @@ exports.getGroupUsersSplit = async (req, res) => {
       isActive: true
     }).select('firstName lastName email role profilePicture department');
 
-    // 3️⃣ Fetch non-added users
+    // 3️⃣ Fetch non-added users (exclude platform superadmins)
     const nonAddedUsers = await User.find({
       _id: { $nin: activeMemberIds },
       ...tenantFilter,
-      isActive: true
+      isActive: true,
+      role: { $nin: ['platform_superadmin', 'platform superadmin'] }
     }).select('firstName lastName email role profilePicture department');
 
     res.json({

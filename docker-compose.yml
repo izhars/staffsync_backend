@@ -12,6 +12,7 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=7000
+      - ENABLE_DEV_DIAGNOSTICS=${ENABLE_DEV_DIAGNOSTICS:-true}
       - REDIS_HOST=${REDIS_HOST:-redis}
       - REDIS_PORT=${REDIS_PORT:-6379}
     depends_on:

@@ -5,7 +5,7 @@ const User = require('../models/User');
 const Department = require('../models/Department');
 const Attendance = require('../models/Attendance');
 const notificationService = require('../firebase/notificationService');
-const { verifyFaceMatch, l2Normalize, DEFAULT_FACE_THRESHOLD, cosineSimilarity } = require('../utils/faceMatch');
+const { verifyFaceMatch, verifyEmployeeFace, l2Normalize, DEFAULT_FACE_THRESHOLD, cosineSimilarity, evaluateThresholdMetrics } = require('../utils/faceMatch');
 const { getISTMidnight } = require('../utils/dateUtils');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
@@ -211,9 +211,11 @@ exports.verifyFace = async (req, res) => {
       });
     }
 
+    const orgId = getTenantId(req);
     const record = await FaceEmbedding.findOne({
       employee: req.user.id,
       isActive: true,
+      ...(orgId ? { organization: orgId } : {}),
     });
 
     if (!record) {
@@ -224,36 +226,37 @@ exports.verifyFace = async (req, res) => {
       });
     }
 
-    const liveNorm = l2Normalize(embedding);
-    let bestSimilarity = cosineSimilarity(liveNorm, l2Normalize(record.embedding));
-    if (Array.isArray(record.embeddings) && record.embeddings.length > 0) {
-      for (const v of record.embeddings) {
-        if (Array.isArray(v) && v.length >= 128) {
-          const sim = cosineSimilarity(liveNorm, l2Normalize(v));
-          if (sim > bestSimilarity) bestSimilarity = sim;
-        }
-      }
-    }
-
     const threshold = DEFAULT_FACE_THRESHOLD;
-    const similarity = parseFloat(bestSimilarity.toFixed(4));
-    const matched = similarity >= threshold;
+    const matchResult = await verifyEmployeeFace(
+      FaceEmbedding,
+      req.user.id,
+      embedding,
+      threshold,
+      record,
+      orgId
+    );
 
-    if (!matched) {
-      console.warn(`${logPrefix} ❌ FACE_MISMATCH`, {
-        similarity, threshold,
+    if (!matchResult.ok) {
+      console.warn(`${logPrefix} ❌ ${matchResult.reason}`, {
+        similarity: matchResult.similarity,
+        threshold: matchResult.threshold,
       });
-      return res.status(401).json({
-        success: false, reason: 'FACE_MISMATCH',
-        message: 'Face does not match registered profile.',
-        similarity,
-        threshold,
+      return res.status(matchResult.status).json({
+        success: false,
+        reason: matchResult.reason,
+        message: matchResult.message,
+        similarity: matchResult.similarity,
+        threshold: matchResult.threshold,
       });
     }
+
+    const { similarity, margin, lowConfidenceWarning } = matchResult;
 
     const today = getISTMidnight();
     const attendance = await Attendance.findOne({
-      employee: req.user.id, date: today,
+      employee: req.user.id,
+      date: today,
+      ...(orgId ? { organization: orgId } : {}),
     });
 
     if (action === 'check-out' && !attendance?.checkIn?.time) {
@@ -268,6 +271,9 @@ exports.verifyFace = async (req, res) => {
       success: true,
       message: 'Face verified',
       similarity,
+      threshold,
+      margin,
+      lowConfidenceWarning,
       action,
       attendanceState: {
         hasCheckedIn: !!attendance?.checkIn?.time,
@@ -360,21 +366,29 @@ exports.deleteFace = async (req, res) => {
       return res.status(404).json({ success: false, message: 'No enrollment found' });
     }
 
-    const result = await FaceEmbedding.findOneAndUpdate(
+    const rawResult = await FaceEmbedding.findOneAndUpdate(
       { employee: empUser._id, ...tenantFilter },
       { isActive: false, updatedAt: new Date() },
       { new: true }
-    ).populate('employee', 'firstName lastName email');
+    );
 
-    if (!result) {
+    if (!rawResult) {
       return res.status(404).json({ success: false, message: 'No enrollment found' });
     }
+
+    const result = typeof rawResult.toObject === 'function' ? rawResult.toObject() : { ...rawResult };
+    result.employee = {
+      _id: empUser._id,
+      firstName: empUser.firstName,
+      lastName: empUser.lastName,
+      email: empUser.email,
+    };
 
     // Send push notification to employee letting them know they can re-enroll
     try {
       await notificationService.sendNotification(empUser._id, {
         title: '🔄 Face Re-enrollment Requested',
-        body: 'HR has reset your face biometric enrollment. Please open the StaffSync app to register your face.',
+        body: 'HR has reset your face biometric enrollment. Please open the SCAIL HRMS app to register your face.',
         type: 'system',
         data: {
           action: 'face_re_enroll',
@@ -645,17 +659,25 @@ exports.toggleEnrollment = async (req, res) => {
       return res.status(404).json({ success: false, message: 'No enrollment found.' });
     }
 
-    const record = await FaceEmbedding.findOneAndUpdate(
+    const rawRecord = await FaceEmbedding.findOneAndUpdate(
       { employee: empUser._id, ...tenantFilter },
       { isActive, updatedAt: new Date() },
       { new: true }
-    )
-      .populate('employee', 'firstName lastName email employeeId')
-      .select('-embedding');
+    );
 
-    if (!record) {
+    if (!rawRecord) {
       return res.status(404).json({ success: false, message: 'No enrollment found.' });
     }
+
+    const record = typeof rawRecord.toObject === 'function' ? rawRecord.toObject() : { ...rawRecord };
+    delete record.embedding;
+    record.employee = {
+      _id: empUser._id,
+      firstName: empUser.firstName,
+      lastName: empUser.lastName,
+      email: empUser.email,
+      employeeId: empUser.employeeId,
+    };
 
     // Send push notification to employee
     try {
@@ -820,7 +842,7 @@ exports.sendEnrollmentReminder = async (req, res) => {
 
     await notificationService.sendNotification(employeeId, {
       title: '📸 Face Recognition Enrollment Reminder',
-      body: 'Please complete your face recognition enrollment in the StaffSync app for biometric attendance punch-in.',
+      body: 'Please complete your face recognition enrollment in the SCAIL HRMS app for biometric attendance punch-in.',
       type: 'system',
       data: {
         action: 'open_face_enrollment',
@@ -855,7 +877,7 @@ exports.sendBulkEnrollmentReminder = async (req, res) => {
       try {
         await notificationService.sendNotification(u._id, {
           title: '📸 Face Recognition Enrollment Required',
-          body: 'Face biometric verification is required for attendance. Please complete your face enrollment in the StaffSync app.',
+          body: 'Face biometric verification is required for attendance. Please complete your face enrollment in the SCAIL HRMS app.',
           type: 'system',
           data: { action: 'open_face_enrollment' },
         });
@@ -1140,6 +1162,55 @@ exports.setOwnFaceBypass = async (req, res) => {
 };
 
 /**
+ * POST /api/face/evaluate
+ * HR/Admin threshold calibration endpoint.
+ * Evaluates GAR, FAR, FRR, TRR across candidate similarity thresholds
+ * on validation pairs ({ probe, gallery, isSamePerson, condition }).
+ */
+exports.evaluateThreshold = async (req, res) => {
+  try {
+    const { pairs, thresholds } = req.body || {};
+    if (!Array.isArray(pairs) || pairs.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'pairs array is required (each with probe, gallery, isSamePerson).',
+      });
+    }
+
+    for (let i = 0; i < pairs.length; i += 1) {
+      const p = pairs[i];
+      const probeCheck = validateEmbedding(p?.probe);
+      if (!probeCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          message: `pairs[${i}].probe invalid: ${probeCheck.message}`,
+        });
+      }
+      const galleryCheck = validateEmbedding(p?.gallery);
+      if (!galleryCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          message: `pairs[${i}].gallery invalid: ${galleryCheck.message}`,
+        });
+      }
+    }
+
+    const evaluation = evaluateThresholdMetrics(
+      pairs,
+      Array.isArray(thresholds) && thresholds.length > 0 ? thresholds : undefined
+    );
+
+    return res.status(200).json({
+      success: true,
+      currentDefaultThreshold: DEFAULT_FACE_THRESHOLD,
+      data: evaluation,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
  * PATCH /api/face/admin/bypass/:employeeId
  * HR/Admin. Enable or revoke a temporary location-only face bypass for an employee.
  */
@@ -1177,6 +1248,55 @@ exports.setFaceBypass = async (req, res) => {
       success: true,
       message: result.message,
       data: result.data,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/face/evaluate
+ * HR/Admin threshold calibration endpoint.
+ * Evaluates GAR, FAR, FRR, TRR across candidate similarity thresholds
+ * on validation pairs ({ probe, gallery, isSamePerson, condition }).
+ */
+exports.evaluateThreshold = async (req, res) => {
+  try {
+    const { pairs, thresholds } = req.body || {};
+    if (!Array.isArray(pairs) || pairs.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'pairs array is required (each with probe, gallery, isSamePerson).',
+      });
+    }
+
+    for (let i = 0; i < pairs.length; i += 1) {
+      const p = pairs[i];
+      const probeCheck = validateEmbedding(p?.probe);
+      if (!probeCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          message: `pairs[${i}].probe invalid: ${probeCheck.message}`,
+        });
+      }
+      const galleryCheck = validateEmbedding(p?.gallery);
+      if (!galleryCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          message: `pairs[${i}].gallery invalid: ${galleryCheck.message}`,
+        });
+      }
+    }
+
+    const evaluation = evaluateThresholdMetrics(
+      pairs,
+      Array.isArray(thresholds) && thresholds.length > 0 ? thresholds : undefined
+    );
+
+    return res.status(200).json({
+      success: true,
+      currentDefaultThreshold: DEFAULT_FACE_THRESHOLD,
+      data: evaluation,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

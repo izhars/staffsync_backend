@@ -6,6 +6,7 @@ const Session = require('./Session');
 require('./Organization');
 const jwt = require('jsonwebtoken');
 const { ACCESS_ROLES, ADMIN_ROLES } = require('../constants/roles');
+const { MANAGER_PERMISSIONS } = require('../constants/managerPermissions');
 
 // ────────────────────────────────────────────────────────────────
 // Constants
@@ -42,10 +43,15 @@ const userSchema = new mongoose.Schema(
     lastName: { type: String, required: [true, 'Last name is required'], trim: true },
     email: {
       type: String,
-      required: true,
+      required: false,
       lowercase: true,
       trim: true,
-      match: [/^\S+@\S+\.\S+$/, 'Please enter a valid email address'],
+      validate: {
+        validator: function (v) {
+          return !v || /^\S+@\S+\.\S+$/.test(v);
+        },
+        message: 'Please enter a valid email address',
+      },
     },
     password: {
       type: String,
@@ -54,6 +60,7 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
     deviceId: { type: String, default: null },
+    allowWebLogin: { type: Boolean, default: false },
     lastLoginDevice: { type: String, default: null },
     lastSeen: { type: Date, default: null },
     lastLogin: { type: Date },
@@ -113,6 +120,28 @@ const userSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       default: null,
+      index: true,
+    },
+    managerAccess: {
+      enabled: {
+        type: Boolean,
+        default: false,
+        index: true,
+      },
+      permissions: {
+        type: [String],
+        enum: MANAGER_PERMISSIONS,
+        default: [],
+      },
+      grantedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null,
+      },
+      grantedAt: {
+        type: Date,
+        default: null,
+      },
     },
     team: {
       type: mongoose.Schema.Types.ObjectId,
@@ -147,6 +176,7 @@ const userSchema = new mongoose.Schema(
       default: 'office',
       index: true,
     },
+    client: { type: String, trim: true, default: '' },
     status: {
       type: String,
       enum: ['active', 'resigned', 'on-leave', 'terminated'],
@@ -187,8 +217,11 @@ const userSchema = new mongoose.Schema(
     dateOfLeaving: Date,
     phone: {
       type: String,
-      match: [/^\d{10}$/, 'Please enter a valid 10-digit phone number'],
-      required: function () { return !ADMIN_ROLES.includes(this.role); },
+      trim: true,
+      validate: {
+        validator: (v) => !v || /^\d{10}$/.test(v),
+        message: 'Please enter a valid 10-digit phone number',
+      },
     },
     gender: { type: String, enum: ['male', 'female', 'other'] },
     dateOfBirth: {
@@ -197,13 +230,11 @@ const userSchema = new mongoose.Schema(
         validator: (v) => !v || v < new Date(),
         message: 'Date of birth must be in the past',
       },
-      required: function () { return !ADMIN_ROLES.includes(this.role); },
     },
     maritalStatus: {
       type: String,
-      enum: ['single', 'married', 'divorced', 'widowed', 'separated'],
-      default: 'single',
-      required: function () { return !ADMIN_ROLES.includes(this.role); },
+      enum: ['', 'single', 'married', 'divorced', 'widowed', 'separated', 'other'],
+      default: '',
     },
     marriageAnniversary: {
       type: Date,
@@ -284,6 +315,14 @@ const userSchema = new mongoose.Schema(
     },
     highestQualification: { type: String, trim: true, default: '' },
     totalExperienceYears: { type: Number, default: 0, min: 0 },
+    workExperience: [{
+      companyName: { type: String, trim: true, default: '' },
+      designation: { type: String, trim: true, default: '' },
+      fromDate: { type: Date },
+      toDate: { type: Date },
+      location: { type: String, trim: true, default: '' },
+      description: { type: String, trim: true, default: '' },
+    }],
     leaveBalance: {
       casual: { type: Number, default: 0, min: 0 },
       combo: { type: Number, default: 0, min: 0 },
@@ -411,6 +450,23 @@ const userSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
     },
+    profileAuditHistory: [
+      {
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        updatedByName: { type: String, trim: true },
+        updatedByRole: { type: String, trim: true },
+        updatedAt: { type: Date, default: Date.now },
+        source: { type: String, default: 'admin_panel' },
+        changedFields: [
+          {
+            field: String,
+            label: String,
+            before: mongoose.Schema.Types.Mixed,
+            after: mongoose.Schema.Types.Mixed,
+          },
+        ],
+      },
+    ],
   },
   {
     timestamps: true,
@@ -554,7 +610,12 @@ userSchema.pre('save', function (next) {
     this.leaveBalance = { ...ZERO_LEAVE_QUOTA };
     this.employmentType = undefined;
     this.weekendType = undefined;
-    this.reportingManager = null;
+    if (
+      this.role === ACCESS_ROLES.SUPER_ADMIN ||
+      this.role === ACCESS_ROLES.PLATFORM_SUPERADMIN
+    ) {
+      this.reportingManager = null;
+    }
     this.probationStartDate = undefined;
     this.probationEndDate = undefined;
     this.isProbationCompleted = true;
@@ -604,9 +665,10 @@ userSchema.pre('save', function (next) {
 
   // Auto-complete if end date passed
   if (
+    (this.isNew || this.isSelected('isProbationCompleted')) &&
     !ADMIN_ROLES.includes(this.role) &&
     this.probationEndDate &&
-    !this.isProbationCompleted &&
+    this.isProbationCompleted === false &&
     new Date() >= this.probationEndDate
   ) {
     this.isProbationCompleted = true;
@@ -624,12 +686,12 @@ userSchema.pre('save', function (next) {
 
 // 4. Marriage anniversary & spouse validation
 userSchema.pre('save', function (next) {
-  if (!ADMIN_ROLES.includes(this.role)) {
+  if ((this.isNew || this.isSelected('maritalStatus')) && !ADMIN_ROLES.includes(this.role)) {
     if (this.maritalStatus === 'married') {
       if (!this.marriageAnniversary) {
         return next(new Error('Marriage anniversary date is required for married employees'));
       }
-    } else {
+    } else if (this.maritalStatus) {
       this.marriageAnniversary = undefined;
       this.spouseDetails = {};
     }
@@ -646,8 +708,9 @@ userSchema.pre('save', function (next) {
 userSchema.pre('save', function (next) {
   if (ADMIN_ROLES.includes(this.role)) return next();
 
-  // Still in probation → force zero
-  if (!this.isProbationCompleted) {
+  // Only enforce zero leave balance when isProbationCompleted is actually
+  // loaded/new and explicitly false (never clobber on partial .select() saves).
+  if ((this.isNew || this.isSelected('isProbationCompleted')) && this.isProbationCompleted === false) {
     this.leaveBalance = { ...ZERO_LEAVE_QUOTA };
     this.leaveCreditType = 'none';
     this.leaveCreditedAt = null;
@@ -884,8 +947,12 @@ userSchema.statics.findForLogin = async function (identifier, organizationId = n
     );
 
   if (byEmployeeId) {
-    // If the matched user is an admin, reject — admins must log in via email
-    if (ADMIN_ROLES.includes(normalizeRoleName(byEmployeeId.role))) {
+    const normalizedRole = normalizeRoleName(byEmployeeId.role);
+    // Superadmins / Platform admins must log in via email; HR Admin & Finance may use Employee ID (mobile) or email (web).
+    if (
+      normalizedRole === ACCESS_ROLES.SUPER_ADMIN ||
+      normalizedRole === ACCESS_ROLES.PLATFORM_SUPERADMIN
+    ) {
       return { user: null, error: 'ADMIN_MUST_USE_EMAIL' };
     }
     return { user: byEmployeeId, error: null };

@@ -95,46 +95,50 @@ const getLeaveOverviewData = async (year, orgId = null) => {
  * Get employee growth chart data for a year
  */
 const getEmployeeGrowthData = async (year, orgId = null) => {
-  const monthlyData = [];
   const staffRoles = ['employee', 'manager', 'team_lead', 'finance', 'hr_admin'];
   const orgFilter = orgId ? { organization: orgId } : {};
 
-  for (let month = 0; month < 12; month++) {
-    const startOfMonth = new Date(year, month, 1);
-    const endOfMonth = getEndOfMonth(year, month + 1);
+  const users = await User.find({
+    ...orgFilter,
+    role: { $in: staffRoles },
+  })
+    .select('dateOfJoining createdAt dateOfLeaving')
+    .lean();
 
-    const [joined, left, totalAtEnd] = await Promise.all([
-      User.countDocuments({
-        ...orgFilter,
-        role: { $in: staffRoles },
-        $or: [
-          { dateOfJoining: { $gte: startOfMonth, $lte: endOfMonth } },
-          { dateOfJoining: { $exists: false }, createdAt: { $gte: startOfMonth, $lte: endOfMonth } },
-        ],
-      }),
-      User.countDocuments({
-        ...orgFilter,
-        role: { $in: staffRoles },
-        dateOfLeaving: { $gte: startOfMonth, $lte: endOfMonth },
-      }),
-      User.countDocuments({
-        ...orgFilter,
-        role: { $in: staffRoles },
-        $or: [
-          { dateOfJoining: { $lte: endOfMonth } },
-          { dateOfJoining: { $exists: false }, createdAt: { $lte: endOfMonth } },
-        ],
-        $and: [
-          {
-            $or: [
-              { dateOfLeaving: { $exists: false } },
-              { dateOfLeaving: null },
-              { dateOfLeaving: { $gt: endOfMonth } },
-            ],
-          },
-        ],
-      }),
-    ]);
+  const parsed = users.map((u) => {
+    const joinRaw = u.dateOfJoining ?? u.createdAt;
+    const joinTime = joinRaw ? new Date(joinRaw).getTime() : NaN;
+    const leaveTime = u.dateOfLeaving ? new Date(u.dateOfLeaving).getTime() : NaN;
+    return {
+      joinTime: Number.isNaN(joinTime) ? null : joinTime,
+      leaveTime: Number.isNaN(leaveTime) ? null : leaveTime,
+    };
+  });
+
+  const monthlyData = [];
+  for (let month = 0; month < 12; month++) {
+    const startMs = new Date(year, month, 1).getTime();
+    const endMs = getEndOfMonth(year, month + 1).getTime();
+
+    let joined = 0;
+    let left = 0;
+    let totalAtEnd = 0;
+
+    for (const u of parsed) {
+      if (u.joinTime !== null && u.joinTime >= startMs && u.joinTime <= endMs) {
+        joined++;
+      }
+      if (u.leaveTime !== null && u.leaveTime >= startMs && u.leaveTime <= endMs) {
+        left++;
+      }
+      if (
+        u.joinTime !== null &&
+        u.joinTime <= endMs &&
+        (u.leaveTime === null || u.leaveTime > endMs)
+      ) {
+        totalAtEnd++;
+      }
+    }
 
     monthlyData.push({
       month: month + 1,

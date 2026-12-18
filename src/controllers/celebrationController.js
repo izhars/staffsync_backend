@@ -130,13 +130,42 @@ const buildUpcomingPipeline = (dateField, filters, today, endDate, skip, limit) 
   { $unwind: { path: '$department', preserveNullAndEmptyArrays: true } },
 ];
 
+const CELEBRATION_SELECT =
+  'employeeId firstName lastName fullName email department designation dateOfBirth marriageAnniversary dateOfJoining maritalStatus';
+
+const getUtcMonthDay = (raw) => {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  return { month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+};
+
+const fetchMatchingToday = async (dateField, filters, date) => {
+  const month = date.month() + 1;
+  const day = date.date();
+  const users = await withTimeout(
+    User.find(buildBaseMatch(dateField, filters))
+      .select(CELEBRATION_SELECT)
+      .populate('department', 'name')
+      .lean()
+  );
+
+  return users
+    .filter((u) => {
+      const md = getUtcMonthDay(u[dateField]);
+      return md && md.month === month && md.day === day;
+    })
+    .map((u) => ({
+      ...u,
+      fullName: u.fullName || `${u.firstName || ''} ${u.lastName || ''}`.trim(),
+    }))
+    .sort((a, b) => (a.firstName || '').localeCompare(b.firstName || ''));
+};
+
 const getTodayCelebrations = async (dateField, filters, date, limit, skip) => {
   try {
-    const month = date.month() + 1;
-    const day = date.date();
-    return await withTimeout(
-      User.aggregate(buildTodayPipeline(dateField, filters, month, day, skip, limit))
-    );
+    const matched = await fetchMatchingToday(dateField, filters, date);
+    return matched.slice(skip, skip + limit);
   } catch (err) {
     console.error(`getTodayCelebrations(${dateField}) failed:`, err.message);
     return [];
@@ -145,11 +174,36 @@ const getTodayCelebrations = async (dateField, filters, date, limit, skip) => {
 
 const getUpcomingCelebrations = async (dateField, days, filters, limit, skip) => {
   try {
-    const today = moment();
-    const endDate = moment().add(days, 'days');
-    return await withTimeout(
-      User.aggregate(buildUpcomingPipeline(dateField, filters, today, endDate, skip, limit))
+    const todayStart = moment().startOf('day');
+    const users = await withTimeout(
+      User.find(buildBaseMatch(dateField, filters))
+        .select(CELEBRATION_SELECT)
+        .populate('department', 'name')
+        .lean()
     );
+
+    const upcoming = [];
+    for (const u of users) {
+      const md = getUtcMonthDay(u[dateField]);
+      if (!md) continue;
+
+      let nextOccur = moment(todayStart).month(md.month - 1).date(md.day);
+      if (nextOccur.isSameOrBefore(todayStart, 'day')) {
+        nextOccur = moment(todayStart).add(1, 'year').month(md.month - 1).date(md.day);
+      }
+      const diffDays = nextOccur.diff(todayStart, 'days');
+      if (diffDays >= 1 && diffDays <= days) {
+        upcoming.push({
+          ...u,
+          fullName: u.fullName || `${u.firstName || ''} ${u.lastName || ''}`.trim(),
+          dayOfYear: nextOccur.dayOfYear(),
+          _daysUntil: diffDays,
+        });
+      }
+    }
+
+    upcoming.sort((a, b) => a._daysUntil - b._daysUntil || (a.firstName || '').localeCompare(b.firstName || ''));
+    return upcoming.slice(skip, skip + limit).map(({ _daysUntil, ...rest }) => rest);
   } catch (err) {
     console.error(`getUpcomingCelebrations(${dateField}) failed:`, err.message);
     return [];
@@ -158,22 +212,8 @@ const getUpcomingCelebrations = async (dateField, days, filters, limit, skip) =>
 
 const countTodayCelebrations = async (dateField, filters, date) => {
   try {
-    const month = date.month() + 1;
-    const day = date.date();
-    const result = await withTimeout(
-      User.aggregate([
-        { $match: buildBaseMatch(dateField, filters) },
-        {
-          $addFields: {
-            celebrationMonth: { $month: `$${dateField}` },
-            celebrationDay: { $dayOfMonth: `$${dateField}` },
-          },
-        },
-        { $match: { celebrationMonth: month, celebrationDay: day } },
-        { $count: 'total' },
-      ])
-    );
-    return result[0]?.total || 0;
+    const matched = await fetchMatchingToday(dateField, filters, date);
+    return matched.length;
   } catch (err) {
     console.error(`countTodayCelebrations(${dateField}) failed:`, err.message);
     return 0;

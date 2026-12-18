@@ -1,6 +1,7 @@
 // utils/leavePermissions.js
 const User = require('../models/User');
 const { ACCESS_ROLES } = require('../constants/roles');
+const { isSystemAdmin, hasManagerAccess, hasManagerPermission } = require('../constants/managerPermissions');
 
 const normalizeRole = (role) =>
   String(role || '').trim().toLowerCase();
@@ -38,8 +39,13 @@ const canActOnLeave = async (currentUser, leaveEmployeeId) => {
     return true;
   }
 
-  // Manager: only direct reports within same organization
-  if (role === ACCESS_ROLES.MANAGER) {
+  // Managers must not approve their own requests
+  if (userId === String(leaveEmployeeId) && !isSystemAdmin(currentUser)) {
+    return false;
+  }
+
+  // Manager with approve_leave permission: only direct reports within same organization
+  if (hasManagerPermission(currentUser, 'approve_leave')) {
     const managerRef = employee.manager || employee.reportingManager;
     return String(managerRef) === userId;
   }
@@ -80,7 +86,7 @@ const canViewLeave = async (currentUser, leave) => {
   }
 
   // Managers see their direct reports
-  if (role === ACCESS_ROLES.MANAGER) {
+  if (hasManagerAccess(currentUser) || role === ACCESS_ROLES.MANAGER) {
     return isDirectReport(userId, ownerId);
   }
 

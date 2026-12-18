@@ -23,6 +23,7 @@ const platformAuditLogSchema = new mongoose.Schema(
         'RECORD_PAYMENT',
         'CANCEL_SUBSCRIPTION',
         'RESOLVE_TICKET',
+        'UPDATE_EMPLOYEE',
       ],
     },
     targetOrganization: {

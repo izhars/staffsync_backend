@@ -13,7 +13,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { resolveEmployeeType, EMPLOYEE_TYPE_PREFIXES } = require('../utils/employeeType');
 
-const PRIVATE_BUCKET = process.env.SUPABASE_PRE_ONBOARDING_BUCKET || 'staffsync-pre-onboarding';
+const PRIVATE_BUCKET = process.env.SUPABASE_PRE_ONBOARDING_BUCKET || 'SCAIL HRMS-pre-onboarding';
 const TOKEN_TTL_DAYS = parseInt(process.env.PRE_ONBOARDING_TOKEN_DAYS || '14', 10);
 const SIGNED_URL_TTL_SEC = 3600; // 1 hour
 
@@ -36,7 +36,7 @@ const DOC_LABELS = {
 const getEncKey = () =>
   crypto
     .createHash('sha256')
-    .update(String(process.env.JWT_SECRET || 'staffsync-preonboarding-secret'))
+    .update(String(process.env.JWT_SECRET || 'SCAIL HRMS-preonboarding-secret'))
     .digest();
 
 const hashToken = (token) =>
@@ -248,7 +248,7 @@ exports.createCandidate = asyncHandler(async (req, res) => {
   const normalizedEmail = String(email).trim().toLowerCase();
   const existingUser = await User.findOne({ ...tenantFilter, email: normalizedEmail }).lean();
   if (existingUser) {
-    throw new AppError('An active StaffSync user already exists with this email.', 400);
+    throw new AppError('An active SCAIL HRMS user already exists with this email.', 400);
   }
 
   const existingCandidate = await PreOnboarding.findOne({
@@ -614,7 +614,7 @@ exports.sendOfferLetterEmail = asyncHandler(async (req, res) => {
   ensureAllRequiredDocsApproved(candidate);
 
   const organization = await Organization.findById(candidate.organization).lean();
-  const orgName = organization?.name || 'StaffSync';
+  const orgName = organization?.name || 'SCAIL HRMS';
   const body = req.body || {};
 
   const offeredSalary =

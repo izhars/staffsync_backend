@@ -4,6 +4,7 @@ const User = require('../models/User');
 const Token = require('../models/Token');
 const Session = require('../models/Session');
 const { ACCESS_ROLES, ROLE_RANK, isFinance  } = require('../constants/roles');
+const { hasManagerAccess, hasManagerPermission } = require('../constants/managerPermissions');
 
 // ── Session policy ──────────────────────────────────────────────
 // Default is SINGLE-device login. Set SESSION_MODE=multi to allow
@@ -138,8 +139,16 @@ exports.protect = async (req, res, next) => {
           });
         }
 
-        // Also enforce user.currentSessionId === decoded.sessionId
+        // Also enforce user.currentSessionId === decoded.sessionId (except HR/Superadmin web+mobile coexistence)
+        const canCoexistWebMobile = [
+          ACCESS_ROLES.HR_ADMIN,
+          ACCESS_ROLES.SUPER_ADMIN,
+          ACCESS_ROLES.PLATFORM_SUPERADMIN,
+          ACCESS_ROLES.PLATFORM_ADMIN,
+        ].includes(user.role);
+
         if (
+          !canCoexistWebMobile &&
           user.currentSessionId &&
           user.currentSessionId !== decoded.sessionId
         ) {
@@ -248,12 +257,36 @@ exports.platformAdminOnly = exports.platformSuperAdminOnly;
 exports.superAdminOnly = exports.authorize(ACCESS_ROLES.PLATFORM_ADMIN, ACCESS_ROLES.SUPER_ADMIN);
 exports.hrAdminAndAbove = exports.authorize(ACCESS_ROLES.PLATFORM_ADMIN, ACCESS_ROLES.SUPER_ADMIN, ACCESS_ROLES.HR_ADMIN);
 exports.hrAndAbove = exports.hrAdminAndAbove;
-exports.managerAndAbove = exports.authorize(
-  ACCESS_ROLES.PLATFORM_ADMIN,
-  ACCESS_ROLES.SUPER_ADMIN,
-  ACCESS_ROLES.HR_ADMIN,
-  ACCESS_ROLES.MANAGER
-);
+exports.managerAndAbove = (req, res, next) => {
+  const userRole = normalizeRoleName(req.user?.role);
+  const legacyAllowed = [
+    ACCESS_ROLES.PLATFORM_SUPERADMIN,
+    ACCESS_ROLES.PLATFORM_ADMIN,
+    ACCESS_ROLES.SUPER_ADMIN,
+    ACCESS_ROLES.HR_ADMIN,
+    ACCESS_ROLES.MANAGER,
+  ];
+  if (legacyAllowed.includes(userRole) || hasManagerAccess(req.user)) {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    message: 'Manager access or HR/Admin role is required to access this route',
+  });
+};
+
+exports.requireManagerPermission = (permission) => (req, res, next) => {
+  if (hasManagerPermission(req.user, permission)) {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    code: 'MISSING_MANAGER_PERMISSION',
+    message: permission
+      ? `Manager permission '${permission}' is required`
+      : 'Manager access is required',
+  });
+};
 exports.teamLeadAndAbove = exports.authorize(
   ACCESS_ROLES.SUPER_ADMIN,
   ACCESS_ROLES.HR_ADMIN,

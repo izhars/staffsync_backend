@@ -12,7 +12,7 @@ const {
   getComboOffBalance,
 } = require("../controllers/comboOffController");
 
-const { protect, hrAndAbove } = require("../middleware/auth");
+const { protect, hrAndAbove, managerAndAbove, requireManagerPermission } = require("../middleware/auth");
 
 /**
  * =========================
@@ -44,13 +44,13 @@ router.get(
 );
 
 // Get all combo offs (optional ?status=pending|approved|rejected)
-router.get("/", protect, hrAndAbove, getAllComboOffs);
+router.get("/", protect, requireManagerPermission("approve_combo_off"), getAllComboOffs);
 
 // Review combo off (approve / reject)
 router.put(
   "/:comboOffId/review",
   protect,
-  hrAndAbove,
+  requireManagerPermission("approve_combo_off"),
   reviewComboOff
 );
 

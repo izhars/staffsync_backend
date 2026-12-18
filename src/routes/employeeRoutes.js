@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect, managerAndAbove, hrAdminAndAbove, superAdminOnly } = require('../middleware/auth');
 const { upload } = require('../middleware/upload');
-const { getAllHRs, getEmployeeList, getAllEmployees, createEmployee, getEmployee, updateEmployee, deleteEmployee, uploadDocument, updateProfilePicture, toggleHRAvailability, getAvailabilityStatus, getProbationEmployees, confirmProbation, extendProbation, markProbationPendingReview } = require('../controllers/employeeController');
+const { getAllHRs, getEmployeeList, getAllEmployees, createEmployee, getEmployee, updateEmployee, deleteEmployee, uploadDocument, updateProfilePicture, toggleHRAvailability, getAvailabilityStatus, getProbationEmployees, confirmProbation, extendProbation, markProbationPendingReview, updateManagerAccess } = require('../controllers/employeeController');
 
 router.use(protect);
 
@@ -16,6 +16,7 @@ router.get('/', getAllEmployees);
 router.post('/', hrAdminAndAbove, createEmployee);
 router.get('/:id', getEmployee);
 router.put('/:id', hrAdminAndAbove, updateEmployee);
+router.patch('/:id/manager-access', hrAdminAndAbove, updateManagerAccess);
 router.delete('/:id', superAdminOnly, deleteEmployee);
 router.post('/:id/documents', hrAdminAndAbove, upload.single('document'), uploadDocument);
 router.put('/:id/profile-picture', upload.single('profilePicture'), updateProfilePicture);

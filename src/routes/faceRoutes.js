@@ -28,6 +28,7 @@ const {
   sendBulkEnrollmentReminder,
   setFaceBypass,
   setOwnFaceBypass,
+  evaluateThreshold,
 } = require('../controllers/faceController');
 
 // All routes below require authentication
@@ -131,6 +132,12 @@ router.patch(
   '/admin/bypass/:employeeId',
   hrAdminAndAbove,
   setFaceBypass
+);
+
+router.post(
+  '/evaluate',
+  hrAdminAndAbove,
+  evaluateThreshold
 );
 
 module.exports = router;

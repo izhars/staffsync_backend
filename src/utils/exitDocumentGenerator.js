@@ -148,7 +148,7 @@ function wrapHtml({ title, orgName, refNo, generatedAt, bodyHtml }) {
 }
 
 function generateExitDocumentHtml(docType, { resignation, employee, organization }) {
-  const orgName = organization?.name || 'StaffSync Organization';
+  const orgName = organization?.name || 'SCAIL HRMS';
   const empName =
     resignation.employeeName ||
     `${employee?.firstName || ''} ${employee?.lastName || ''}`.trim() ||

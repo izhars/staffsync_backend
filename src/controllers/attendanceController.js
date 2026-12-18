@@ -12,6 +12,8 @@ const RestrictedHolidayUsage = require('../models/RestrictedHolidayUsage');
 const { isWithinAnyGeoFence } = require('../utils/geoFence');
 const { ACCESS_ROLES, NON_ADMIN_ROLES } = require('../constants/roles');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { isSystemAdmin } = require('../constants/managerPermissions');
+const { getDirectReportIds } = require('../utils/reportingHierarchy');
 const { onPunchIn, onPunchOut } = require('../utils/attendanceNotifications');
 const { sendNotification, sendRoleBasedNotification } = require('../firebase/notificationService');
 const {
@@ -49,7 +51,26 @@ const {
 
 // Shared policy gate for mobile face verification + Option 1 (failed-face GPS fallback)
 // + Option 2 (HR temporary face bypass). Location / geo-fence checks remain enforced.
-function resolveFacePunchPolicy({ user, verification, hasCoords, faceFallback, fallbackReason }) {
+function resolveFacePunchPolicy({ req, user, verification, hasCoords, faceFallback, fallbackReason }) {
+  const isWebPwa = String(req?.body?.platform || '').toLowerCase() === 'web';
+  if (isWebPwa) {
+    if (!hasCoords) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'NO_LOCATION',
+        message: 'GPS location coordinates are required for web/PWA punch',
+      };
+    }
+    return {
+      ok: true,
+      requiresFace: false,
+      isFallbackPunch: false,
+      fallbackReason: null,
+      fallbackSource: 'web_pwa_gps',
+    };
+  }
+
   const needsMobileFace =
     verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
 
@@ -154,6 +175,7 @@ exports.checkIn = async (req, res) => {
     }
 
     const facePolicy = resolveFacePunchPolicy({
+      req,
       user,
       verification,
       hasCoords,
@@ -193,7 +215,6 @@ exports.checkIn = async (req, res) => {
       }),
     ]);
 
-    // ── 1c. Face verification (in-memory with pre-loaded record) ───────
     let faceResult = null;
     if (requiresFace) {
       faceResult = await verifyEmployeeFace(
@@ -201,7 +222,8 @@ exports.checkIn = async (req, res) => {
         req.user.id,
         faceEmbedding,
         FACE_MATCH_THRESHOLD,
-        faceRecord
+        faceRecord,
+        getTenantId(req)
       );
       if (!faceResult.ok) {
         return res.status(faceResult.status).json({
@@ -639,6 +661,7 @@ exports.checkOut = async (req, res) => {
     }
 
     const facePolicy = resolveFacePunchPolicy({
+      req,
       user,
       verification,
       hasCoords,
@@ -676,7 +699,6 @@ exports.checkOut = async (req, res) => {
       }),
     ]);
 
-    // ── 1c. Face verification (in-memory with pre-loaded record) ───────
     let faceResult = null;
     if (requiresFace) {
       faceResult = await verifyEmployeeFace(
@@ -684,7 +706,8 @@ exports.checkOut = async (req, res) => {
         req.user.id,
         faceEmbedding,
         FACE_MATCH_THRESHOLD,
-        faceRecord
+        faceRecord,
+        getTenantId(req)
       );
       if (!faceResult.ok) {
         return res.status(faceResult.status).json({
@@ -1144,6 +1167,10 @@ exports.getMyAttendance = async (req, res) => {
       }
 
       const hasRealPunch = !!(record && record.checkIn?.time);
+      const isRegularized = !!(
+        record?.regularization?.isRegularized ||
+        record?.checkIn?.verificationMethod === 'REGULARIZED'
+      );
 
       if (comboOff) {
         totalDays.push({
@@ -1157,7 +1184,7 @@ exports.getMyAttendance = async (req, res) => {
           checkOut: { time: null },
           isLate: false,
         });
-      } else if (leave) {
+      } else if (leave && !isRegularized && !hasRealPunch) {
         totalDays.push({
           date: dateKey,
           status: 'on-leave',
@@ -1521,6 +1548,10 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
       }
 
       const hasRealPunch = !!(record && record.checkIn?.time);
+      const isRegularized = !!(
+        record?.regularization?.isRegularized ||
+        record?.checkIn?.verificationMethod === 'REGULARIZED'
+      );
 
       if (comboOff) {
         totalDays.push({
@@ -1534,7 +1565,7 @@ exports.getEmployeeAttendancWithCalender = async (req, res) => {
           checkOut: { time: null },
           isLate: false,
         });
-      } else if (leave) {
+      } else if (leave && !isRegularized && !hasRealPunch) {
         totalDays.push({
           date: dateKey,
           status: 'on-leave',
@@ -4380,6 +4411,15 @@ exports.requestRegularization = async (req, res) => {
       });
     }
 
+    // Employees can only request regularization for the last 15 days
+    const daysAgo = today.diff(regDate, 'days');
+    if (daysAgo > 15) {
+      return res.status(400).json({
+        success: false,
+        message: 'Regularization requests can only be submitted for the last 15 days. Contact HR/Admin for older dates.',
+      });
+    }
+
     // Check if pending regularization exists for this date
     const existing = await AttendanceRegularization.findOne({
       employee: req.user.id,
@@ -4526,8 +4566,8 @@ exports.getAllRegularizations = async (req, res) => {
     const tenantFilter = getTenantFilter(req);
     const userQuery = { isActive: true, ...tenantFilter };
 
-    if (req.user.role === 'manager' && req.user.department) {
-      userQuery.department = req.user.department;
+    if (!isSystemAdmin(req.user)) {
+      userQuery._id = { $in: await getDirectReportIds(req.user._id, tenantFilter) };
     } else if (department) {
       userQuery.department = department;
     }
@@ -4576,7 +4616,7 @@ exports.reviewRegularization = async (req, res) => {
 
     const tenantFilter = getTenantFilter(req);
     const regularization = await AttendanceRegularization.findOne({ _id: req.params.id, ...tenantFilter })
-      .populate('employee', 'firstName lastName email department role');
+      .populate('employee', 'firstName lastName email department role reportingManager');
 
     if (!regularization) {
       return res.status(404).json({ success: false, message: 'Regularization request not found' });
@@ -4589,13 +4629,19 @@ exports.reviewRegularization = async (req, res) => {
       });
     }
 
-    // Role check: manager can only review employees in their department
-    if (req.user.role === 'manager' && req.user.department) {
-      const empDept = regularization.employee?.department?.toString();
-      if (empDept !== req.user.department.toString()) {
+    if (!isSystemAdmin(req.user)) {
+      const empId = String(regularization.employee?._id || '');
+      if (empId === String(req.user._id)) {
         return res.status(403).json({
           success: false,
-          message: 'Not authorized to review requests outside your department',
+          message: 'Managers cannot approve or reject their own regularization request',
+        });
+      }
+      const mgrRef = String(regularization.employee?.reportingManager || '');
+      if (mgrRef !== String(req.user._id)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Not authorized to review requests outside your direct reports',
         });
       }
     }
@@ -4742,5 +4788,172 @@ exports.reviewRegularization = async (req, res) => {
   } catch (error) {
     console.error('reviewRegularization error:', error);
     res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Direct HR/Admin attendance regularization for any past/today date (no 15-day limit)
+// @route   POST /api/attendance/regularization/admin
+// @access  Private (HR Admin, Superadmin)
+exports.adminRegularizeAttendance = async (req, res) => {
+  try {
+    const { employeeId, date, requestedCheckIn, requestedCheckOut, reason } = req.body;
+    if (!employeeId || !date || !reason || (!requestedCheckIn && !requestedCheckOut)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Employee, date, reason, and at least one punch time are required',
+      });
+    }
+
+    const tenantFilter = getTenantFilter(req);
+    const empQuery = /^[a-f\d]{24}$/i.test(String(employeeId))
+      ? { _id: employeeId, ...tenantFilter }
+      : { employeeId: String(employeeId).trim().toUpperCase(), ...tenantFilter };
+
+    const targetEmployee = await User.findOne(empQuery).select('_id firstName lastName employeeId organization');
+    if (!targetEmployee) {
+      return res.status(404).json({ success: false, message: 'Employee not found in your organization' });
+    }
+
+    const regDate = moment.tz(date, 'Asia/Kolkata').startOf('day');
+    const today = moment.tz('Asia/Kolkata').startOf('day');
+    if (!regDate.isValid()) {
+      return res.status(400).json({ success: false, message: 'Invalid date' });
+    }
+    if (regDate.isAfter(today, 'day')) {
+      return res.status(400).json({ success: false, message: 'Cannot regularize a future date' });
+    }
+
+    const startOfDay = regDate.toDate();
+    const endOfDay = regDate.clone().endOf('day').toDate();
+
+    let attendance = await Attendance.findOne({
+      employee: targetEmployee._id,
+      date: { $gte: startOfDay, $lte: endOfDay },
+    });
+
+    const parseTime = (raw) => {
+      if (!raw) return null;
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) return d;
+      const match = String(raw).match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+      if (!match) return null;
+      let hrs = parseInt(match[1], 10);
+      const mins = parseInt(match[2], 10);
+      const ampm = match[3] ? match[3].toUpperCase() : null;
+      if (ampm === 'PM' && hrs < 12) hrs += 12;
+      if (ampm === 'AM' && hrs === 12) hrs = 0;
+      return regDate.clone().hour(hrs).minute(mins).second(0).toDate();
+    };
+
+    const checkInDate = parseTime(requestedCheckIn) || (attendance?.checkIn?.time ? new Date(attendance.checkIn.time) : null);
+    if (!checkInDate) {
+      return res.status(400).json({
+        success: false,
+        message: 'Check-in time is required when no existing check-in record exists',
+      });
+    }
+
+    const checkOutDate = parseTime(requestedCheckOut) || (attendance?.checkOut?.time ? new Date(attendance.checkOut.time) : null);
+    if (checkOutDate && checkOutDate <= checkInDate) {
+      return res.status(400).json({
+        success: false,
+        message: 'Check-out time must be after check-in time',
+      });
+    }
+
+    const origCheckIn = attendance?.checkIn?.time ? new Date(attendance.checkIn.time) : null;
+    const origCheckOut = attendance?.checkOut?.time ? new Date(attendance.checkOut.time) : null;
+
+    if (!attendance) {
+      attendance = new Attendance({
+        organization: targetEmployee.organization || getTenantId(req),
+        employee: targetEmployee._id,
+        date: startOfDay,
+      });
+    }
+
+    const prevCi = attendance.checkIn?.toObject?.() || attendance.checkIn || {};
+    attendance.checkIn = {
+      ...prevCi,
+      time: checkInDate,
+      punchedFrom: prevCi.punchedFrom || 'regularization',
+      verificationMethod: 'REGULARIZED',
+      isGpsBypassed: false,
+      bypassReason: null,
+    };
+
+    if (checkOutDate) {
+      const prevCo = attendance.checkOut?.toObject?.() || attendance.checkOut || {};
+      attendance.checkOut = {
+        ...prevCo,
+        time: checkOutDate,
+        punchedFrom: prevCo.punchedFrom || 'regularization',
+        verificationMethod: 'REGULARIZED',
+        isGpsBypassed: false,
+        bypassReason: null,
+      };
+    }
+
+    const workHours = checkOutDate ? computeWorkHours(checkInDate, checkOutDate) : 8.0;
+    attendance.workHours = workHours;
+    attendance.status = workHours >= 4.0 ? (workHours >= 7.0 ? 'present' : 'half-day') : 'present';
+    attendance.missedCheckout = false;
+    attendance.isLate = false;
+    attendance.lateBy = 0;
+    attendance.isShortAttendance = false;
+    attendance.remarks = `Regularized by ${req.user.firstName || 'HR/Admin'}: ${reason.trim()}`;
+    attendance.approvedBy = req.user.id;
+
+    const regularization = await AttendanceRegularization.create({
+      organization: targetEmployee.organization || getTenantId(req),
+      employee: targetEmployee._id,
+      date: startOfDay,
+      requestedCheckIn: checkInDate,
+      requestedCheckOut: checkOutDate,
+      originalCheckIn: origCheckIn,
+      originalCheckOut: origCheckOut,
+      requestedFields: { checkIn: true, checkOut: Boolean(checkOutDate) },
+      attendance: attendance._id,
+      reason: reason.trim(),
+      status: 'approved',
+      reviewedBy: req.user.id,
+      reviewedAt: new Date(),
+      reviewRemarks: 'Direct HR/Admin regularization',
+    });
+
+    attendance.regularization = {
+      isRegularized: true,
+      regularizationId: regularization._id,
+      reason: reason.trim(),
+      approvedBy: req.user.id,
+      approvedAt: regularization.reviewedAt,
+      reviewRemarks: regularization.reviewRemarks,
+      originalCheckIn: origCheckIn,
+      originalCheckOut: origCheckOut,
+      correctedCheckIn: checkInDate,
+      correctedCheckOut: checkOutDate,
+    };
+
+    await attendance.save();
+
+    try {
+      const formattedDate = regDate.format('DD MMM YYYY');
+      await sendNotification(targetEmployee._id, {
+        title: '✅ Attendance Regularized by HR/Admin',
+        body: `Your attendance for ${formattedDate} has been regularized.`,
+        type: 'attendance',
+        data: { regularizationId: regularization._id.toString(), status: 'approved', date: formattedDate },
+      });
+    } catch (_) {}
+
+    return res.status(201).json({
+      success: true,
+      message: `Attendance regularized for ${targetEmployee.firstName} ${targetEmployee.lastName} (${regDate.format('DD MMM YYYY')})`,
+      regularization,
+      attendance,
+    });
+  } catch (error) {
+    console.error('adminRegularizeAttendance error:', error);
+    return res.status(500).json({ success: false, message: error.message });
   }
 };

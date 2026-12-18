@@ -26,14 +26,8 @@ function initSocket(httpServer) {
         if (process.env.NODE_ENV !== 'production') {
           return callback(null, true);
         }
-        const allowedOrigins = [
-          process.env.CLIENT_URL,
-          'http://localhost:3000',
-          'http://localhost:3001',
-          'http://127.0.0.1:3000',
-          'http://127.0.0.1:3001',
-        ].filter(Boolean);
-        if (!origin || allowedOrigins.includes(origin)) {
+        const { isAllowedOrigin } = require('../config/cors');
+        if (isAllowedOrigin(origin)) {
           return callback(null, true);
         }
         console.log('❌ CORS blocked origin:', origin);

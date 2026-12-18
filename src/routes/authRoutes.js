@@ -9,6 +9,10 @@ const {
   logout,
   getMe,
   updateProfile,
+  getMyProfileRequests,
+  getProfileUpdateRequests,
+  reviewProfileUpdateRequest,
+  toggleWebLoginAccess,
   changePassword,
   forgotPassword,
   resetPassword,
@@ -50,9 +54,12 @@ router.post('/reset-password/:token', resetPassword);
 router.post('/register', protect, hrAndAbove, registerValidator, registerLimiter, register);
 router.put('/reset-device/:userId', protect, hrAndAbove, resetDevice);
 router.put('/verify/:userId', protect, hrAndAbove, setVerification);
+router.put('/users/:userId/web-access', protect, hrAndAbove, toggleWebLoginAccess);
 router.get('/managers', protect, hrAndAbove, getManagers);
 router.patch('/assign-manager/:userId', protect, hrAndAbove, assignManager);
 router.get('/users', protect, hrAndAbove, getUsers);
+router.get('/profile-requests', protect, hrAndAbove, getProfileUpdateRequests);
+router.put('/profile-requests/:id/review', protect, hrAndAbove, reviewProfileUpdateRequest);
 
 // ── Admin session management (HR Admin / Superadmin) ────────────
 router.get('/users/:userId/sessions', protect, hrAndAbove, getUserSessions);
@@ -64,6 +71,7 @@ router.use(protect);
 router.post('/logout', logout);
 router.get('/me', getMe);
 router.put('/update-profile', updateProfile);
+router.get('/profile-requests/my', getMyProfileRequests);
 router.put('/change-password', changePassword);
 router.get('/check-verification', checkVerification);
 router.put('/profile-picture', profileUpload.single('file'), updateProfilePicture);

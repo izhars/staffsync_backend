@@ -1,19 +1,21 @@
-<!-- FOOTER -->
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-  <tr>
-    <td align="center" bgcolor="#f8fafc"
-        style="background-color:#f8fafc;border-top:1px solid #e2e8f0;padding:24px;font-family:Arial,Helvetica,sans-serif;">
-      <p style="margin:0 0 4px;font-size:14px;font-weight:700;color:#1e293b;">HRMS Portal</p>
-      <p style="margin:0 0 16px;font-size:13px;color:#64748b;">
-        Your Company Name &nbsp;|&nbsp; HR Department
-      </p>
-      <p style="margin:0 0 16px;font-size:12px;line-height:1.5;color:#64748b;">
-        This is an automated message. Please do not reply to this email.<br>
-        For help, contact <a href="mailto:hr@yourcompany.com" style="color:#1e40af;text-decoration:none;">hr@yourcompany.com</a>.
-      </p>
-      <p style="margin:0;font-size:11px;color:#94a3b8;">
-        &copy; {{year}} Your Company. All rights reserved.
-      </p>
-    </td>
-  </tr>
-</table>
+            </td>
+          </tr>
+          <!-- UNIFIED FOOTER -->
+          <tr>
+            <td class="ss-footer" bgcolor="#f8fafc">
+              <p class="ss-footer-brand">{{#if appName}}{{appName}}{{else}}SCAIL HRMS{{/if}}</p>
+              <p class="ss-footer-note">
+                This is an automated message from {{#if appName}}{{appName}}{{else}}SCAIL HRMS{{/if}}. Please do not reply directly unless requested.
+                {{#if supportEmail}}<br />Need help? Contact <a href="mailto:{{supportEmail}}" style="color:#1e40af;text-decoration:none;">{{supportEmail}}</a>.{{/if}}
+              </p>
+              <p class="ss-footer-copy">
+                &copy; {{year}} {{#if appName}}{{appName}}{{else}}SCAIL HRMS{{/if}}. All rights reserved.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

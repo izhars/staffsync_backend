@@ -63,7 +63,7 @@ const button = (href, label) => {
 
 exports.generateForgotPasswordEmail = (
   resetUrl,
-  { appName = "HRMS", expiryMinutes = 10, isDark = false } = {}
+  { appName = process.env.APP_NAME || "SCAIL HRMS", expiryMinutes = 10, isDark = false } = {}
 ) => {
   const t = EMAIL_TOKENS;
   // Emails are forced light for consistent rendering; isDark kept for API symmetry.

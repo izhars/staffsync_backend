@@ -10,6 +10,8 @@ const AppError = require("../utils/appError");
 const asyncHandler = require("../utils/asyncHandler");
 const { getTenantFilter, getTenantId } = require("../utils/tenantFilter");
 const { isSiteEmployee } = require("../utils/employeeType");
+const { isSystemAdmin } = require("../constants/managerPermissions");
+const { getDirectReportIds } = require("../utils/reportingHierarchy");
 
 // ─────────────────────────────────────────────────────────────
 // Helper: Check if date is valid for Combo Off (weekend or holiday)
@@ -120,14 +122,37 @@ exports.applyComboOff = asyncHandler(async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 exports.reviewComboOff = asyncHandler(async (req, res) => {
   const { comboOffId } = req.params;
-  const { action } = req.body; // 'approve' or 'reject'
+  const { action, status, remarks } = req.body; // 'approve' or 'reject' (or status: 'approved'/'rejected')
+  const normalizedAction = action
+    ? String(action).toLowerCase()
+    : status === "approved"
+    ? "approve"
+    : status === "rejected"
+    ? "reject"
+    : "";
   const tenantFilter = getTenantFilter(req);
 
-  const comboOff = await ComboOff.findOne({ _id: comboOffId, ...tenantFilter });
+  const comboOff = await ComboOff.findOne({ _id: comboOffId, ...tenantFilter })
+    .populate("employee", "reportingManager firstName lastName employeeId");
   if (!comboOff) {
     throw new AppError("Combo Off not found", 404, {
       code: "COMBO_OFF_NOT_FOUND",
     });
+  }
+
+  const empId = String(comboOff.employee?._id || comboOff.employee || "");
+  if (!isSystemAdmin(req.user)) {
+    if (empId === String(req.user._id)) {
+      throw new AppError("Managers cannot approve or reject their own Combo Off request", 403, {
+        code: "SELF_APPROVAL_FORBIDDEN",
+      });
+    }
+    const mgrRef = String(comboOff.employee?.reportingManager || "");
+    if (mgrRef !== String(req.user._id)) {
+      throw new AppError("Not authorized to review Combo Off for an employee outside your direct reports", 403, {
+        code: "NOT_DIRECT_REPORT",
+      });
+    }
   }
 
   if (comboOff.status !== "pending") {
@@ -136,18 +161,21 @@ exports.reviewComboOff = asyncHandler(async (req, res) => {
     });
   }
 
-  if (!["approve", "reject"].includes(action)) {
+  if (!["approve", "reject"].includes(normalizedAction)) {
     throw new AppError("Invalid action", 400, {
       code: "INVALID_ACTION",
     });
   }
 
-  comboOff.status = action === "approve" ? "approved" : "rejected";
+  comboOff.status = normalizedAction === "approve" ? "approved" : "rejected";
   comboOff.approvedBy = req.user.id;
   comboOff.reviewedAt = new Date();
+  if (remarks && String(remarks).trim()) {
+    comboOff.remarks = String(remarks).trim();
+  }
   await comboOff.save();
 
-  if (action === "approve") {
+  if (normalizedAction === "approve") {
     await User.findByIdAndUpdate(comboOff.employee, {
       $inc: { "leaveBalance.combo": 1 },
     });
@@ -161,13 +189,18 @@ exports.reviewComboOff = asyncHandler(async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────
-// Step 3 — Get all combo offs (HR/Admin)
+// Step 3 — Get all combo offs (HR/Admin/Manager)
 // ─────────────────────────────────────────────────────────────
 exports.getAllComboOffs = asyncHandler(async (req, res) => {
   const { status } = req.query;
   const tenantFilter = getTenantFilter(req);
   const query = { ...tenantFilter };
   if (status) query.status = status;
+
+  if (!isSystemAdmin(req.user)) {
+    const teamIds = await getDirectReportIds(req.user._id, tenantFilter);
+    query.employee = { $in: teamIds };
+  }
 
   const comboOffs = await ComboOff.find(query)
     .populate("employee", "firstName lastName email employeeId")

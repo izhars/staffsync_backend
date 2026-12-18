@@ -11,6 +11,8 @@ const {
 } = require('../constants/leave');
 const { ACCESS_ROLES, isManager, normalizeRoleName } = require('../constants/roles');
 const { canActOnLeave } = require('../utils/leavePermissions');
+const { isSystemAdmin } = require('../constants/managerPermissions');
+const { getDirectReportIds } = require('../utils/reportingHierarchy');
 const {
   TZ, parseIST, toISTDisplay, isValidIST, yearRangeIST,
 } = require('../utils/dateUtils');
@@ -205,7 +207,9 @@ exports.applyLeave = async (req, res) => {
     // ---- Notifications ----
     const creator = actorId(req);
     const managerUsers = [];
-    if (user.reportingManager) managerUsers.push(user.reportingManager);
+    if (user.reportingManager && String(user.reportingManager) !== String(user._id)) {
+      managerUsers.push(user.reportingManager);
+    }
 
     const suffix = restrictedInfoSuffix(restrictedUsageRecorded);
 
@@ -213,7 +217,6 @@ exports.applyLeave = async (req, res) => {
       title: 'New Leave Application',
       message: `${employeeLabel(leave.employee)} applied for ${leave.leaveType} leave from ${toISTDisplay(leave.startDate)} to ${toISTDisplay(leave.endDate)} (${leave.totalDays} days).${suffix}`,
       type: 'leave',
-      // FIXED: was ACCESS_ROLES.HR (undefined)
       targetRoles: [ACCESS_ROLES.HR_ADMIN],
       targetUsers: managerUsers,
       meta: {
@@ -225,6 +228,8 @@ exports.applyLeave = async (req, res) => {
         endDate: toISTDisplay(leave.endDate),
         totalDays: leave.totalDays,
         restrictedHolidays: restrictedUsageRecorded,
+        action: 'leave_approval',
+        targetScreen: 'approvals_center',
       },
       createdBy: creator,
     });
@@ -787,10 +792,9 @@ exports.getPendingLeaves = async (req, res) => {
     const tenantFilter = getTenantFilter(req);
     const query = { ...tenantFilter, status: LEAVE_STATUS.PENDING };
 
-    // FIXED: use isManager() so legacy aliases work
-    if (isManager(req.user.role)) {
-      const team = await User.find({ ...tenantFilter, reportingManager: actorId(req) }).select('_id').lean();
-      query.employee = { $in: team.map((t) => t._id) };
+    if (!isSystemAdmin(req.user)) {
+      const teamIds = await getDirectReportIds(actorId(req), tenantFilter);
+      query.employee = { $in: teamIds };
     }
 
     if (department) {
@@ -827,10 +831,9 @@ exports.getAllLeaves = async (req, res) => {
       query.$and = [{ startDate: { $lte: end } }, { endDate: { $gte: start } }];
     }
 
-    // FIXED: use isManager() so legacy aliases work
-    if (isManager(req.user.role)) {
-      const team = await User.find({ ...tenantFilter, reportingManager: actorId(req) }).select('_id').lean();
-      query.employee = { $in: team.map((t) => t._id) };
+    if (!isSystemAdmin(req.user)) {
+      const teamIds = await getDirectReportIds(actorId(req), tenantFilter);
+      query.employee = { $in: teamIds };
     }
 
     if (department) {

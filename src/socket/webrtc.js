@@ -1,11 +1,45 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const Call = require('../models/Call');
 const activeCalls = new Map();
 const peerConnections = new Map(); 
 const userCallStatus = new Map();
 
 // Room management
 const activeRooms = new Map();
+const pendingRoomCleanupTimers = new Map();
+
+function scheduleOrphanedCallCleanup(roomId) {
+  if (pendingRoomCleanupTimers.has(roomId)) {
+    clearTimeout(pendingRoomCleanupTimers.get(roomId));
+  }
+  const timer = setTimeout(async () => {
+    pendingRoomCleanupTimers.delete(roomId);
+    if (activeRooms.has(roomId)) return;
+    try {
+      const activeCall = await Call.findOne({
+        roomId,
+        status: { $in: ['ringing', 'accepted'] },
+      });
+      if (activeCall) {
+        const endedAt = new Date();
+        const nextStatus = activeCall.status === 'ringing' ? 'missed' : 'ended';
+        const duration = nextStatus === 'missed'
+          ? 0
+          : Math.max(0, Math.floor((endedAt.getTime() - new Date(activeCall.createdAt || endedAt).getTime()) / 1000));
+        await Call.findOneAndUpdate(
+          { roomId, status: { $in: ['ringing', 'accepted'] } },
+          { $set: { status: nextStatus, endedAt, duration } },
+          { new: true }
+        );
+        console.log(`🧹 Auto-closed orphaned call for room ${roomId} as ${nextStatus}`);
+      }
+    } catch (err) {
+      console.error(`⚠️ Failed to auto-close orphaned call for room ${roomId}:`, err.message);
+    }
+  }, 15000);
+  pendingRoomCleanupTimers.set(roomId, timer);
+}
 
 let callNamespace = null;
 
@@ -42,7 +76,7 @@ function initCallSocket(io) {
     try {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       const user = await User.findById(decoded.id)
-        .select('firstName lastName role employeeId email profilePicture department status');
+        .select('firstName lastName role employeeId email profilePicture department status organization');
 
       if (!user) {
         console.log('❌ User not found for call socket');
@@ -63,8 +97,9 @@ function initCallSocket(io) {
         role: user.role,
         employeeId: user.employeeId,
         email: user.email,
-        avatar: user.profilePicture?.url || '/default-avatar.png',
-        department: user.department
+        avatar: (typeof user.profilePicture === 'string' ? user.profilePicture : user.profilePicture?.url) || '/default-avatar.png',
+        department: user.department,
+        organization: user.organization ? user.organization.toString() : null
       };
 
       console.log(`✅ Call socket authenticated: ${socket.user.fullName} (${socket.user.id})`);
@@ -120,6 +155,11 @@ function initCallSocket(io) {
 
         console.log(`🏠 ${fullName} creating/joining room: ${roomId}`);
 
+        if (pendingRoomCleanupTimers.has(roomId)) {
+          clearTimeout(pendingRoomCleanupTimers.get(roomId));
+          pendingRoomCleanupTimers.delete(roomId);
+        }
+
         // Check if already in a room
         if (socket.currentRoom && socket.currentRoom !== roomId) {
           // Leave previous room
@@ -152,6 +192,7 @@ function initCallSocket(io) {
             id: roomId,
             creatorId: userId,
             creatorName: fullName,
+            organization: socket.user.organization || null,
             participants: [{
               userId,
               socketId: socket.id,
@@ -241,12 +282,27 @@ function initCallSocket(io) {
 
         console.log(`🚪 ${fullName} joining room: ${roomId}`);
 
+        if (pendingRoomCleanupTimers.has(roomId)) {
+          clearTimeout(pendingRoomCleanupTimers.get(roomId));
+          pendingRoomCleanupTimers.delete(roomId);
+        }
+
         // Check if room exists
         const room = activeRooms.get(roomId);
         if (!room) {
           return socket.emit('room-error', {
             type: 'ROOM_NOT_FOUND',
             message: 'Room does not exist',
+            roomId,
+            timestamp: new Date().toISOString()
+          });
+        }
+
+        // Enforce organization isolation if room has an organization
+        if (room.organization && socket.user.organization && room.organization !== socket.user.organization) {
+          return socket.emit('room-error', {
+            type: 'FORBIDDEN',
+            message: 'Not authorized to join this room',
             roomId,
             timestamp: new Date().toISOString()
           });
@@ -395,6 +451,7 @@ function initCallSocket(io) {
             // Delete empty room
             activeRooms.delete(targetRoomId);
             console.log(`🗑️ Room ${targetRoomId} deleted (empty)`);
+            scheduleOrphanedCallCleanup(targetRoomId);
           } else {
             activeRooms.set(targetRoomId, room);
           }
@@ -675,6 +732,26 @@ function initCallSocket(io) {
           error: error.message,
           timestamp: new Date().toISOString()
         });
+      }
+    });
+
+    /**
+     * Request offer resend from caller in room
+     */
+    socket.on('request-offer', (data) => {
+      try {
+        const { roomId } = data || {};
+        if (!roomId || !socket.rooms.has(roomId)) return;
+
+        socket.to(roomId).emit('request-offer', {
+          roomId,
+          fromUserId: userId,
+          fromSocketId: socket.id,
+          fromUserName: fullName,
+          timestamp: new Date().toISOString(),
+        });
+      } catch (error) {
+        console.error('❌ Error forwarding request-offer:', error);
       }
     });
 
@@ -1429,6 +1506,7 @@ function initCallSocket(io) {
             // Delete empty room
             activeRooms.delete(roomId);
             console.log(`🗑️ Room ${roomId} deleted (empty after disconnect)`);
+            scheduleOrphanedCallCleanup(roomId);
           } else {
             activeRooms.set(roomId, room);
           }

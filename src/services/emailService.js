@@ -46,8 +46,10 @@ const getTransporter = () => {
   return transporter;
 };
 
+const APP_NAME = process.env.APP_NAME || 'SCAIL HRMS';
+
 const getFromAddress = () =>
-  process.env.EMAIL_FROM || `HRMS System <${process.env.EMAIL_USER}>`;
+  process.env.EMAIL_FROM || `${APP_NAME} <${process.env.EMAIL_USER}>`;
 
 // Graceful shutdown
 exports.closeTransporter = () => {
@@ -203,8 +205,10 @@ exports.loadTemplate = async (fileName, data = {}) => {
   try {
     await registerPartials();
 
+    const templateData = baseTemplateData(data);
+
     if (templateCache.has(fileName)) {
-      return templateCache.get(fileName)(data);
+      return templateCache.get(fileName)(templateData);
     }
 
     const filePath = path.join(TEMPLATE_DIR, fileName);
@@ -223,7 +227,7 @@ exports.loadTemplate = async (fileName, data = {}) => {
     const compiled = Handlebars.compile(templateSource);
     templateCache.set(fileName, compiled);
 
-    return compiled(data);
+    return compiled(templateData);
   } catch (error) {
     if (error instanceof EmailError) throw error;
     console.error('❌ Template load error:', { fileName, error: error.message });
@@ -311,6 +315,10 @@ exports.sendBulkEmail = async (emails, subject, html, options = {}) => {
 // PRE-BUILT EMAIL FUNCTIONS
 // =============================================
 const baseTemplateData = (extra = {}) => ({
+  appName: APP_NAME,
+  companyName: process.env.COMPANY_NAME || APP_NAME,
+  appUrl: process.env.APP_URL || '',
+  supportEmail: process.env.SUPPORT_EMAIL || process.env.EMAIL_USER || '',
   year: new Date().getFullYear(),
   ...extra,
 });
@@ -330,7 +338,7 @@ exports.sendWelcomeEmail = async (user, tempPassword) => {
 
   return exports.sendEmail({
     to: user.email,
-    subject: 'Welcome to HRMS 🎉 - Your Account is Ready!',
+    subject: `Welcome to ${APP_NAME} - Your Account is Ready!`,
     html,
   });
 };
@@ -349,7 +357,7 @@ exports.sendPasswordResetEmail = async (user, resetToken) => {
 
   return exports.sendEmail({
     to: user.email,
-    subject: '🔒 HRMS Password Reset Request',
+    subject: `${APP_NAME} Password Reset Request`,
     html,
   });
 };
@@ -445,7 +453,7 @@ exports.sendTestEmail = async (to) => {
 
   return exports.sendEmail({
     to,
-    subject: '🧪 HRMS Email System Test',
+    subject: `${APP_NAME} Email System Test`,
     html,
   });
 };

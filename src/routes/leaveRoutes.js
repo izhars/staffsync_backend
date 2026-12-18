@@ -1,7 +1,7 @@
 // routes/leaveRoutes.js
 const express = require('express');
 const router = express.Router();
-const { protect, managerAndAbove } = require('../middleware/auth');
+const { protect, managerAndAbove, requireManagerPermission } = require('../middleware/auth');
 
 const {
   applyLeave,
@@ -34,10 +34,10 @@ router.put('/:id/cancel', cancelLeave);     // PUT  /api/leaves/:id/cancel
 // Manager / HR / Superadmin Routes
 // -------------------
 router.get('/all', managerAndAbove, getAllLeaves);           // GET  /api/leaves/all
-router.get('/pending/all', managerAndAbove, getPendingLeaves); // GET  /api/leaves/pending/all
+router.get('/pending/all', requireManagerPermission('approve_leave'), getPendingLeaves); // GET  /api/leaves/pending/all
 
-router.put('/:id/approve', managerAndAbove, approveLeave);   // PUT  /api/leaves/:id/approve
-router.put('/:id/reject', managerAndAbove, rejectLeave);     // PUT  /api/leaves/:id/reject
+router.put('/:id/approve', requireManagerPermission('approve_leave'), approveLeave);   // PUT  /api/leaves/:id/approve
+router.put('/:id/reject', requireManagerPermission('approve_leave'), rejectLeave);     // PUT  /api/leaves/:id/reject
 
 // -------------------
 // Single Leave (any logged-in user can view if they own it or are manager/HR)

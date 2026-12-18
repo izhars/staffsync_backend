@@ -8,6 +8,9 @@ const {
   declineCall,
   endCall,
   getCallById,
+  getCallByRoomId,
+  updateCallStatus,
+  notifyCallEvent,
   getOngoingCalls,
   getCallHistory
 } = require('../controllers/callController');
@@ -27,7 +30,10 @@ router.get('/history', getCallHistory);
 // ─────────────────────────────────────────────
 // Parameterized routes — MUST come after static
 // ─────────────────────────────────────────────
+router.get('/room/:roomId', getCallByRoomId);
 router.get('/ongoing/:userId', getOngoingCalls);
+router.put('/:callId/status', updateCallStatus);
+router.post('/:callId/notify', notifyCallEvent);
 router.get('/:callId', getCallById);
 
 module.exports = router;

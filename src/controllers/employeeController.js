@@ -16,6 +16,8 @@ const {
   isHrAdminOrAbove,
   ROLE_CREATION_MATRIX,
 } = require('../constants/roles');
+const { MANAGER_PERMISSIONS } = require('../constants/managerPermissions');
+const { wouldCreateReportingCycle } = require('../utils/reportingHierarchy');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -34,15 +36,38 @@ const parsePagination = (page, limit, defaultLimit = 10) => {
   return { pageNum, limitNum, skip: (pageNum - 1) * limitNum };
 };
 
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const buildSearchFilter = (search) => {
-  if (!search) return null;
-  const rx = { $regex: search, $options: 'i' };
-  return [
-    { firstName: rx },
-    { lastName: rx },
-    { email: rx },
-    { employeeId: rx },
-  ];
+  const trimmed = String(search || '').trim();
+  if (!trimmed) return null;
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length <= 1) {
+    const rx = { $regex: escapeRegex(trimmed), $options: 'i' };
+    return {
+      $or: [
+        { firstName: rx },
+        { lastName: rx },
+        { email: rx },
+        { employeeId: rx },
+        { designation: rx },
+      ],
+    };
+  }
+  return {
+    $and: tokens.map((tok) => {
+      const rx = { $regex: escapeRegex(tok), $options: 'i' };
+      return {
+        $or: [
+          { firstName: rx },
+          { lastName: rx },
+          { email: rx },
+          { employeeId: rx },
+          { designation: rx },
+        ],
+      };
+    }),
+  };
 };
 
 /**
@@ -82,6 +107,8 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
     page,
     limit,
     search,
+    designation,
+    status,
     department,
     isActive,
     sortBy = 'createdAt',
@@ -91,7 +118,7 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
   const { pageNum, limitNum, skip } = parsePagination(page, limit, 10);
 
   const tenantFilter = getTenantFilter(req);
-  const query = {
+  const baseQuery = {
     ...tenantFilter,
     role: {
       $in: [
@@ -112,25 +139,55 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
   ];
 
   if (restrictedRoles.includes(req.user.role)) {
-    query._id = { $ne: req.user._id };
+    baseQuery._id = { $ne: req.user._id };
   }
 
-  const searchFilter = buildSearchFilter(search);
-  if (searchFilter) query.$or = searchFilter;
+  const query = { ...baseQuery };
+  const andConditions = [];
 
-  if (department) {
+  const searchFilter = buildSearchFilter(search);
+  if (searchFilter) andConditions.push(searchFilter);
+
+  if (designation && String(designation).trim()) {
+    andConditions.push({
+      designation: { $regex: escapeRegex(String(designation).trim()), $options: 'i' },
+    });
+  }
+
+  if (department && department !== 'all') {
     assertValidObjectId(department, 'department');
     query.department = department;
   }
 
-  if (isActive !== undefined) {
+  if (status && status !== 'all') {
+    const cleanStatus = String(status).trim().toLowerCase();
+    if (cleanStatus === 'inactive') {
+      andConditions.push({
+        $or: [
+          { isActive: false },
+          { status: { $regex: '^inactive$', $options: 'i' } },
+        ],
+      });
+    } else if (cleanStatus === 'active') {
+      andConditions.push({
+        isActive: true,
+        status: { $regex: '^active$', $options: 'i' },
+      });
+    } else {
+      query.status = { $regex: `^${escapeRegex(cleanStatus)}$`, $options: 'i' };
+    }
+  } else if (isActive !== undefined) {
     query.isActive = isActive === 'true';
+  }
+
+  if (andConditions.length > 0) {
+    query.$and = andConditions;
   }
 
   const sort = {};
   sort[sortBy] = order === 'asc' ? 1 : -1;
 
-  const [employees, count] = await Promise.all([
+  const [employees, count, totalAll, activeCount, pendingCount, inactiveCount, verifiedCount] = await Promise.all([
     User.find(query)
       .populate('department', 'name code')
       .populate(
@@ -144,6 +201,11 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
       .lean(),
 
     User.countDocuments(query),
+    User.countDocuments(baseQuery),
+    User.countDocuments({ ...baseQuery, isActive: true, status: { $regex: '^active$', $options: 'i' } }),
+    User.countDocuments({ ...baseQuery, status: { $regex: '^pending$', $options: 'i' } }),
+    User.countDocuments({ ...baseQuery, isActive: false }),
+    User.countDocuments({ ...baseQuery, isVerified: true }),
   ]);
 
   res.status(200).json({
@@ -152,6 +214,13 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
     totalPages: Math.ceil(count / limitNum),
     currentPage: pageNum,
     totalEmployees: count,
+    stats: {
+      total: totalAll,
+      active: activeCount,
+      pending: pendingCount,
+      inactive: inactiveCount,
+      verified: verifiedCount,
+    },
     employees,
   });
 });
@@ -478,6 +547,72 @@ exports.createEmployee = asyncHandler(async (req, res) => {
 // ---------------------------------------------------------------------------
 // PUT /api/employees/:id
 // ---------------------------------------------------------------------------
+const FIELD_LABELS = {
+  firstName: 'First Name',
+  lastName: 'Last Name',
+  email: 'Email',
+  phone: 'Phone',
+  designation: 'Designation',
+  department: 'Department',
+  role: 'Role',
+  employmentType: 'Employment Type',
+  dateOfJoining: 'Date of Joining',
+  weekendType: 'Weekend Type',
+  workMode: 'Work Mode',
+  workLocation: 'Work Location',
+  client: 'Client',
+  noticePeriodDays: 'Notice Period (Days)',
+  probationPeriodMonths: 'Probation Period (Months)',
+  gender: 'Gender',
+  dateOfBirth: 'Date of Birth',
+  maritalStatus: 'Marital Status',
+  bloodGroup: 'Blood Group',
+  panNumber: 'PAN Number',
+  aadhaarNumber: 'Aadhaar Number',
+  pfNumber: 'PF Number',
+  uanNumber: 'UAN Number',
+  esicNumber: 'ESIC Number',
+  isActive: 'Active Status',
+  reportingManager: 'Reporting Manager',
+  shift: 'Shift',
+  highestQualification: 'Highest Qualification',
+  totalExperienceYears: 'Total Experience (Years)',
+  workExperience: 'Work Experience',
+  'salary.basic': 'Basic Salary',
+  'salary.hra': 'HRA',
+  'salary.medicalConveyance': 'Medical Conveyance',
+  'salary.conveyanceAllowance': 'Conveyance Allowance',
+  'salary.specialAllowance': 'Special Allowance',
+  'salary.employerEPF': 'Employer EPF',
+  'salary.employeeEPF': 'Employee EPF',
+  'salary.gratuity': 'Gratuity',
+  'salary.benevolentFund': 'Benevolent Fund',
+  'salary.grossSalary': 'Gross Salary',
+  'salary.costToCompany': 'Cost to Company (CTC)',
+  'salary.netSalary': 'Net Salary',
+  'bankDetails.bankName': 'Bank Name',
+  'bankDetails.accountHolderName': 'Account Holder Name',
+  'bankDetails.accountNumber': 'Account Number',
+  'bankDetails.ifscCode': 'IFSC Code',
+  'bankDetails.branchName': 'Branch Name',
+  'address.street': 'Street Address',
+  'address.city': 'City',
+  'address.state': 'State',
+  'address.postalCode': 'Postal Code',
+  'address.country': 'Country',
+  'emergencyContact.name': 'Emergency Contact Name',
+  'emergencyContact.relationship': 'Emergency Contact Relationship',
+  'emergencyContact.phone': 'Emergency Contact Phone',
+};
+
+const normalizeAuditVal = (val) => {
+  if (val === undefined || val === null || val === '') return null;
+  if (val instanceof Date) return val.toISOString().split('T')[0];
+  if (typeof val === 'object' && val._id) return String(val._id);
+  if (typeof val === 'object' && typeof val.toHexString === 'function') return val.toHexString();
+  return val;
+};
+
 exports.updateEmployee = asyncHandler(async (req, res) => {
   const { id } = req.params;
   assertValidObjectId(id, 'employee id');
@@ -494,10 +629,11 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
     });
   }
 
-  // Never allow password / role escalation via this route
+  // Never allow password / organization / audit history tampering via this route
   const updateData = { ...req.body };
   delete updateData.password;
   delete updateData.organization;
+  delete updateData.profileAuditHistory;
 
   const targetEmployeeId = updateData.employeeId || employee.employeeId;
   const resolvedType = resolveEmployeeType(targetEmployeeId);
@@ -525,18 +661,224 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
     }
   }
 
-  const oldDepartment = employee.department
-    ? String(employee.department)
-    : null;
-  const newDepartment = updateData.department
-    ? String(updateData.department)
-    : null;
+  const oldDepartment = employee.department ? String(employee.department) : null;
+  const newDepartment = updateData.department ? String(updateData.department) : null;
 
-  const updatedEmployee = await User.findOneAndUpdate({ _id: id, ...tenantFilter }, updateData, {
-    new: true,
-    runValidators: true,
-  })
-    .populate('department reportingManager')
+  // Snapshot before-values for audit diff
+  const beforeSnapshot = employee.toObject();
+  const changedFields = [];
+
+  const recordChange = (field, beforeVal, afterVal) => {
+    const b = normalizeAuditVal(beforeVal);
+    const a = normalizeAuditVal(afterVal);
+    if (JSON.stringify(b) !== JSON.stringify(a)) {
+      changedFields.push({
+        field,
+        label: FIELD_LABELS[field] || field,
+        before: b,
+        after: a,
+      });
+    }
+  };
+
+  // Merge nested objects cleanly
+  const nestedKeys = ['bankDetails', 'address', 'emergencyContact', 'spouseDetails'];
+  for (const key of nestedKeys) {
+    if (updateData[key] && typeof updateData[key] === 'object') {
+      const prevObj = (beforeSnapshot[key] && typeof beforeSnapshot[key] === 'object') ? beforeSnapshot[key] : {};
+      const nextObj = { ...prevObj, ...updateData[key] };
+      for (const subKey of Object.keys(updateData[key])) {
+        recordChange(`${key}.${subKey}`, prevObj[subKey], nextObj[subKey]);
+      }
+      employee[key] = nextObj;
+      employee.markModified(key);
+      delete updateData[key];
+    }
+  }
+
+  // Merge & recalculate Annexure-1 salary if provided
+  if (updateData.salary && typeof updateData.salary === 'object') {
+    const prevSal = (beforeSnapshot.salary && typeof beforeSnapshot.salary === 'object') ? beforeSnapshot.salary : {};
+    const incomingSal = updateData.salary;
+    const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+    const basic = incomingSal.basic !== undefined ? Number(incomingSal.basic) || 0 : (Number(prevSal.basic) || 0);
+    const hra = incomingSal.hra !== undefined ? Number(incomingSal.hra) || 0 : (Number(prevSal.hra) || 0);
+    const medicalConveyance = incomingSal.medicalConveyance !== undefined ? Number(incomingSal.medicalConveyance) || 0 : (Number(prevSal.medicalConveyance) || 0);
+    const conveyanceAllowance = incomingSal.conveyanceAllowance !== undefined ? Number(incomingSal.conveyanceAllowance) || 0 : (Number(prevSal.conveyanceAllowance) || 0);
+    const specialAllowance = incomingSal.specialAllowance !== undefined ? Number(incomingSal.specialAllowance) || 0 : (Number(prevSal.specialAllowance) || 0);
+    const gratuity = incomingSal.gratuity !== undefined ? Number(incomingSal.gratuity) || 0 : (Number(prevSal.gratuity) || 0);
+
+    const gross = basic + hra + medicalConveyance + conveyanceAllowance + specialAllowance;
+    const defaultEpf = round2(Math.min(basic, 15000) * 0.12);
+    const defaultBenevolent = round2(gross * 0.01);
+
+    const earningsChanged =
+      basic !== (Number(prevSal.basic) || 0) ||
+      hra !== (Number(prevSal.hra) || 0) ||
+      medicalConveyance !== (Number(prevSal.medicalConveyance) || 0) ||
+      conveyanceAllowance !== (Number(prevSal.conveyanceAllowance) || 0) ||
+      specialAllowance !== (Number(prevSal.specialAllowance) || 0);
+
+    const employerEPF =
+      incomingSal.employerEPF !== undefined && incomingSal.employerEPF !== null
+        ? Number(incomingSal.employerEPF) || 0
+        : (earningsChanged ? defaultEpf : (Number(prevSal.employerEPF) || defaultEpf));
+    const employeeEPF =
+      incomingSal.employeeEPF !== undefined && incomingSal.employeeEPF !== null
+        ? Number(incomingSal.employeeEPF) || 0
+        : (earningsChanged ? defaultEpf : (Number(prevSal.employeeEPF) || defaultEpf));
+    const benevolentFund =
+      incomingSal.benevolentFund !== undefined && incomingSal.benevolentFund !== null
+        ? Number(incomingSal.benevolentFund) || 0
+        : (earningsChanged ? defaultBenevolent : (Number(prevSal.benevolentFund) || defaultBenevolent));
+
+    employee.salary = {
+      ...prevSal,
+      basic,
+      hra,
+      medicalConveyance,
+      conveyanceAllowance,
+      specialAllowance,
+      employerEPF,
+      employeeEPF,
+      gratuity,
+      benevolentFund,
+      currency: incomingSal.currency || prevSal.currency || 'INR',
+      payFrequency: incomingSal.payFrequency || prevSal.payFrequency || 'monthly',
+    };
+
+    if (typeof employee.calculateNetSalary === 'function') {
+      employee.calculateNetSalary();
+    }
+    employee.markModified('salary');
+
+    const salKeys = [
+      'basic', 'hra', 'medicalConveyance', 'conveyanceAllowance', 'specialAllowance',
+      'employerEPF', 'employeeEPF', 'gratuity', 'benevolentFund',
+      'grossSalary', 'costToCompany', 'netSalary',
+    ];
+    for (const sk of salKeys) {
+      recordChange(`salary.${sk}`, prevSal[sk], employee.salary[sk]);
+    }
+    delete updateData.salary;
+  }
+
+  // Sanitize workExperience array if provided
+  if (Array.isArray(updateData.workExperience)) {
+    const cleanExp = updateData.workExperience
+      .filter((item) => item && (String(item.companyName || '').trim() || String(item.designation || '').trim()))
+      .map((item) => ({
+        companyName: String(item.companyName || '').trim(),
+        designation: String(item.designation || '').trim(),
+        fromDate: item.fromDate ? new Date(item.fromDate) : null,
+        toDate: item.toDate ? new Date(item.toDate) : null,
+        location: String(item.location || '').trim(),
+        description: String(item.description || '').trim(),
+      }));
+    const prevExp = Array.isArray(beforeSnapshot.workExperience)
+      ? beforeSnapshot.workExperience.map((item) => ({
+          companyName: String(item.companyName || '').trim(),
+          designation: String(item.designation || '').trim(),
+          fromDate: item.fromDate ? new Date(item.fromDate) : null,
+          toDate: item.toDate ? new Date(item.toDate) : null,
+          location: String(item.location || '').trim(),
+          description: String(item.description || '').trim(),
+        }))
+      : [];
+    recordChange('workExperience', prevExp, cleanExp);
+    employee.workExperience = cleanExp;
+    employee.markModified('workExperience');
+    delete updateData.workExperience;
+  }
+
+  // Sanitize reportingManager if provided
+  if (Object.prototype.hasOwnProperty.call(updateData, 'reportingManager')) {
+    const rawMgr = updateData.reportingManager;
+    if (
+      rawMgr === null ||
+      rawMgr === undefined ||
+      rawMgr === '' ||
+      rawMgr === 'NA'
+    ) {
+      recordChange('reportingManager', beforeSnapshot.reportingManager, null);
+      employee.reportingManager = null;
+    } else {
+      const trimmedMgr = String(rawMgr).trim();
+      const mgrQuery = mongoose.Types.ObjectId.isValid(trimmedMgr)
+        ? { _id: trimmedMgr }
+        : { employeeId: trimmedMgr.toUpperCase() };
+      const mgr = await User.findOne({
+        ...mgrQuery,
+        ...tenantFilter,
+        isActive: true,
+        role: { $ne: ACCESS_ROLES.PLATFORM_SUPERADMIN },
+      });
+      if (!mgr) {
+        throw new AppError('Reporting manager not found or inactive', 404, {
+          code: 'MANAGER_NOT_FOUND',
+        });
+      }
+      if (String(mgr._id) === String(employee._id)) {
+        throw new AppError('An employee cannot be their own reporting manager', 400, {
+          code: 'SELF_ASSIGNMENT',
+        });
+      }
+      if (await wouldCreateReportingCycle(employee._id, mgr._id, tenantFilter)) {
+        throw new AppError('Circular reporting hierarchy detected', 400, {
+          code: 'CIRCULAR_HIERARCHY',
+        });
+      }
+      recordChange('reportingManager', beforeSnapshot.reportingManager, mgr._id);
+      employee.reportingManager = mgr._id;
+    }
+    delete updateData.reportingManager;
+  }
+
+  // Apply remaining scalar fields
+  for (const [key, val] of Object.entries(updateData)) {
+    if (val === undefined) continue;
+    recordChange(key, beforeSnapshot[key], val);
+    employee[key] = val;
+  }
+
+  // Record audit entry if any field changed
+  if (changedFields.length > 0) {
+    const actorName = `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || req.user?.email || 'Admin';
+    const auditEntry = {
+      updatedBy: req.user?._id,
+      updatedByName: actorName,
+      updatedByRole: req.user?.role || 'admin',
+      updatedAt: new Date(),
+      source: 'admin_panel',
+      changedFields,
+    };
+
+    const existingHistory = Array.isArray(employee.profileAuditHistory) ? employee.profileAuditHistory : [];
+    employee.profileAuditHistory = [auditEntry, ...existingHistory].slice(0, 100);
+    employee.markModified('profileAuditHistory');
+
+    try {
+      const PlatformAuditLog = require('../models/PlatformAuditLog');
+      await PlatformAuditLog.create({
+        actor: req.user._id,
+        action: 'UPDATE_EMPLOYEE',
+        targetOrganization: employee.organization || null,
+        targetEntityId: employee._id,
+        targetEntityModel: 'User',
+        summary: `Updated ${changedFields.length} field(s) for ${employee.firstName} ${employee.lastName} (${employee.employeeId})`,
+        details: { changedFields, source: 'admin_panel' },
+        ip: req.ip || null,
+      });
+    } catch (auditErr) {
+      console.error('⚠️ Employee audit log write failed (non-blocking):', auditErr.message);
+    }
+  }
+
+  await employee.save();
+
+  const updatedEmployee = await User.findById(employee._id)
+    .populate('department reportingManager shift')
     .select('-password');
 
   // Sync department employeeCount
@@ -555,6 +897,7 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
     success: true,
     message: 'Employee updated successfully',
     employee: updatedEmployee,
+    changedFields,
   });
 });
 
@@ -925,27 +1268,37 @@ exports.confirmProbation = asyncHandler(async (req, res) => {
           h.reason.toLowerCase().includes('probation confirmation')
       ));
 
+  const wasAlreadyConfirmed = employee.probationStatus === 'Confirmed' && employee.isProbationCompleted;
+  employee.isProbationCompleted = true;
+  employee.probationStatus = 'Confirmed';
+  if (!employee.originalProbationEndDate && previousEndDate) {
+    employee.originalProbationEndDate = previousEndDate;
+  }
+
   let leavesCreditedNow = 0;
   if (!alreadyCredited) {
-    employee.creditLeave(
-      'casual',
-      2,
-      remarks ? `Probation confirmation credit: ${remarks}` : 'Probation confirmation credit (2 paid leaves)',
-      req.user.id
-    );
+    if (!employee.leaveBalance || typeof employee.leaveBalance !== 'object') {
+      employee.leaveBalance = { casual: 0, combo: 0 };
+    }
+    employee.leaveBalance.casual = (Number(employee.leaveBalance.casual) || 0) + 2;
+    if (!Array.isArray(employee.leaveHistory)) employee.leaveHistory = [];
+    employee.leaveHistory.push({
+      action: 'credit',
+      leaveType: 'casual',
+      amount: 2,
+      balanceAfter: { ...(employee.leaveBalance.toObject?.() ?? employee.leaveBalance) },
+      reason: remarks ? `Probation confirmation credit: ${remarks}` : 'Probation confirmation credit (2 paid leaves)',
+      performedBy: req.user.id,
+      performedAt: now,
+    });
+    employee.markModified('leaveBalance');
+    employee.markModified('leaveHistory');
     employee.probationLeaveCredited = true;
     employee.leaveCreditType = 'probation-completion';
     employee.leaveCreditedAt = now;
     leavesCreditedNow = 2;
   } else if (!employee.probationLeaveCredited) {
     employee.probationLeaveCredited = true;
-  }
-
-  const wasAlreadyConfirmed = employee.probationStatus === 'Confirmed' && employee.isProbationCompleted;
-  employee.isProbationCompleted = true;
-  employee.probationStatus = 'Confirmed';
-  if (!employee.originalProbationEndDate && previousEndDate) {
-    employee.originalProbationEndDate = previousEndDate;
   }
 
   if (!wasAlreadyConfirmed) {
@@ -1118,6 +1471,56 @@ exports.markProbationPendingReview = asyncHandler(async (req, res) => {
       employeeId: employee.employeeId,
       probationStatus: employee.probationStatus,
       isProbationCompleted: employee.isProbationCompleted,
+    },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /api/employees/:id/manager-access — Enable/disable Manager Access
+// ---------------------------------------------------------------------------
+exports.updateManagerAccess = asyncHandler(async (req, res) => {
+  if (!isHrAdminOrAbove(req.user?.role)) {
+    throw new AppError('Only HR Admin or Super Admin can manage Manager Access', 403, {
+      code: 'NOT_AUTHORIZED',
+    });
+  }
+
+  const tenantFilter = getTenantFilter(req);
+  const employee = await User.findOne({ _id: req.params.id, ...tenantFilter });
+  if (!employee) {
+    throw new AppError('Employee not found', 404, { code: 'EMPLOYEE_NOT_FOUND' });
+  }
+
+  const { enabled, permissions } = req.body;
+  const isEnabled = Boolean(enabled);
+  const rawPerms = Array.isArray(permissions) ? permissions : [];
+  const validPerms = [...new Set(rawPerms.filter((p) => MANAGER_PERMISSIONS.includes(p)))];
+
+  employee.managerAccess = {
+    enabled: isEnabled,
+    permissions: isEnabled ? validPerms : [],
+    grantedBy: req.user._id,
+    grantedAt: new Date(),
+  };
+
+  // Preserve base employee role for non-admin users
+  const normRole = normalizeRoleName(employee.role);
+  if ([ACCESS_ROLES.MANAGER, ACCESS_ROLES.TEAM_LEAD].includes(normRole)) {
+    employee.role = ACCESS_ROLES.EMPLOYEE;
+  }
+
+  await employee.save({ validateBeforeSave: false });
+
+  res.status(200).json({
+    success: true,
+    message: isEnabled
+      ? `Manager Access enabled for ${employee.firstName} ${employee.lastName}`
+      : `Manager Access disabled for ${employee.firstName} ${employee.lastName}`,
+    data: {
+      _id: employee._id,
+      employeeId: employee.employeeId,
+      role: employee.role,
+      managerAccess: employee.managerAccess,
     },
   });
 });

@@ -387,7 +387,7 @@ exports.clearAllNotifications = async (req, res) => {
    ────────────────────────────────────────────── */
 exports.sendCallNotification = async (req, res) => {
   try {
-    const AgoraCall = require('../models/AgoraCall');
+    const Call = require('../models/Call');
     const { callId } = req.params;
     const { title, message, type = 'info', targetUserIds } = req.body;
 
@@ -398,17 +398,17 @@ exports.sendCallNotification = async (req, res) => {
       });
     }
 
-    const call = await AgoraCall.findOne({ callId, deleted: false });
+    const call = await Call.findOne({ callId });
     if (!call) {
       return res.status(404).json({ success: false, message: 'Call not found' });
     }
 
-    const isParticipant = call.participants.some(
-      (p) => p.user.toString() === req.user._id.toString(),
-    );
-    const isInitiator = call.initiator.toString() === req.user._id.toString();
+    const callerId = call.callerId?.toString();
+    const calleeId = call.calleeId?.toString();
+    const currentUserId = req.user._id.toString();
+    const isParticipant = callerId === currentUserId || calleeId === currentUserId;
 
-    if (!isParticipant && !isInitiator) {
+    if (!isParticipant) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to send notifications for this call',
@@ -419,9 +419,8 @@ exports.sendCallNotification = async (req, res) => {
     if (Array.isArray(targetUserIds) && targetUserIds.length > 0) {
       recipients = targetUserIds;
     } else {
-      recipients = call.participants
-        .filter((p) => p.user.toString() !== req.user._id.toString())
-        .map((p) => p.user);
+      const otherId = callerId === currentUserId ? calleeId : callerId;
+      if (otherId) recipients = [otherId];
     }
 
     if (recipients.length === 0) {

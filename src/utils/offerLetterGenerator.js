@@ -29,7 +29,7 @@ function generateOfferLetterHtml({
   remarks = '',
   referenceNumber = '',
 }) {
-  const orgName = organization?.name || 'StaffSync Organization';
+  const orgName = organization?.name || 'SCAIL HRMS';
   const fullName = `${candidate.firstName || ''} ${candidate.lastName || ''}`.trim() || 'Candidate';
   const designation = candidate.designation || 'Employee';
   const deptName = candidate.department?.name || 'Operations';

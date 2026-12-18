@@ -5,6 +5,7 @@ const router = express.Router();
 const {
   protect,
   managerAndAbove,
+  requireManagerPermission,
   hrAdminAndAbove,
 } = require('../middleware/auth');
 
@@ -33,6 +34,7 @@ const {
   getMyRegularizations,
   getAllRegularizations,
   reviewRegularization,
+  adminRegularizeAttendance,
 } = require('../controllers/attendanceController');
 
 // Protect all routes
@@ -56,11 +58,12 @@ router.get('/regularization/my', getMyRegularizations);
 // ─────────────────────────────────────────────
 router.get('/employee/:employeeId', managerAndAbove, getEmployeeAttendance);
 router.get('/summary', managerAndAbove, getAttendanceSummary);
-router.get('/today-all', managerAndAbove, getTodayAllEmployeesAttendance);
+router.get('/today-all', requireManagerPermission('view_team_attendance'), getTodayAllEmployeesAttendance);
 router.get('/attendance-all', managerAndAbove, getAllEmployeesAttendance);
-router.get('/regularization/all', managerAndAbove, getAllRegularizations);
-router.put('/regularization/:id/status', managerAndAbove, reviewRegularization);
-router.get('/report', managerAndAbove, getAttendanceReport);
+router.get('/regularization/all', requireManagerPermission('approve_regularization'), getAllRegularizations);
+router.put('/regularization/:id/status', requireManagerPermission('approve_regularization'), reviewRegularization);
+router.post('/regularization/admin', hrAdminAndAbove, adminRegularizeAttendance);
+router.get('/report', requireManagerPermission('view_team_reports'), getAttendanceReport);
 router.get(
   '/employee-attendance/:employeeId',
   managerAndAbove,

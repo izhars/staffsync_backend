@@ -3,6 +3,7 @@ const { sendNotification, sendCallNotification } = require('../firebase/notifica
 const Call = require('../models/Call');
 const User = require('../models/User');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { getCallNamespace } = require('../socket');
 
 /**
  * Start a new call
@@ -27,7 +28,17 @@ async function startCall(req, res) {
     const tenantFilter = getTenantFilter(req);
     const orgId = getTenantId(req);
 
-    const callee = await User.findOne({ _id: calleeId, ...tenantFilter }).select('firstName lastName');
+    const [callee, existingCall, caller] = await Promise.all([
+      User.findOne({ _id: calleeId, ...tenantFilter }).select('firstName lastName'),
+      Call.findOne({
+        $or: [
+          { callerId, calleeId, status: { $in: ['ringing', 'accepted'] } },
+          { callerId: calleeId, calleeId: callerId, status: { $in: ['ringing', 'accepted'] } }
+        ]
+      }),
+      User.findById(callerId).select('firstName lastName'),
+    ]);
+
     if (!callee) {
       return res.status(404).json({ error: 'Recipient user not found in your organization' });
     }
@@ -35,15 +46,21 @@ async function startCall(req, res) {
     const callId = uuidv4();
     const roomId = uuidv4();
 
-    const existingCall = await Call.findOne({
-      $or: [
-        { callerId, calleeId, status: { $in: ['ringing', 'accepted'] } },
-        { callerId: calleeId, calleeId: callerId, status: { $in: ['ringing', 'accepted'] } }
-      ]
-    });
-
     if (existingCall) {
-      return res.status(400).json({ error: 'Call already in progress' });
+      const ageMs = Date.now() - new Date(existingCall.updatedAt || existingCall.createdAt || 0).getTime();
+      const sameCallerRecalling = existingCall.callerId?.toString() === callerId;
+      const isStale = ageMs > 15 * 1000;
+
+      if (sameCallerRecalling || isStale) {
+        existingCall.status = existingCall.status === 'ringing' ? 'missed' : 'ended';
+        existingCall.endedAt = new Date();
+        existingCall.duration = existingCall.status === 'missed'
+          ? 0
+          : Math.max(0, Math.floor((existingCall.endedAt.getTime() - new Date(existingCall.createdAt || existingCall.endedAt).getTime()) / 1000));
+        await existingCall.save();
+      } else {
+        return res.status(400).json({ error: 'Call already in progress' });
+      }
     }
 
     const call = await Call.create({
@@ -56,24 +73,34 @@ async function startCall(req, res) {
       organization: orgId,
     });
 
-    const caller = await User.findById(callerId).select('firstName lastName');
-    const callerName = caller?.fullName || 'Unknown';
+    const callerName = `${caller?.firstName || ''} ${caller?.lastName || ''}`.trim() || 'Unknown';
 
-    const payload = {
-      title: `Incoming ${type === 'audio' ? 'Audio' : 'Video'} Call`,
-      body: `${callerName} is calling you`,
-      data: {
-        type: 'incoming_call',
-        callId,
-        roomId,
-        callerId,
-        callerName: callerName,
-        callType: type,
-        timestamp: Date.now().toString()
+    // Instant ring for online/foreground callee via Socket.IO /call namespace
+    try {
+      const callNs = getCallNamespace();
+      if (callNs) {
+        callNs.to(`user:${calleeId}`).emit('call-incoming', {
+          callId,
+          roomId,
+          callerId,
+          callerName,
+          callType: type,
+          type,
+          timestamp: new Date().toISOString(),
+        });
       }
-    };
+    } catch (sockErr) {
+      console.warn('⚠️ Socket call-incoming emit failed:', sockErr.message);
+    }
 
-    sendNotification(calleeId, payload)
+    sendCallNotification({
+      callerId,
+      receiverId: calleeId,
+      callId,
+      roomId,
+      callType: type,
+      notificationType: 'incoming_call',
+    })
       .then(r => console.log('🔔 Notification sent:', r))
       .catch(err => console.error('⚠️ Notification failed:', err));
 
@@ -118,7 +145,7 @@ async function acceptCall(req, res) {
     }
 
     const callee = await User.findById(userId).select('firstName lastName');
-    const calleeName = callee?.fullName || 'Unknown';
+    const calleeName = `${callee?.firstName || ''} ${callee?.lastName || ''}`.trim() || 'Unknown';
 
     call.status = 'accepted';
     await call.save();
@@ -251,22 +278,35 @@ async function endCall(req, res) {
     const { callId } = req.body;
     if (!callId) return res.status(400).json({ success: false, error: 'callId is required' });
 
-    // Atomic: only ONE request can flip an active call to 'ended'
-    const call = await Call.findOneAndUpdate(
-      {
-        callId,
-        status: { $in: ['ringing', 'accepted'] },
-        $or: [{ callerId: userId }, { calleeId: userId }],
-      },
-      [{
-        $set: {
-          status: 'ended',
-          endedAt: '$$NOW',
-          duration: { $floor: { $divide: [{ $subtract: ['$$NOW', '$createdAt'] }, 1000] } },
+    // Pre-read active call so we can compute duration in JS (compatible with both MongoDB and Supabase adapter)
+    const activeCall = await Call.findOne({
+      callId,
+      status: { $in: ['ringing', 'accepted'] },
+      $or: [{ callerId: userId }, { calleeId: userId }],
+    });
+
+    let call = null;
+    if (activeCall) {
+      const endedAt = new Date();
+      const createdAt = activeCall.createdAt ? new Date(activeCall.createdAt) : endedAt;
+      const duration = Math.max(0, Math.floor((endedAt.getTime() - createdAt.getTime()) / 1000));
+
+      call = await Call.findOneAndUpdate(
+        {
+          callId,
+          status: { $in: ['ringing', 'accepted'] },
+          $or: [{ callerId: userId }, { calleeId: userId }],
         },
-      }],
-      { new: true }
-    );
+        {
+          $set: {
+            status: 'ended',
+            endedAt,
+            duration,
+          },
+        },
+        { new: true }
+      );
+    }
 
     if (!call) {
       // Not active anymore (or not found / not participant) -> no notification
@@ -368,9 +408,14 @@ async function getCallById(req, res) {
 async function getOngoingCalls(req, res) {
   try {
     const { userId } = req.params;
+    if (userId !== req.user.id) {
+      return res.status(403).json({ success: false, error: 'Not authorized' });
+    }
+
     const ongoingCalls = await Call.find({
       $or: [{ callerId: userId }, { calleeId: userId }],
-      status: { $in: ['ringing', 'accepted'] }
+      status: { $in: ['ringing', 'accepted'] },
+      ...getTenantFilter(req),
     })
       .populate('callerId', 'firstName lastName profilePicture')
       .populate('calleeId', 'firstName lastName profilePicture')
@@ -477,12 +522,126 @@ async function getCallHistory(req, res) {
   }
 }
 
+async function getCallByRoomId(req, res) {
+  try {
+    const { roomId } = req.params;
+    const userId = req.user.id;
+
+    const call = await Call.findOne({ roomId, ...getTenantFilter(req) })
+      .populate('callerId', 'firstName lastName profilePicture')
+      .populate('calleeId', 'firstName lastName profilePicture');
+
+    if (!call) return res.status(404).json({ success: false, error: 'Call not found' });
+
+    const isParticipant = [call.callerId?._id?.toString(), call.calleeId?._id?.toString()].includes(userId);
+    if (!isParticipant) return res.status(403).json({ success: false, error: 'Not authorized' });
+
+    const callerName = call.callerId ? `${call.callerId.firstName} ${call.callerId.lastName}`.trim() : 'Unknown';
+    const calleeName = call.calleeId ? `${call.calleeId.firstName} ${call.calleeId.lastName}`.trim() : 'Unknown';
+    const endedAt = call.endedAt || (call.status === 'ended' ? call.updatedAt : null);
+    const duration = endedAt ? Math.floor((new Date(endedAt) - new Date(call.createdAt)) / 1000) : null;
+
+    res.json({
+      success: true,
+      call: {
+        _id: call._id,
+        callId: call.callId,
+        roomId: call.roomId,
+        callerId: call.callerId?._id,
+        callerName,
+        callerImage: call.callerId?.profilePicture || '',
+        receiverId: call.calleeId?._id,
+        receiverName: calleeName,
+        receiverImage: call.calleeId?.profilePicture || '',
+        status: call.status,
+        startedAt: call.createdAt,
+        endedAt,
+        type: call.type || 'video',
+        duration,
+      },
+    });
+  } catch (err) {
+    console.error('🔥 getCallByRoomId error:', err);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+}
+
+async function updateCallStatus(req, res) {
+  try {
+    const { callId } = req.params;
+    const { status } = req.body;
+    const userId = req.user.id;
+    const allowed = ['ringing', 'accepted', 'declined', 'ended', 'missed'];
+
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ success: false, error: 'Invalid call status' });
+    }
+
+    const call = await Call.findOne({ callId, ...getTenantFilter(req) });
+    if (!call) return res.status(404).json({ success: false, error: 'Call not found' });
+
+    const isParticipant = [call.callerId?.toString(), call.calleeId?.toString()].includes(userId);
+    if (!isParticipant) return res.status(403).json({ success: false, error: 'Not authorized' });
+
+    call.status = status;
+    if (['ended', 'declined', 'missed'].includes(status) && !call.endedAt) {
+      call.endedAt = new Date();
+      if (status === 'missed' || status === 'declined') {
+        call.duration = 0;
+      } else if (call.createdAt) {
+        call.duration = Math.max(0, Math.floor((call.endedAt - new Date(call.createdAt)) / 1000));
+      }
+    }
+    await call.save();
+
+    res.json({ success: true, call });
+  } catch (err) {
+    console.error('🔥 updateCallStatus error:', err);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+}
+
+async function notifyCallEvent(req, res) {
+  try {
+    const { callId } = req.params;
+    const { userId: targetUserId, type = 'missed_call' } = req.body;
+    const actorId = req.user.id;
+
+    const call = await Call.findOne({ callId, ...getTenantFilter(req) });
+    if (!call) return res.status(404).json({ success: false, error: 'Call not found' });
+
+    const isParticipant = [call.callerId?.toString(), call.calleeId?.toString()].includes(actorId);
+    if (!isParticipant) return res.status(403).json({ success: false, error: 'Not authorized' });
+
+    const recipientId = targetUserId || (call.callerId.toString() === actorId ? call.calleeId.toString() : call.callerId.toString());
+    const notificationType = type === 'missed_call' ? 'call_missed' : type;
+
+    await sendCallNotification({
+      callerId: actorId,
+      receiverId: recipientId,
+      callId: call.callId,
+      roomId: call.roomId,
+      callType: call.type || 'audio',
+      notificationType,
+      actionBy: actorId,
+    });
+
+    res.json({ success: true, message: 'Call notification sent' });
+  } catch (err) {
+    console.error('🔥 notifyCallEvent error:', err);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+}
+
 module.exports = {
   startCall,
   acceptCall,
   declineCall,
   endCall,
   getCallById,
+  getCallByRoomId,
+  updateCallStatus,
+  notifyCallEvent,
   getOngoingCalls,
   getCallHistory
 };

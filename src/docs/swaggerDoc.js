@@ -3,13 +3,13 @@
 const swaggerDocument = {
   openapi: '3.0.0',
   info: {
-    title: 'StaffSync HRMS Enterprise API',
+    title: 'SCAIL HRMS Enterprise API',
     version: '1.0.0',
     description:
       'Production-ready Multi-Tenant HRMS & Payroll API with Role-Based Access Control (RBAC), Dual-Token Authentication, Distributed Caching, and Atomic Transactions.',
     contact: {
-      name: 'StaffSync Engineering Team',
-      email: 'support@staffsync.internal',
+      name: 'SCAIL HRMS Engineering Team',
+      email: 'support@SCAIL HRMS.internal',
     },
   },
   servers: [
@@ -18,7 +18,7 @@ const swaggerDocument = {
       description: 'Local Development Server',
     },
     {
-      url: 'https://api.staffsync.com/api',
+      url: 'https://api.SCAIL HRMS.com/api',
       description: 'Production Cluster',
     },
   ],

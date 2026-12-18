@@ -33,71 +33,66 @@ async function getTodaysCelebrations() {
   const day = today.date();
   const year = today.year();
 
-  const result = await User.aggregate([
-    {
-      $match: {
-        isActive: true,
-        role: 'employee',
-        $or: [
-          { dateOfBirth: { $exists: true, $ne: null } },
-          { dateOfJoining: { $exists: true, $ne: null } },
-          { marriageAnniversary: { $exists: true, $ne: null } },
-        ],
-      },
-    },
-    {
-      $addFields: {
-        birthMonth: { $month: '$dateOfBirth' },
-        birthDay: { $dayOfMonth: '$dateOfBirth' },
-        joinMonth: { $month: '$dateOfJoining' },
-        joinDay: { $dayOfMonth: '$dateOfJoining' },
-        marriageMonth: { $month: '$marriageAnniversary' },
-        marriageDay: { $dayOfMonth: '$marriageAnniversary' },
-      },
-    },
-    {
-      $project: {
-        _id: 1, employeeId: 1, firstName: 1, lastName: 1, fullName: 1, email: 1,
-        designation: 1, dateOfBirth: 1, dateOfJoining: 1, marriageAnniversary: 1,
-        maritalStatus: 1, spouseDetails: 1,
-        hasBirthday: { $and: [{ $eq: ['$birthMonth', month] }, { $eq: ['$birthDay', day] }] },
-        hasWorkAnniversary: { $and: [{ $eq: ['$joinMonth', month] }, { $eq: ['$joinDay', day] }] },
-        hasMarriageAnniversary: {
-          $and: [
-            { $eq: ['$marriageMonth', month] },
-            { $eq: ['$marriageDay', day] },
-            { $eq: ['$maritalStatus', 'married'] },
-          ],
-        },
-      },
-    },
-    {
-      $match: {
-        $or: [
-          { hasBirthday: true },
-          { hasWorkAnniversary: true },
-          { hasMarriageAnniversary: true },
-        ],
-      },
-    },
-  ]);
+  const getUtcMonthDay = (raw) => {
+    if (!raw) return null;
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return null;
+    return { month: d.getUTCMonth() + 1, day: d.getUTCDate(), year: d.getUTCFullYear() };
+  };
 
-  return result.map((user) => {
+  const users = await User.find({
+    isActive: true,
+    role: { $nin: ['platform_superadmin', 'platform superadmin'] },
+  })
+    .select(
+      '_id employeeId firstName lastName fullName email designation dateOfBirth dateOfJoining marriageAnniversary maritalStatus spouseDetails'
+    )
+    .lean();
+
+  const celebrants = [];
+  for (const user of users) {
+    const birth = getUtcMonthDay(user.dateOfBirth);
+    const join = getUtcMonthDay(user.dateOfJoining);
+    const marriage = getUtcMonthDay(user.marriageAnniversary);
+
+    const hasBirthday = Boolean(birth && birth.month === month && birth.day === day);
+    const hasWorkAnniversary = Boolean(join && join.month === month && join.day === day);
+    const hasMarriageAnniversary = Boolean(
+      marriage &&
+      marriage.month === month &&
+      marriage.day === day &&
+      user.maritalStatus === 'married'
+    );
+
+    if (!hasBirthday && !hasWorkAnniversary && !hasMarriageAnniversary) continue;
+
     const celebrations = [];
-    if (user.hasBirthday) {
-      const age = year - moment(user.dateOfBirth).year();
+    if (hasBirthday) {
+      const age = year - birth.year;
       celebrations.push({ type: 'birthday', age });
     }
-    if (user.hasWorkAnniversary) {
-      const years = year - moment(user.dateOfJoining).year();
+    if (hasWorkAnniversary) {
+      const years = year - join.year;
       if (years >= 1) celebrations.push({ type: 'work_anniversary', years });
     }
-    if (user.hasMarriageAnniversary) {
-      const years = year - moment(user.marriageAnniversary).year();
+    if (hasMarriageAnniversary) {
+      const years = year - marriage.year;
       if (years >= 1) celebrations.push({ type: 'marriage_anniversary', years });
     }
-    return { ...user, celebrations };
-  });
+
+    if (celebrations.length > 0) {
+      celebrants.push({
+        ...user,
+        fullName: user.fullName || `${user.firstName || ''} ${user.lastName || ''}`.trim(),
+        hasBirthday,
+        hasWorkAnniversary,
+        hasMarriageAnniversary,
+        celebrations,
+      });
+    }
+  }
+
+  return celebrants;
 }
 
 // ────────────────────────────────────────────────────────────────

@@ -350,18 +350,21 @@ exports.updateDepartment = async (req, res, next) => {
       updateData.head = null;
     }
 
-    const department = await Department.findOneAndUpdate(
+    const updated = await Department.findOneAndUpdate(
       { _id: id, ...tenantFilter },
       updateData,
       { new: true, runValidators: true }
-    ).populate('head', 'firstName lastName email designation role profilePicture');
+    );
 
-    if (!department) {
+    if (!updated) {
       throw new AppError('Department not found', 404, {
         code: 'DEPARTMENT_NOT_FOUND',
         details: { id },
       });
     }
+
+    const department = await Department.findOne({ _id: updated._id, ...tenantFilter })
+      .populate('head', 'firstName lastName email designation role profilePicture');
 
     res.status(200).json({
       success: true,

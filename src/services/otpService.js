@@ -39,7 +39,7 @@ async function issueOtp({ user, purpose, ticketId = null }) {
   // aapke emailService se bhejo
   await emailService.sendEmail({
     to: user.email,
-    subject: 'Your StaffSync verification code',
+    subject: 'Your SCAIL HRMS verification code',
     html: `
       <div style="font-family:sans-serif;max-width:480px;margin:auto;padding:24px">
         <h2>Verification code</h2>

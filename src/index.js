@@ -9,6 +9,7 @@ const { Router } = require('express');
 const routes = [
   { path: '/auth', router: require('./routes/authRoutes') },
   { path: '/employees', router: require('./routes/employeeRoutes') },
+  { path: '/manager', router: require('./routes/managerRoutes') },
   { path: '/attendance', router: require('./routes/attendanceRoutes') },
   { path: '/leaves', router: require('./routes/leaveRoutes') },
   { path: '/departments', router: require('./routes/departmentRoutes') },

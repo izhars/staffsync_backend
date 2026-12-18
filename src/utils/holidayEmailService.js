@@ -5,7 +5,7 @@ const emailService = require('../services/emailService');
 const moment = require('moment-timezone');
 const { ADMIN_ROLES } = require('../constants/roles');
 
-const COMPANY_NAME = process.env.COMPANY_NAME || 'HRMS';
+const COMPANY_NAME = process.env.COMPANY_NAME || process.env.APP_NAME || 'SCAIL HRMS';
 const TIMEZONE = 'Asia/Kolkata';
 
 // ────────────────────────────────────────────────────────────────

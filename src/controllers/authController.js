@@ -7,6 +7,7 @@ const Department = require('../models/Department');
 const Shift = require('../models/Shift');
 const ProfileLog = require('../models/ProfileLog');
 const Session = require('../models/Session');
+const ProfileUpdateRequest = require('../models/ProfileUpdateRequest');
 const cloudinary = require('../config/cloudinary');
 const fs = require('fs');
 const emailService = require('../services/emailService');
@@ -16,6 +17,7 @@ const { ACCESS_ROLES, ROLE_CREATION_MATRIX, ADMIN_ROLES } = require('../constant
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
+const { wouldCreateReportingCycle } = require('../utils/reportingHierarchy');
 const { notifySecurityEvent } = require('../utils/securityNotifications');
 const {
   notifyPasswordChanged,
@@ -124,19 +126,22 @@ exports.register = asyncHandler(async (req, res) => {
     spouseDetails, bloodGroup, address, emergencyContact,
     panNumber, pfNumber, uanNumber, documents, profilePicture,
     weekendType,
-    aadhaarNumber, esicNumber, workMode, workLocation,
+    aadhaarNumber, esicNumber, workMode, workLocation, client,
     noticePeriodDays, probationPeriodMonths,
-    highestQualification, totalExperienceYears,
+    highestQualification, totalExperienceYears, workExperience,
   } = req.body;
 
-  if (!employeeId || !email || !password || !firstName || !lastName
+  if (!employeeId || !password || !firstName || !lastName
     || !department || !designation) {
     throw new AppError(
-      'Employee ID, email, password, names, department, and designation are required',
+      'Employee ID, password, names, department, and designation are required',
       400,
       { code: 'MISSING_FIELDS' }
     );
   }
+
+  const cleanEmail = email ? String(email).toLowerCase().trim() : '';
+  const cleanEmployeeId = employeeId.trim().toUpperCase();
 
   const creatorRole = req.user?.role;
   const assignedRole = requestedRole || ACCESS_ROLES.EMPLOYEE;
@@ -158,10 +163,12 @@ exports.register = asyncHandler(async (req, res) => {
     );
   }
 
-  const existingUser = await User.findOne({ $or: [{ email }, { employeeId }] });
+  const dupConditions = [{ employeeId: cleanEmployeeId }];
+  if (cleanEmail) dupConditions.push({ email: cleanEmail });
+  const existingUser = await User.findOne({ $or: dupConditions });
   if (existingUser) {
     throw new AppError(
-      existingUser.email === email ? 'Email already registered' : 'Employee ID already exists',
+      cleanEmail && existingUser.email === cleanEmail ? 'Email already registered' : 'Employee ID already exists',
       400,
       { code: 'DUPLICATE_USER' }
     );
@@ -250,8 +257,8 @@ exports.register = asyncHandler(async (req, res) => {
 
   const userData = {
     organization: orgId,
-    employeeId: employeeId.trim().toUpperCase(),
-    email: email.toLowerCase().trim(),
+    employeeId: cleanEmployeeId,
+    ...(cleanEmail ? { email: cleanEmail } : {}),
     password,
     firstName: firstName.trim(),
     lastName: lastName.trim(),
@@ -260,18 +267,45 @@ exports.register = asyncHandler(async (req, res) => {
     designation: designation.trim(),
     dateOfJoining: dateOfJoining ? new Date(dateOfJoining) : new Date(),
     employmentType: employmentType || 'full-time',
+    client: client ? String(client).trim() : '',
     reportingManager: reportingManagerId,
-    salary: salary || {
-      basic: 0, hra: 0, medicalConveyance: 0,
-      conveyanceAllowance: 0, specialAllowance: 0,
-      employerEPF: 0, employeeEPF: 0,
-      gratuity: 0, benevolentFund: 0,
-    },
+    salary: (() => {
+      if (!salary) {
+        return {
+          basic: 0, hra: 0, medicalConveyance: 0,
+          conveyanceAllowance: 0, specialAllowance: 0,
+          employerEPF: 0, employeeEPF: 0,
+          gratuity: 0, benevolentFund: 0,
+        };
+      }
+      const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+      const basic = Number(salary.basic) || 0;
+      const hra = Number(salary.hra) || 0;
+      const medicalConveyance = Number(salary.medicalConveyance) || 0;
+      const conveyanceAllowance = Number(salary.conveyanceAllowance) || 0;
+      const specialAllowance = Number(salary.specialAllowance) || 0;
+      const gross = basic + hra + medicalConveyance + conveyanceAllowance + specialAllowance;
+      const defaultEpf = round2(Math.min(basic, 15000) * 0.12);
+      const defaultBenevolent = round2(gross * 0.01);
+
+      return {
+        ...salary,
+        basic,
+        hra,
+        medicalConveyance,
+        conveyanceAllowance,
+        specialAllowance,
+        employerEPF: salary.employerEPF !== undefined && salary.employerEPF !== null ? Number(salary.employerEPF) : defaultEpf,
+        employeeEPF: salary.employeeEPF !== undefined && salary.employeeEPF !== null ? Number(salary.employeeEPF) : defaultEpf,
+        gratuity: salary.gratuity !== undefined && salary.gratuity !== null ? Number(salary.gratuity) : 0,
+        benevolentFund: salary.benevolentFund !== undefined && salary.benevolentFund !== null ? Number(salary.benevolentFund) : defaultBenevolent,
+      };
+    })(),
     bankDetails: bankDetails || {},
     phone: phone ? phone.trim() : '',
     gender,
     dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : undefined,
-    maritalStatus: maritalStatus || 'single',
+    maritalStatus: maritalStatus ? String(maritalStatus).trim() : '',
     marriageAnniversary: maritalStatus === 'married' ? marriageAnniversary : undefined,
     spouseDetails: maritalStatus === 'married' ? (spouseDetails || {}) : {},
     bloodGroup: bloodGroup || null,
@@ -294,6 +328,18 @@ exports.register = asyncHandler(async (req, res) => {
     probationPeriodMonths: probationMonths,
     highestQualification: highestQualification ? highestQualification.trim() : '',
     totalExperienceYears: totalExperienceYears !== undefined && totalExperienceYears !== '' ? Number(totalExperienceYears) : 0,
+    workExperience: Array.isArray(workExperience)
+      ? workExperience
+          .filter((w) => w && (String(w.companyName || '').trim() || String(w.designation || '').trim()))
+          .map((w) => ({
+            companyName: String(w.companyName || '').trim(),
+            designation: String(w.designation || '').trim(),
+            fromDate: w.fromDate ? new Date(w.fromDate) : undefined,
+            toDate: w.toDate ? new Date(w.toDate) : undefined,
+            location: String(w.location || '').trim(),
+            description: String(w.description || '').trim(),
+          }))
+      : [],
     documents: documents || [],
     profilePicture: profilePicture || '',
     createdBy: req.user._id,
@@ -312,7 +358,7 @@ exports.register = asyncHandler(async (req, res) => {
   await user.save();
 
   try {
-    if ([ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN].includes(creatorRole)) {
+    if ([ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN].includes(creatorRole) && user.email) {
       await emailService.sendWelcomeEmail(user, password);
     }
   } catch (emailError) {
@@ -518,9 +564,25 @@ exports.login = asyncHandler(async (req, res) => {
   const isPlatformUser = user.role === 'platform_superadmin' || user.role === 'platform_admin';
   const isSuperAdmin = user.role === 'superadmin';
   const isWebLogin = String(activeDeviceId || '').startsWith('web');
-  const bypassDeviceLock = isPlatformUser || isSuperAdmin || isWebLogin;
+  if (isWebLogin && user.role === 'employee' && !user.allowWebLogin) {
+    throw new AppError(
+      'Web / iPhone PWA login is not enabled for your account. Please contact HR to enable access.',
+      403,
+      { code: 'WEB_LOGIN_NOT_ALLOWED' }
+    );
+  }
+  if (!isWebLogin && user.role === 'employee' && user.allowWebLogin) {
+    throw new AppError(
+      'Your account is enabled for iPhone / Web PWA login. Ask HR to disable PWA access or reset your device to log in on Android.',
+      403,
+      { code: 'ANDROID_BLOCKED_PWA_ENABLED' }
+    );
+  }
+  const bypassDeviceLock =
+    isPlatformUser || isSuperAdmin || (isWebLogin && user.role !== 'employee');
+  const hasBoundDevice = !!user.deviceId;
 
-  if (!bypassDeviceLock && IS_SINGLE_DEVICE && user.deviceId && user.deviceId !== activeDeviceId) {
+  if (!bypassDeviceLock && IS_SINGLE_DEVICE && hasBoundDevice && user.deviceId !== activeDeviceId) {
     console.warn('[LOGIN] ❌ Device mismatch', {
       userId: String(user._id),
       boundDeviceId: user.deviceId,
@@ -532,7 +594,10 @@ exports.login = asyncHandler(async (req, res) => {
       { code: 'DEVICE_MISMATCH' }
     );
   }
-  if (bypassDeviceLock && activeDeviceId) {
+  if (!user.deviceId && activeDeviceId && (user.role === 'employee' || !isWebLogin)) {
+    user.deviceId = activeDeviceId;
+  }
+  if (bypassDeviceLock && activeDeviceId && !isWebLogin) {
     user.deviceId = activeDeviceId;
   }
 
@@ -544,7 +609,14 @@ exports.login = asyncHandler(async (req, res) => {
   const platform = detectPlatform(req.body, req.headers['user-agent'] || '');
   const deviceLabel = (req.body.deviceLabel || '').toString().slice(0, 120) || null;
 
-  // In single-device mode there can only ever be one active session.
+  // HR Admin & Superadmin can hold 1 bound mobile session + 1 web dashboard session simultaneously.
+  const canCoexistWebMobile = [
+    ACCESS_ROLES.HR_ADMIN,
+    ACCESS_ROLES.SUPER_ADMIN,
+    ACCESS_ROLES.PLATFORM_SUPERADMIN,
+    ACCESS_ROLES.PLATFORM_ADMIN,
+  ].includes(user.role);
+
   const MAX_SESSIONS = IS_SINGLE_DEVICE
     ? 1
     : Math.max(1, Number(process.env.MAX_SESSIONS || 5));
@@ -555,13 +627,19 @@ exports.login = asyncHandler(async (req, res) => {
     expiresAt: { $gt: now },
   }).sort({ lastActiveAt: -1 });
 
-  // Revoke any surplus sessions so we stay within the limit.
-  if (activeSessions.length >= MAX_SESSIONS) {
-    const toRevoke = activeSessions.slice(MAX_SESSIONS - 1);
+  const scopedSessions = canCoexistWebMobile
+    ? activeSessions.filter((s) =>
+        isWebLogin ? s.platform === 'web' : s.platform !== 'web'
+      )
+    : activeSessions;
+
+  // Revoke any surplus sessions within the applicable scope.
+  if (scopedSessions.length >= MAX_SESSIONS) {
+    const toRevoke = scopedSessions.slice(MAX_SESSIONS - 1);
 
     for (const s of toRevoke) {
       s.revokedAt = now;
-      s.revokedReason = IS_SINGLE_DEVICE ? 'replaced' : 'replaced';
+      s.revokedReason = 'replaced';
       await s.save();
 
       if (req.io) {
@@ -577,16 +655,21 @@ exports.login = asyncHandler(async (req, res) => {
 
   const previousSessionId = user.currentSessionId;
   const isReplacingSession =
-    IS_SINGLE_DEVICE && !!previousSessionId && previousSessionId !== sessionId;
+    IS_SINGLE_DEVICE &&
+    !canCoexistWebMobile &&
+    !!previousSessionId &&
+    previousSessionId !== sessionId;
 
   const effectiveDeviceId = activeDeviceId || deviceId || null;
-  user.currentSessionId = sessionId;
-  user.currentSessionDeviceId = effectiveDeviceId;
+  if (!canCoexistWebMobile || !isWebLogin) {
+    user.currentSessionId = sessionId;
+    user.currentSessionDeviceId = effectiveDeviceId;
+  }
   user.sessionStartedAt = now;
 
-  const isNewDevice = !!effectiveDeviceId && !!user.deviceId && user.deviceId !== effectiveDeviceId;
+  const isNewDevice = !isWebLogin && !!effectiveDeviceId && !!user.deviceId && user.deviceId !== effectiveDeviceId;
 
-  if (effectiveDeviceId) user.deviceId = effectiveDeviceId;
+  if (!isWebLogin && effectiveDeviceId) user.deviceId = effectiveDeviceId;
   rememberFcmToken(user, fcmToken);
 
   user.lastLogin = now;
@@ -873,7 +956,7 @@ exports.getMe = asyncHandler(async (req, res) => {
 // @access  Private
 // ────────────────────────────────────────────────────────────────
 const PROFILE_EDITABLE = new Set([
-  'firstName', 'lastName', 'phone', 'gender', 'dateOfBirth',
+  'firstName', 'lastName', 'email', 'phone', 'gender', 'dateOfBirth',
   'maritalStatus', 'marriageAnniversary', 'spouseDetails',
   'bloodGroup', 'address', 'emergencyContact', 'profilePicture',
 ]);
@@ -898,6 +981,13 @@ const pickAllowed = (body, allowed) => {
 };
 
 const validateProfileUpdates = (updates) => {
+  if (updates.email !== undefined) {
+    const e = String(updates.email).trim().toLowerCase();
+    if (!e || !/^\S+@\S+\.\S+$/.test(e)) {
+      throw new AppError('Invalid email address', 400, { code: 'INVALID_EMAIL' });
+    }
+    updates.email = e;
+  }
   if (updates.phone !== undefined) {
     const p = String(updates.phone).trim();
     if (p && !/^\+?[0-9\s\-()]{7,15}$/.test(p)) {
@@ -974,7 +1064,115 @@ exports.updateProfile = asyncHandler(async (req, res) => {
     }
   }
 
+  if (updates.email) {
+    const existingEmailUser = await User.findOne({
+      _id: { $ne: user._id },
+      email: updates.email,
+    });
+    if (existingEmailUser) {
+      throw new AppError('Email address is already in use by another employee', 409, {
+        code: 'EMAIL_EXISTS',
+      });
+    }
+  }
+
   const oldData = user.toObject();
+
+  if (!isAdmin) {
+    const existingPending = await ProfileUpdateRequest.findOne({
+      employee: user._id,
+      requestType: 'profile_update_request',
+      status: 'pending',
+    });
+    if (existingPending) {
+      throw new AppError(
+        'You already have a pending profile update request awaiting HR approval.',
+        409,
+        { code: 'PENDING_PROFILE_REQUEST' }
+      );
+    }
+
+    const normalizeScalar = (v) => (v === null || v === undefined ? '' : String(v).trim());
+    const normalizeDate = (v) => {
+      if (!v) return '';
+      const d = new Date(v);
+      return Number.isNaN(d.getTime()) ? String(v).trim() : d.toISOString().slice(0, 10);
+    };
+
+    const changedUpdates = {};
+    const previousValues = {};
+
+    for (const [key, nextVal] of Object.entries(updates)) {
+      const prevVal = oldData[key];
+      if (key === 'dateOfBirth' || key === 'marriageAnniversary') {
+        if (normalizeDate(prevVal) !== normalizeDate(nextVal)) {
+          changedUpdates[key] = nextVal;
+          previousValues[key] = prevVal ? normalizeDate(prevVal) : null;
+        }
+      } else if (nextVal && typeof nextVal === 'object' && !Array.isArray(nextVal)) {
+        const prevObj = prevVal && typeof prevVal === 'object' ? prevVal : {};
+        const subChanged = {};
+        const subPrev = {};
+        for (const [subKey, subVal] of Object.entries(nextVal)) {
+          const a = typeof subVal === 'boolean' ? subVal : normalizeScalar(subVal);
+          const b = typeof prevObj[subKey] === 'boolean' ? prevObj[subKey] : normalizeScalar(prevObj[subKey]);
+          if (a !== b) {
+            subChanged[subKey] = subVal;
+            subPrev[subKey] = prevObj[subKey] ?? null;
+          }
+        }
+        if (Object.keys(subChanged).length > 0) {
+          changedUpdates[key] = subChanged;
+          previousValues[key] = subPrev;
+        }
+      } else if (normalizeScalar(prevVal) !== normalizeScalar(nextVal)) {
+        changedUpdates[key] = nextVal;
+        previousValues[key] = prevVal ?? null;
+      }
+    }
+
+    if (Object.keys(changedUpdates).length === 0) {
+      throw new AppError('No changes detected to submit', 400, { code: 'NO_CHANGES' });
+    }
+
+    const orgId = getTenantId(req) || user.organization || null;
+    const request = await ProfileUpdateRequest.create({
+      organization: orgId,
+      employee: user._id,
+      requestedChanges: changedUpdates,
+      previousValues,
+      status: 'pending',
+    });
+
+    try {
+      const { sendRoleBasedNotification } = require('../firebase/notificationService');
+      const hrUsers = await User.find({
+        ...(orgId ? { organization: orgId } : {}),
+        role: { $in: ['hr_admin', 'admin', 'superadmin'] },
+        isActive: true,
+      }).select('_id');
+      const hrIds = hrUsers.map((u) => u._id);
+      if (hrIds.length > 0) {
+        const empName = [user.firstName, user.lastName].filter(Boolean).join(' ') || user.employeeId || 'An employee';
+        await sendRoleBasedNotification({
+          title: 'Profile Update Request',
+          message: `${empName} submitted basic profile changes for HR confirmation.`,
+          type: 'profile',
+          targetUsers: hrIds,
+          meta: { requestId: request._id, employeeId: user._id },
+          createdBy: user._id,
+        }).catch(() => {});
+      }
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: true,
+      pendingApproval: true,
+      message: 'Profile update submitted for HR confirmation',
+      request,
+    });
+  }
+
   deepMergeInto(user, updates);
 
   if (isAdmin && req.body.salary && typeof user.calculateNetSalary === 'function') {
@@ -1281,6 +1479,7 @@ exports.resetDevice = asyncHandler(async (req, res) => {
   // 2. Clear the device binding so the *next* login (from ANY device)
   //    is treated as a first-time bind.
   user.deviceId = null;
+  user.allowWebLogin = false;
   user.lastLoginDevice = null;
   user.fcmToken = [];
   user.currentSessionId = null;
@@ -1304,6 +1503,7 @@ exports.resetDevice = asyncHandler(async (req, res) => {
     message: `Device & ${revoked} session(s) reset for ${user.firstName} ${user.lastName} (${user.employeeId}).`,
     revokedSessions: revoked,
     deviceId: null,
+    allowWebLogin: false,
   });
 });
 
@@ -1392,18 +1592,11 @@ exports.updateFcmToken = asyncHandler(async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.getManagers = asyncHandler(async (req, res) => {
   const managers = await User.find({
-    role: {
-      $in: [
-        ACCESS_ROLES.SUPER_ADMIN,
-        ACCESS_ROLES.HR_ADMIN,
-        ACCESS_ROLES.MANAGER,
-        ACCESS_ROLES.TEAM_LEAD,
-      ],
-    },
+    role: { $ne: ACCESS_ROLES.PLATFORM_SUPERADMIN },
     isActive: true,
     ...getTenantFilter(req),
   })
-    .select('employeeId firstName lastName email department designation role')
+    .select('employeeId firstName lastName email department designation role managerAccess')
     .populate('department', 'name code')
     .sort({ firstName: 1 });
 
@@ -1509,19 +1702,12 @@ exports.assignManager = asyncHandler(async (req, res) => {
     ...managerQuery,
     ...tenantFilter,
     isActive: true,
-    role: {
-      $in: [
-        ACCESS_ROLES.SUPER_ADMIN,
-        ACCESS_ROLES.HR_ADMIN,
-        ACCESS_ROLES.MANAGER,
-        ACCESS_ROLES.TEAM_LEAD,
-      ],
-    },
+    role: { $ne: ACCESS_ROLES.PLATFORM_SUPERADMIN },
   });
 
   if (!manager) {
     throw new AppError(
-      'Reporting manager not found or not eligible',
+      'Reporting manager not found or inactive',
       404,
       { code: 'MANAGER_NOT_FOUND' }
     );
@@ -1533,7 +1719,7 @@ exports.assignManager = asyncHandler(async (req, res) => {
     });
   }
 
-  if (manager.reportingManager && manager.reportingManager.toString() === user._id.toString()) {
+  if (await wouldCreateReportingCycle(user._id, manager._id, tenantFilter)) {
     throw new AppError('Circular reporting hierarchy detected', 400, {
       code: 'CIRCULAR_HIERARCHY',
     });
@@ -2010,5 +2196,205 @@ exports.refreshToken = asyncHandler(async (req, res) => {
     message: 'Token refreshed successfully',
     token: newToken,
     refreshToken: newRefreshToken,
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Get current user's profile update requests
+// @route   GET /api/auth/profile-requests/my
+// @access  Private
+// ────────────────────────────────────────────────────────────────
+exports.getMyProfileRequests = asyncHandler(async (req, res) => {
+  const requests = await ProfileUpdateRequest.find({
+    employee: req.user.id,
+    requestType: 'profile_update_request',
+  })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .populate('reviewedBy', 'firstName lastName employeeId');
+
+  res.status(200).json({
+    success: true,
+    requests,
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Get profile update requests for HR/Admin review
+// @route   GET /api/auth/profile-requests
+// @access  Private (HR/Admin)
+// ────────────────────────────────────────────────────────────────
+exports.getProfileUpdateRequests = asyncHandler(async (req, res) => {
+  const { status } = req.query;
+  const filter = { ...getTenantFilter(req), requestType: 'profile_update_request' };
+  if (status && ['pending', 'approved', 'rejected'].includes(status)) {
+    filter.status = status;
+  }
+
+  const requests = await ProfileUpdateRequest.find(filter)
+    .sort({ createdAt: -1 })
+    .populate('employee', 'firstName lastName employeeId email phone designation department profilePicture')
+    .populate('reviewedBy', 'firstName lastName employeeId');
+
+  const pendingCount = await ProfileUpdateRequest.countDocuments({
+    ...getTenantFilter(req),
+    requestType: 'profile_update_request',
+    status: 'pending',
+  });
+
+  res.status(200).json({
+    success: true,
+    requests,
+    pendingCount,
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Approve or reject a profile update request
+// @route   PUT /api/auth/profile-requests/:id/review
+// @access  Private (HR/Admin)
+// ────────────────────────────────────────────────────────────────
+exports.reviewProfileUpdateRequest = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { action, remarks } = req.body || {};
+
+  if (!['approve', 'reject'].includes(action)) {
+    throw new AppError('Action must be approve or reject', 400, { code: 'INVALID_ACTION' });
+  }
+
+  const request = await ProfileUpdateRequest.findOne({
+    _id: id,
+    requestType: 'profile_update_request',
+    ...getTenantFilter(req),
+  });
+  if (!request) {
+    throw new AppError('Profile update request not found', 404, { code: 'REQUEST_NOT_FOUND' });
+  }
+
+  if (request.status !== 'pending') {
+    throw new AppError(`Request has already been ${request.status}`, 400, {
+      code: 'ALREADY_REVIEWED',
+    });
+  }
+
+  const employeeId = request.employee?._id || request.employee;
+  const user = await User.findById(employeeId);
+  if (!user) {
+    throw new AppError('Employee not found', 404, { code: 'USER_NOT_FOUND' });
+  }
+
+  if (action === 'approve') {
+    const changes = request.requestedChanges || {};
+    if (changes.email) {
+      const existingEmailUser = await User.findOne({
+        _id: { $ne: user._id },
+        email: String(changes.email).trim().toLowerCase(),
+      });
+      if (existingEmailUser) {
+        throw new AppError('Email address is already in use by another employee', 409, {
+          code: 'EMAIL_EXISTS',
+        });
+      }
+    }
+
+    const oldData = user.toObject();
+    deepMergeInto(user, changes);
+    await user.save({ validateBeforeSave: false });
+
+    const changedFields = [];
+    for (const key of Object.keys(changes)) {
+      if (JSON.stringify(oldData[key]) !== JSON.stringify(user[key])) {
+        changedFields.push(key);
+      }
+    }
+
+    if (changedFields.length > 0) {
+      await ProfileLog.create({
+        organization: user.organization || getTenantId(req) || null,
+        user: user._id,
+        changedBy: req.user.id,
+        source: 'admin',
+        changes: changedFields.reduce((acc, f) => {
+          acc[f] = { before: oldData[f], after: user[f] };
+          return acc;
+        }, {}),
+        reason: 'Employee profile update approved by HR',
+      }).catch(() => {});
+    }
+  }
+
+  request.status = action === 'approve' ? 'approved' : 'rejected';
+  request.reviewedBy = req.user.id;
+  request.reviewedAt = new Date();
+  request.reviewRemarks = remarks ? String(remarks).trim() : null;
+  await request.save();
+
+  try {
+    const { sendRoleBasedNotification } = require('../firebase/notificationService');
+    await sendRoleBasedNotification({
+      title: action === 'approve' ? 'Profile Update Approved' : 'Profile Update Rejected',
+      message:
+        action === 'approve'
+          ? 'Your submitted profile changes have been confirmed by HR.'
+          : `Your submitted profile changes were rejected by HR.${request.reviewRemarks ? ` Reason: ${request.reviewRemarks}` : ''}`,
+      type: 'profile',
+      targetUsers: [user._id],
+      meta: { requestId: request._id, status: request.status },
+      createdBy: req.user.id,
+    }).catch(() => {});
+  } catch (_) {}
+
+  res.status(200).json({
+    success: true,
+    message:
+      action === 'approve'
+        ? 'Profile update approved and applied'
+        : 'Profile update request rejected',
+    request,
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// @desc    Enable or disable Web / iPhone PWA login for an employee
+// @route   PUT /api/auth/users/:userId/web-access
+// @access  Private (HR/Admin)
+// ────────────────────────────────────────────────────────────────
+exports.toggleWebLoginAccess = asyncHandler(async (req, res) => {
+  const { userId } = req.params;
+  const allowWebLogin = Boolean(req.body?.allowWebLogin);
+
+  const user = await User.findOne({ _id: userId, ...getTenantFilter(req) });
+  if (!user) {
+    throw new AppError('Employee not found', 404, { code: 'USER_NOT_FOUND' });
+  }
+
+  user.allowWebLogin = allowWebLogin;
+  if (allowWebLogin && user.deviceId && !String(user.deviceId).startsWith('web')) {
+    user.deviceId = null;
+  } else if (!allowWebLogin && user.deviceId && String(user.deviceId).startsWith('web')) {
+    user.deviceId = null;
+  }
+  await user.save({ validateBeforeSave: false });
+
+  const activeSessions = await Session.find({
+    user: user._id,
+    revokedAt: null,
+  });
+  const now = new Date();
+  for (const s of activeSessions) {
+    const shouldRevoke = allowWebLogin ? s.platform !== 'web' : s.platform === 'web';
+    if (shouldRevoke) {
+      s.revokedAt = now;
+      s.revokedReason = 'admin_reset';
+      await s.save();
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    allowWebLogin: user.allowWebLogin,
+    message: allowWebLogin
+      ? 'Web / iPhone PWA access enabled for employee'
+      : 'Web / iPhone PWA access disabled for employee',
   });
 });

@@ -265,6 +265,13 @@ exports.updateShift = async (req, res) => {
       }
     }
 
+    if (updates.isDefault) {
+      await Shift.updateMany(
+        { ...tenantFilter, _id: { $ne: shift._id }, isDefault: true },
+        { $set: { isDefault: false } }
+      );
+    }
+
     Object.assign(shift, updates);
     shift.updatedBy = req.user._id;
     await shift.save();
@@ -397,7 +404,7 @@ exports.assignShift = async (req, res) => {
 // ────────────────────────────────────────────────────────────────
 exports.unassignShift = async (req, res) => {
   try {
-    const { userIds } = req.body;
+    const { userIds, shiftId } = req.body;
     const tenantFilter = getTenantFilter(req);
     const orgId = getTenantId(req);
 
@@ -406,12 +413,26 @@ exports.unassignShift = async (req, res) => {
     }
 
     const defaultShift = await Shift.getDefaultShift(orgId);
+    let nextShiftId = defaultShift ? defaultShift._id : null;
+    if (defaultShift) {
+      const isExplicitDefault = shiftId && String(defaultShift._id) === String(shiftId);
+      if (isExplicitDefault) {
+        nextShiftId = null;
+      } else if (!shiftId) {
+        const alreadyOnDefault = await User.exists({
+          _id: { $in: userIds },
+          shift: defaultShift._id,
+          ...tenantFilter,
+        });
+        if (alreadyOnDefault) nextShiftId = null;
+      }
+    }
 
     const result = await User.updateMany(
       { _id: { $in: userIds }, ...tenantFilter },
       {
         $set: {
-          shift: defaultShift ? defaultShift._id : null,
+          shift: nextShiftId,
           shiftAssignedAt: new Date(),
           shiftAssignedBy: req.user._id,
         },
@@ -420,14 +441,14 @@ exports.unassignShift = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: defaultShift
+      message: nextShiftId
         ? `Shift removed → ${result.modifiedCount} user(s) moved to default shift "${defaultShift.name}"`
         : `Shift removed from ${result.modifiedCount} user(s)`,
       data: { affectedCount: result.modifiedCount },
     });
   } catch (error) {
     console.error('Unassign shift error:', error);
-    res.status(500).json({ success: false, message: 'Server error' });
+    res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 };
 
@@ -463,7 +484,7 @@ exports.getShiftUsers = async (req, res) => {
     });
   } catch (error) {
     console.error('Get shift users error:', error);
-    res.status(500).json({ success: false, message: 'Server error' });
+    res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 };
 
@@ -522,17 +543,25 @@ exports.setDefaultShift = async (req, res) => {
       });
     }
 
-    shift.isDefault = true;
-    await shift.save(); // pre-save hook clears other defaults for this tenant
+    await Shift.updateMany(
+      { ...tenantFilter, _id: { $ne: shift._id }, isDefault: true },
+      { $set: { isDefault: false } }
+    );
+
+    const updatedShift = await Shift.findByIdAndUpdate(
+      shift._id,
+      { $set: { isDefault: true, updatedBy: req.user._id } },
+      { new: true }
+    );
 
     res.status(200).json({
       success: true,
-      message: `"${shift.name}" is now the default shift`,
-      data: shift,
+      message: `"${updatedShift.name}" is now the default shift`,
+      data: updatedShift,
     });
   } catch (error) {
     console.error('Set default shift error:', error);
-    res.status(500).json({ success: false, message: 'Server error' });
+    res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 };
 

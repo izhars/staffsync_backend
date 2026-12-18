@@ -35,6 +35,23 @@ exports.getAllTopics = async (req, res) => {
       }
     });
   } catch (err) {
+    if (err?.message && err.message.includes('public.helptopics')) {
+      const page = Math.max(1, parseInt(req.query.page) || 1);
+      const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
+      return res.status(200).json({
+        success: true,
+        data: [],
+        pagination: {
+          page,
+          limit,
+          total: 0,
+          pages: 0,
+          hasNext: false,
+          hasPrev: false
+        },
+        warning: 'Help topics table is not yet created in Supabase.'
+      });
+    }
     res.status(500).json({
       success: false,
       error: process.env.NODE_ENV === 'production' ? 'Server error' : err.message

@@ -67,20 +67,40 @@ function verifyFaceMatch(liveEmbedding, storedEmbedding, threshold = DEFAULT_FAC
  * Supports multi-sample gallery: compares against primary embedding AND
  * all enrolled gallery templates, taking the maximum similarity score.
  */
-async function verifyEmployeeFace(FaceEmbedding, employeeId, liveEmbedding, threshold = DEFAULT_FACE_THRESHOLD, preloadedRecord = null) {
+async function verifyEmployeeFace(
+  FaceEmbedding,
+  employeeId,
+  liveEmbedding,
+  threshold = DEFAULT_FACE_THRESHOLD,
+  preloadedRecord = null,
+  organization = null
+) {
   if (!Array.isArray(liveEmbedding) || liveEmbedding.length < 128) {
     return { ok: false, status: 400, reason: 'INVALID_EMBEDDING', message: 'Invalid face data.' };
   }
 
   const record = preloadedRecord !== null
     ? preloadedRecord
-    : await FaceEmbedding.findOne({ employee: employeeId, isActive: true });
+    : await FaceEmbedding.findOne({
+      employee: employeeId,
+      isActive: true,
+      ...(organization ? { organization } : {}),
+    });
   if (!record) {
     return {
       ok: false,
       status: 404,
       reason: 'NOT_ENROLLED',
       message: 'Face not registered. Please register your face before punching in.',
+    };
+  }
+
+  if (organization && record.organization && String(record.organization) !== String(organization)) {
+    return {
+      ok: false,
+      status: 403,
+      reason: 'TENANT_MISMATCH',
+      message: 'Face template does not belong to this organization.',
     };
   }
 
@@ -106,6 +126,8 @@ async function verifyEmployeeFace(FaceEmbedding, employeeId, liveEmbedding, thre
 
   const similarity = parseFloat(bestSimilarity.toFixed(4));
   const distance = parseFloat(bestDistance.toFixed(4));
+  const margin = parseFloat((similarity - threshold).toFixed(4));
+  const lowConfidenceWarning = similarity < threshold + 0.05;
   const matched = similarity >= threshold;
 
   if (!matched) {
@@ -117,10 +139,91 @@ async function verifyEmployeeFace(FaceEmbedding, employeeId, liveEmbedding, thre
       similarity,
       threshold,
       distance,
+      margin,
     };
   }
 
-  return { ok: true, similarity, threshold, distance, model: record.model };
+  return {
+    ok: true,
+    similarity,
+    threshold,
+    distance,
+    margin,
+    lowConfidenceWarning,
+    model: record.model,
+  };
+}
+
+/**
+ * Evaluate GAR, FAR, FRR, TAR, and TRR across candidate similarity thresholds
+ * for genuine and impostor embedding pairs.
+ *
+ * @param {Array<{probe: number[], gallery: number[], isSamePerson: boolean, condition?: string}>} pairs
+ * @param {number[]} thresholds
+ */
+function evaluateThresholdMetrics(
+  pairs,
+  thresholds = [0.50, 0.55, 0.60, 0.65, 0.68, 0.70, 0.72, 0.75, 0.80, 0.85]
+) {
+  if (!Array.isArray(pairs) || pairs.length === 0) {
+    return { totalPairs: 0, genuinePairs: 0, impostorPairs: 0, results: [], recommendedThreshold: DEFAULT_FACE_THRESHOLD };
+  }
+
+  const scored = pairs.map((p) => {
+    const sim = cosineSimilarity(l2Normalize(p.probe), l2Normalize(p.gallery));
+    return {
+      similarity: parseFloat(sim.toFixed(4)),
+      isSamePerson: Boolean(p.isSamePerson),
+      condition: p.condition || 'standard',
+    };
+  });
+
+  const genuinePairs = scored.filter((s) => s.isSamePerson).length;
+  const impostorPairs = scored.filter((s) => !s.isSamePerson).length;
+
+  const results = thresholds.map((threshold) => {
+    let tp = 0; // genuine accepted
+    let fn = 0; // genuine rejected
+    let fp = 0; // impostor accepted
+    let tn = 0; // impostor rejected
+
+    for (const s of scored) {
+      const accepted = s.similarity >= threshold;
+      if (s.isSamePerson) {
+        if (accepted) tp += 1;
+        else fn += 1;
+      } else {
+        if (accepted) fp += 1;
+        else tn += 1;
+      }
+    }
+
+    const gar = genuinePairs > 0 ? parseFloat((tp / genuinePairs).toFixed(4)) : null;
+    const frr = genuinePairs > 0 ? parseFloat((fn / genuinePairs).toFixed(4)) : null;
+    const far = impostorPairs > 0 ? parseFloat((fp / impostorPairs).toFixed(4)) : null;
+    const trr = impostorPairs > 0 ? parseFloat((tn / impostorPairs).toFixed(4)) : null;
+    const accuracy = parseFloat(((tp + tn) / scored.length).toFixed(4));
+
+    return { threshold, tp, fn, fp, tn, gar, frr, far, trr, accuracy };
+  });
+
+  // Pick threshold minimizing (FAR + FRR) with tie-breaker favoring lower FAR
+  let best = results[0];
+  for (const r of results) {
+    const bestErr = (best.far ?? 0) + (best.frr ?? 0);
+    const curErr = (r.far ?? 0) + (r.frr ?? 0);
+    if (curErr < bestErr || (curErr === bestErr && (r.far ?? 0) < (best.far ?? 0))) {
+      best = r;
+    }
+  }
+
+  return {
+    totalPairs: scored.length,
+    genuinePairs,
+    impostorPairs,
+    results,
+    recommendedThreshold: best ? best.threshold : DEFAULT_FACE_THRESHOLD,
+  };
 }
 
 module.exports = {
@@ -130,4 +233,5 @@ module.exports = {
   l2Normalize,
   verifyFaceMatch,
   verifyEmployeeFace,
+  evaluateThresholdMetrics,
 };
