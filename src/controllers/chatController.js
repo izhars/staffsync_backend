@@ -654,6 +654,7 @@ exports.search = async (req, res) => {
     }
 
     if (type === 'all' || type === 'users') {
+      const { buildPhoneConditions } = require('../utils/phoneSearch');
       const users = await User.find({
         _id: { $ne: userId },
         ...tenantFilter,
@@ -662,7 +663,9 @@ exports.search = async (req, res) => {
           { firstName: searchRegex },
           { lastName: searchRegex },
           { email: searchRegex },
-          { employeeId: searchRegex }
+          { employeeId: searchRegex },
+          { phone: searchRegex },
+          ...buildPhoneConditions(search),
         ],
         isActive: true
       })

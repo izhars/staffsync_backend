@@ -455,6 +455,7 @@ exports.listEnrollments = async (req, res) => {
     }
 
     if (search && search.trim()) {
+      const { buildPhoneConditions } = require('../utils/phoneSearch');
       const term = search.trim();
       const users = await User.find({
         ...tenantFilter,
@@ -463,6 +464,8 @@ exports.listEnrollments = async (req, res) => {
           { lastName:  { $regex: term, $options: 'i' } },
           { email:     { $regex: term, $options: 'i' } },
           { employeeId:{ $regex: term, $options: 'i' } },
+          { phone:     { $regex: term, $options: 'i' } },
+          ...buildPhoneConditions(term),
         ],
       }).select('_id');
       filter.employee = { $in: users.map((u) => u._id) };
@@ -781,12 +784,15 @@ exports.listNotEnrolled = async (req, res) => {
     };
 
     if (search && search.trim()) {
+      const { buildPhoneConditions } = require('../utils/phoneSearch');
       const term = search.trim();
       filter.$or = [
         { firstName: { $regex: term, $options: 'i' } },
         { lastName:  { $regex: term, $options: 'i' } },
         { email:     { $regex: term, $options: 'i' } },
         { employeeId:{ $regex: term, $options: 'i' } },
+        { phone:     { $regex: term, $options: 'i' } },
+        ...buildPhoneConditions(term),
       ];
     }
 

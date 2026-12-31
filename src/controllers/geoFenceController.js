@@ -489,11 +489,14 @@ exports.getAssignableUsers = async (req, res) => {
       ...tenantFilter,
     };
     if (search) {
+      const { buildPhoneConditions } = require('../utils/phoneSearch');
       empQuery.$or = [
         { firstName: { $regex: search, $options: 'i' } },
         { lastName:  { $regex: search, $options: 'i' } },
         { employeeId:{ $regex: search, $options: 'i' } },
         { email:     { $regex: search, $options: 'i' } },
+        { phone:     { $regex: search, $options: 'i' } },
+        ...buildPhoneConditions(search),
       ];
     }
 

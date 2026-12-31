@@ -1893,13 +1893,16 @@ exports.getUsers = asyncHandler(async (req, res) => {
     filter.role = role;
   }
   if (search) {
-    const regex = new RegExp(search.trim(), 'i');
+    const { buildPhoneConditions, escapeRegex } = require('../utils/phoneSearch');
+    const regex = new RegExp(escapeRegex(search.trim()), 'i');
     filter.$or = [
       { firstName: regex },
       { lastName: regex },
       { employeeId: regex },
       { email: regex },
       { designation: regex },
+      { phone: regex },
+      ...buildPhoneConditions(search),
     ];
   }
 
