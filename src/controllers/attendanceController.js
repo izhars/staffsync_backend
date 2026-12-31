@@ -3716,6 +3716,7 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
         Department: emp.department?.name || "N/A",
         Designation: emp.designation || "N/A",
         Email: emp.email || "-",
+        ...dayStatuses,
         Month: startDate.format("MMMM YYYY"),
         "Total Days": startDate.daysInMonth(),
         "Working Days": workableDays.toFixed(1),
@@ -3742,7 +3743,6 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
           ? moment(lastCheckOut).tz(TIMEZONE).format("DD MMM, hh:mm A")
           : "-",
         "Attendance %": attendancePercent + "%",
-        ...dayStatuses,
       });
     }
 
@@ -3810,62 +3810,60 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     });
 
     // ── Rows 4+: Data — add by KEY and style day-wise badges ───────────
-    const dayColStartIdx = headers.findIndex((h) => dayKeySet.has(h)) + 1;
     rows.forEach((row) => {
       const addedRow = worksheet.addRow(row);
       addedRow.height = 22;
-      if (dayColStartIdx > 0) {
-        for (let c = dayColStartIdx; c <= colCount; c++) {
-          const cell = addedRow.getCell(c);
-          const code = String(cell.value || "-").trim();
-          cell.alignment = { horizontal: "center", vertical: "middle" };
-          cell.border = {
-            top: { style: "thin", color: { argb: "FFFFFFFF" } },
-            left: { style: "thin", color: { argb: "FFFFFFFF" } },
-            bottom: { style: "thin", color: { argb: "FFFFFFFF" } },
-            right: { style: "thin", color: { argb: "FFFFFFFF" } },
+      for (let c = 1; c <= colCount; c++) {
+        if (!dayKeySet.has(headers[c - 1])) continue;
+        const cell = addedRow.getCell(c);
+        const code = String(cell.value || "-").trim();
+        cell.alignment = { horizontal: "center", vertical: "middle" };
+        cell.border = {
+          top: { style: "thin", color: { argb: "FFFFFFFF" } },
+          left: { style: "thin", color: { argb: "FFFFFFFF" } },
+          bottom: { style: "thin", color: { argb: "FFFFFFFF" } },
+          right: { style: "thin", color: { argb: "FFFFFFFF" } },
+        };
+        if (code === "P") {
+          cell.fill = {
+            type: "gradient",
+            gradient: "angle",
+            degree: 90,
+            stops: [
+              { position: 0, color: { argb: "FF22C55E" } },
+              { position: 1, color: { argb: "FF15803D" } },
+            ],
           };
-          if (code === "P") {
-            cell.fill = {
-              type: "gradient",
-              gradient: "angle",
-              degree: 90,
-              stops: [
-                { position: 0, color: { argb: "FF22C55E" } },
-                { position: 1, color: { argb: "FF15803D" } },
-              ],
-            };
-            cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
-          } else if (code === "A") {
-            cell.fill = {
-              type: "gradient",
-              gradient: "angle",
-              degree: 90,
-              stops: [
-                { position: 0, color: { argb: "FFEF4444" } },
-                { position: 1, color: { argb: "FFB91C1C" } },
-              ],
-            };
-            cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
-          } else if (code === "H") {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFEF3C7" } };
-            cell.font = { bold: true, size: 9.5, color: { argb: "FFB45309" } };
-          } else if (code === "L") {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDBEAFE" } };
-            cell.font = { bold: true, size: 9.5, color: { argb: "FF1D4ED8" } };
-          } else if (code === "PH") {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF3E8FF" } };
-            cell.font = { bold: true, size: 9, color: { argb: "FF7E22CE" } };
-          } else if (code === "C") {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFCCFBF1" } };
-            cell.font = { bold: true, size: 9.5, color: { argb: "FF0F766E" } };
-          } else if (code === "W") {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F5F9" } };
-            cell.font = { bold: true, size: 9.5, color: { argb: "FF64748B" } };
-          } else {
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8FAFC" } };
-            cell.font = { size: 9.5, color: { argb: "FF9CA3AF" } };
-          }
+          cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
+        } else if (code === "A") {
+          cell.fill = {
+            type: "gradient",
+            gradient: "angle",
+            degree: 90,
+            stops: [
+              { position: 0, color: { argb: "FFEF4444" } },
+              { position: 1, color: { argb: "FFB91C1C" } },
+            ],
+          };
+          cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
+        } else if (code === "H") {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFEF3C7" } };
+          cell.font = { bold: true, size: 9.5, color: { argb: "FF000000" } };
+        } else if (code === "L") {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDBEAFE" } };
+          cell.font = { bold: true, size: 9.5, color: { argb: "FF000000" } };
+        } else if (code === "PH") {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF3E8FF" } };
+          cell.font = { bold: true, size: 9, color: { argb: "FF000000" } };
+        } else if (code === "C") {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFCCFBF1" } };
+          cell.font = { bold: true, size: 9.5, color: { argb: "FF000000" } };
+        } else if (code === "W") {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2E8F0" } };
+          cell.font = { bold: true, size: 9.5, color: { argb: "FF000000" } };
+        } else {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F5F9" } };
+          cell.font = { bold: true, size: 9.5, color: { argb: "FF000000" } };
         }
       }
     });
