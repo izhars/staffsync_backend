@@ -3556,6 +3556,10 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     });
 
     // ── Build rows ──────────────────────────────────────────────────────
+    const daysInMonth = startDate.daysInMonth();
+    const dayKeys = Array.from({ length: daysInMonth }, (_, i) =>
+      String(i + 1).padStart(2, "0")
+    );
     const rows = [];
 
     for (const emp of employees) {
@@ -3579,11 +3583,17 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
       let weeklyOffs = 0;
       let holidaysCount = 0;
       let comboOffUsed = 0;
+      const dayStatuses = {};
+      dayKeys.forEach((dk) => {
+        dayStatuses[dk] = "-";
+      });
 
       let current = startDate.clone();
       while (current.isSameOrBefore(endDate, "day")) {
+        const dayKey = String(current.date()).padStart(2, "0");
         // Skip days before joining
         if (current.isBefore(empDoj, "day")) {
+          dayStatuses[dayKey] = "-";
           current.add(1, "day");
           continue;
         }
@@ -3608,11 +3618,13 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
         if (isComboOff) comboOffUsed++;
 
         const hasRealPunch = !!record?.checkIn?.time;
+        const isFutureDay = current.isAfter(today, "day");
 
         if (isComboOff || isHoliday || isWeekend) {
           // Real punch on an off/holiday/combo day → counts as present (worked).
           if (hasRealPunch) {
             present++;
+            dayStatuses[dayKey] = "P";
             const workHours = record.checkOut?.time
               ? computeWorkHours(record.checkIn.time, record.checkOut.time)
               : getCurrentWorkHours(record);
@@ -3628,17 +3640,26 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
                 lastCheckOut = outT.toDate();
               }
             }
+          } else if (isComboOff) {
+            dayStatuses[dayKey] = "C";
+          } else if (isHoliday) {
+            dayStatuses[dayKey] = "PH";
+          } else {
+            dayStatuses[dayKey] = "W";
           }
         } else if (leaveData) {
           if (leaveData.duration === "half") {
             onLeave += 0.5;
             halfDays++;
+            dayStatuses[dayKey] = "H";
           } else {
             onLeave += 1;
+            dayStatuses[dayKey] = "L";
           }
         } else if (hasRealPunch) {
           // Normal working day, real punch
           present++;
+          dayStatuses[dayKey] = record?.status === "half-day" ? "H" : "P";
 
           const isToday = current.isSame(today, "day");
 
@@ -3673,8 +3694,11 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
               lastCheckOut = outT.toDate();
             }
           }
+        } else if (isFutureDay) {
+          dayStatuses[dayKey] = "-";
         } else {
           absent++;
+          dayStatuses[dayKey] = "A";
         }
 
         current.add(1, "day");
@@ -3718,6 +3742,7 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
           ? moment(lastCheckOut).tz(TIMEZONE).format("DD MMM, hh:mm A")
           : "-",
         "Attendance %": attendancePercent + "%",
+        ...dayStatuses,
       });
     }
 
@@ -3732,25 +3757,40 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
     const headers = Object.keys(rows[0]);
     const colCount = headers.length;
     const wideCols = ["Employee Name", "Email", "First Check-in", "Last Check-out"];
+    const dayKeySet = new Set(dayKeys);
 
     // Define columns with keys FIRST — rows are then added by key, not by position
     worksheet.columns = headers.map((key) => ({
       header: key,
       key,
-      width: wideCols.includes(key) ? 28 : 18,
+      width: dayKeySet.has(key) ? 4.8 : wideCols.includes(key) ? 28 : 18,
     }));
 
-    // ── Row 1: Title (merged across all columns) ────────────────────────
+    // ── Row 1: Title + Row 2: Legend (merged across all columns) ───────
     worksheet.insertRow(1, []); // push auto-generated header down to row 2
+    worksheet.insertRow(2, []); // push auto-generated header down to row 3
     worksheet.mergeCells(1, 1, 1, colCount);
     const titleCell = worksheet.getCell(1, 1);
     titleCell.value = `Monthly Attendance Report - ${startDate.format("MMMM YYYY")}`;
     titleCell.font = { bold: true, size: 18, color: { argb: "FF1E40AF" } };
     titleCell.alignment = { horizontal: "center", vertical: "middle" };
-    worksheet.getRow(1).height = 32;
+    worksheet.getRow(1).height = 30;
 
-    // ── Row 2: Style the auto-generated header row (from `worksheet.columns`) ──
-    const headerRow = worksheet.getRow(2);
+    worksheet.mergeCells(2, 1, 2, colCount);
+    const legendCell = worksheet.getCell(2, 1);
+    legendCell.value =
+      "Legend:  P = Present (Green)  |  A = Absent (Red)  |  H = Half Day  |  L = On Leave  |  W = Weekly Off  |  PH = Holiday  |  C = Combo Off  |  - = Future / Pre-Joining";
+    legendCell.font = { size: 10, italic: true, color: { argb: "FF475569" } };
+    legendCell.alignment = { horizontal: "center", vertical: "middle" };
+    legendCell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FFF8FAFC" },
+    };
+    worksheet.getRow(2).height = 20;
+
+    // ── Row 3: Style the auto-generated header row (from `worksheet.columns`) ──
+    const headerRow = worksheet.getRow(3);
     headerRow.height = 24;
     headerRow.eachCell({ includeEmpty: true }, (cell) => {
       cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
@@ -3769,13 +3809,69 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
       };
     });
 
-    // ── Rows 3+: Data — add by KEY, matching worksheet.columns ──────────
+    // ── Rows 4+: Data — add by KEY and style day-wise badges ───────────
+    const dayColStartIdx = headers.findIndex((h) => dayKeySet.has(h)) + 1;
     rows.forEach((row) => {
-      worksheet.addRow(row); // object keyed by header name — safe regardless of header order
+      const addedRow = worksheet.addRow(row);
+      addedRow.height = 22;
+      if (dayColStartIdx > 0) {
+        for (let c = dayColStartIdx; c <= colCount; c++) {
+          const cell = addedRow.getCell(c);
+          const code = String(cell.value || "-").trim();
+          cell.alignment = { horizontal: "center", vertical: "middle" };
+          cell.border = {
+            top: { style: "thin", color: { argb: "FFFFFFFF" } },
+            left: { style: "thin", color: { argb: "FFFFFFFF" } },
+            bottom: { style: "thin", color: { argb: "FFFFFFFF" } },
+            right: { style: "thin", color: { argb: "FFFFFFFF" } },
+          };
+          if (code === "P") {
+            cell.fill = {
+              type: "gradient",
+              gradient: "angle",
+              degree: 90,
+              stops: [
+                { position: 0, color: { argb: "FF22C55E" } },
+                { position: 1, color: { argb: "FF15803D" } },
+              ],
+            };
+            cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
+          } else if (code === "A") {
+            cell.fill = {
+              type: "gradient",
+              gradient: "angle",
+              degree: 90,
+              stops: [
+                { position: 0, color: { argb: "FFEF4444" } },
+                { position: 1, color: { argb: "FFB91C1C" } },
+              ],
+            };
+            cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
+          } else if (code === "H") {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFEF3C7" } };
+            cell.font = { bold: true, size: 9.5, color: { argb: "FFB45309" } };
+          } else if (code === "L") {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDBEAFE" } };
+            cell.font = { bold: true, size: 9.5, color: { argb: "FF1D4ED8" } };
+          } else if (code === "PH") {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF3E8FF" } };
+            cell.font = { bold: true, size: 9, color: { argb: "FF7E22CE" } };
+          } else if (code === "C") {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFCCFBF1" } };
+            cell.font = { bold: true, size: 9.5, color: { argb: "FF0F766E" } };
+          } else if (code === "W") {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F5F9" } };
+            cell.font = { bold: true, size: 9.5, color: { argb: "FF64748B" } };
+          } else {
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8FAFC" } };
+            cell.font = { size: 9.5, color: { argb: "FF9CA3AF" } };
+          }
+        }
+      }
     });
 
-    // Freeze title + header rows
-    worksheet.views = [{ state: "frozen", ySplit: 2 }];
+    // Freeze title + legend + header rows
+    worksheet.views = [{ state: "frozen", ySplit: 3 }];
     // ── Output ──────────────────────────────────────────────────────────
     const empSuffix = req.query.employeeId && employees.length === 1
       ? `_${employees[0].employeeId || employees[0].firstName}`
