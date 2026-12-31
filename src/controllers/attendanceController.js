@@ -3716,7 +3716,6 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
         Department: emp.department?.name || "N/A",
         Designation: emp.designation || "N/A",
         Email: emp.email || "-",
-        ...dayStatuses,
         Month: startDate.format("MMMM YYYY"),
         "Total Days": startDate.daysInMonth(),
         "Working Days": workableDays.toFixed(1),
@@ -3743,6 +3742,7 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
           ? moment(lastCheckOut).tz(TIMEZONE).format("DD MMM, hh:mm A")
           : "-",
         "Attendance %": attendancePercent + "%",
+        ...dayStatuses,
       });
     }
 
