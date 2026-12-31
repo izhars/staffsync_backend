@@ -3754,7 +3754,34 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
       `Attendance - ${startDate.format("MMM YYYY")}`
     );
 
-    const headers = Object.keys(rows[0]);
+    const summaryHeaders = [
+      "Emp ID",
+      "Employee Name",
+      "Department",
+      "Designation",
+      "Email",
+      "Month",
+      "Total Days",
+      "Working Days",
+      "Present",
+      "Half Days",
+      "Absent",
+      "On Leave",
+      "Weekly Offs",
+      "Holidays",
+      "Combo Off Used",
+      "Late Arrivals",
+      "Late By (Mins)",
+      "Short Attendance",
+      "Short By (Mins)",
+      "Total Work Hours",
+      "Avg Hours/Present Day",
+      "Overtime Hours",
+      "First Check-in",
+      "Last Check-out",
+      "Attendance %",
+    ];
+    const headers = [...summaryHeaders, ...dayKeys];
     const colCount = headers.length;
     const wideCols = ["Employee Name", "Email", "First Check-in", "Last Check-out"];
     const dayKeySet = new Set(dayKeys);
@@ -3809,9 +3836,9 @@ exports.exportMonthlyAttendanceExcel = async (req, res) => {
       };
     });
 
-    // ── Rows 4+: Data — add by KEY and style day-wise badges ───────────
+    // ── Rows 4+: Data — add in exact `headers` order and style day-wise badges ──
     rows.forEach((row) => {
-      const addedRow = worksheet.addRow(row);
+      const addedRow = worksheet.addRow(headers.map((h) => row[h]));
       addedRow.height = 22;
       for (let c = 1; c <= colCount; c++) {
         if (!dayKeySet.has(headers[c - 1])) continue;
