@@ -3,6 +3,7 @@ const PRIVATE_LAN_ORIGIN_RE =
   /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/i;
 
 const TRYCLOUDFLARE_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i;
+const AMPLIFY_RE = /^https:\/\/([a-z0-9-]+\.)*amplifyapp\.com$/i;
 
 const extraOrigins = String(process.env.CORS_ORIGINS || '')
   .split(',')
@@ -25,6 +26,7 @@ const isAllowedOrigin = (origin) => {
   if (allowedOrigins.includes(origin)) return true;
   if (PRIVATE_LAN_ORIGIN_RE.test(origin)) return true;
   if (TRYCLOUDFLARE_RE.test(origin)) return true;
+  if (AMPLIFY_RE.test(origin)) return true;
   return false;
 };
 
