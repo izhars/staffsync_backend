@@ -152,14 +152,12 @@ const initChat = (io) => {
             isOnline: true,
             lastSeen: null,
             lastActive: new Date(),
-            $push: {
-                socketIds: {
-                    socketId: socket.id,
-                    connectedAt: new Date(),
-                    userAgent: socket.handshake.headers['user-agent'] || null,
-                    platform: socket.handshake.auth?.platform || null
-                }
-            }
+            socketIds: [{
+                socketId: socket.id,
+                connectedAt: new Date(),
+                userAgent: socket.handshake.headers['user-agent'] || null,
+                platform: socket.handshake.auth?.platform || null
+            }]
         }, { new: true })
             .then(updatedUser => {
                 console.log(`📊 User ${fullName} online status updated:`, {
@@ -1269,7 +1267,8 @@ const initChat = (io) => {
                     await User.findByIdAndUpdate(userId, {
                         lastSeen: new Date(),
                         isOnline: false,
-                        lastActive: new Date()
+                        lastActive: new Date(),
+                        socketIds: []
                     }).catch(console.error);
 
                     console.log(`👋 ${userName} is now offline`);
