@@ -58,15 +58,26 @@ async function getActiveNonAdminEmployees() {
   return User.find({
     isActive: true,
     role: { $nin: ADMIN_ROLES },
-  }).select('_id').lean();
+  }).select('_id weekendType').lean();
+}
+
+function isEmployeeWeekendToday(emp, nowIST = moment().tz('Asia/Kolkata')) {
+  const day = nowIST.day(); // 0 = Sunday, 6 = Saturday
+  const weekendType = emp?.weekendType || 'sunday';
+  if (weekendType === 'none') return false;
+  if (weekendType === 'sunday') return day === 0;
+  if (weekendType === 'saturday_sunday') return day === 0 || day === 6;
+  return false;
 }
 
 async function getEmployeesForMorningPunchIn() {
-  const today = moment().tz('Asia/Kolkata').startOf('day').toDate();
+  const nowIST = moment().tz('Asia/Kolkata');
+  const today = nowIST.clone().startOf('day').toDate();
   const employees = await getActiveNonAdminEmployees();
   const toNotify = [];
 
   for (const emp of employees) {
+    if (isEmployeeWeekendToday(emp, nowIST)) continue;
     if (await isEmployeeOnLeave(emp._id)) continue;
     const att = await Attendance.findOne({ employee: emp._id, date: today }).lean();
     if (!att || !att.checkIn?.time) toNotify.push(emp._id);
@@ -75,11 +86,13 @@ async function getEmployeesForMorningPunchIn() {
 }
 
 async function getEmployeesForEveningPunchOut() {
-  const today = moment().tz('Asia/Kolkata').startOf('day').toDate();
+  const nowIST = moment().tz('Asia/Kolkata');
+  const today = nowIST.clone().startOf('day').toDate();
   const employees = await getActiveNonAdminEmployees();
   const toNotify = [];
 
   for (const emp of employees) {
+    if (isEmployeeWeekendToday(emp, nowIST)) continue;
     if (await isEmployeeOnLeave(emp._id)) continue;
     const att = await Attendance.findOne({ employee: emp._id, date: today }).lean();
     const hasOpenPunch = Boolean(att?.checkIn?.time && !att?.checkOut?.time);

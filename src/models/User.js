@@ -173,7 +173,6 @@ const userSchema = new mongoose.Schema(
     employeeType: {
       type: String,
       enum: ['office', 'site'],
-      default: 'office',
       index: true,
     },
     client: { type: String, trim: true, default: '' },
@@ -622,8 +621,10 @@ userSchema.pre('save', function (next) {
     return next();
   }
 
-  // Auto-detect Office ('SCAIPLH') vs Site ('SCAIPLS') from employeeId prefix
-  this.employeeType = resolveEmployeeType(this.employeeId);
+  // Auto-detect Office ('SCAIPLH') vs Site ('SCAIPLS') from employeeId prefix only if not explicitly set
+  if (!this.employeeType || !['office', 'site'].includes(this.employeeType)) {
+    this.employeeType = resolveEmployeeType(this.employeeId);
+  }
   if (this.employeeType === 'site') {
     this.weekendType = 'none';
   } else if (!this.weekendType || this.weekendType === 'none') {

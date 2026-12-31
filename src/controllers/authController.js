@@ -358,6 +358,18 @@ exports.register = asyncHandler(async (req, res) => {
   await user.save();
 
   try {
+    const { assignEmployeesToGroupHelper } = require('./geoFenceController');
+    const requestedGroup = String(req.body?.geoFenceGroup || '').toUpperCase().trim();
+    if (['IHMCL', 'NON_IHMCL', 'OFFICE'].includes(requestedGroup)) {
+      await assignEmployeesToGroupHelper(orgId, [user._id], requestedGroup, 'add');
+    } else if (!requestedGroup && user.employeeType === 'office') {
+      await assignEmployeesToGroupHelper(orgId, [user._id], 'OFFICE', 'add');
+    }
+  } catch (geoErr) {
+    console.warn('Geo-fence group auto-assign failed:', geoErr.message);
+  }
+
+  try {
     if ([ACCESS_ROLES.HR_ADMIN, ACCESS_ROLES.SUPER_ADMIN].includes(creatorRole) && user.email) {
       await emailService.sendWelcomeEmail(user, password);
     }

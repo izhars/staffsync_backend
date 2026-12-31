@@ -364,14 +364,28 @@ const syncYearEndCasualReset = async (user, { force = false, now = new Date() } 
   }
 
   const prevCasual = Number(user.leaveBalance?.casual || 0);
+  const prevCombo = Number(user.leaveBalance?.combo || 0);
   if (!user.leaveBalance) {
     user.leaveBalance = { casual: 0, combo: 0 };
   }
   user.leaveBalance.casual = 0;
+  user.leaveBalance.combo = 0;
   user.lastCasualResetYear = currentYear;
 
+  const yearStart = moment.tz({ year: currentYear, month: 0, day: 1 }, TZ).startOf('day').toDate();
+  await ComboOff.updateMany(
+    {
+      employee: user._id,
+      status: 'approved',
+      isCredited: true,
+      usedInLeave: null,
+      workDate: { $lt: yearStart },
+    },
+    { $set: { isCredited: false } }
+  );
+
+  if (!Array.isArray(user.leaveHistory)) user.leaveHistory = [];
   if (prevCasual > 0) {
-    if (!Array.isArray(user.leaveHistory)) user.leaveHistory = [];
     user.leaveHistory.push({
       action: 'reset',
       leaveType: 'casual',
@@ -381,11 +395,21 @@ const syncYearEndCasualReset = async (user, { force = false, now = new Date() } 
       performedAt: now,
     });
   }
+  if (prevCombo > 0) {
+    user.leaveHistory.push({
+      action: 'reset',
+      leaveType: 'combo',
+      amount: prevCombo,
+      balanceAfter: { ...(user.leaveBalance.toObject?.() ?? user.leaveBalance) },
+      reason: `Year-end lapse — ${prevCombo} unused combo-off leave(s) expired on Dec 31 (no carry-forward)`,
+      performedAt: now,
+    });
+  }
 
   if (typeof user.save === 'function') {
     await user.save({ validateBeforeSave: false });
   }
-  return prevCasual > 0;
+  return prevCasual > 0 || prevCombo > 0;
 };
 
 module.exports = {

@@ -50,6 +50,38 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: staffsync-tunnel
+    restart: always
+    command: ["tunnel", "--no-autoupdate", "--url", "http://api:7000"]
+    depends_on:
+      - api
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  tunnel-sync:
+    image: staffsync-backend-api:latest
+    container_name: staffsync-tunnel-sync
+    restart: always
+    user: "0:0"
+    env_file:
+      - .env
+    command: ["node", "scripts/syncTunnelToSupabase.js", "--watch"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - api
+      - tunnel
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Optional local MongoDB (only starts with: docker compose --profile local-mongo up -d)
   mongo:
     image: mongo:7.0

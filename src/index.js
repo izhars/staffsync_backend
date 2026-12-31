@@ -55,6 +55,7 @@ const routes = [
   { path: '/dev', router: require('./routes/devRoutes') },
   { path: '/notifications-preferences', router: require('./routes/notificationPrefrenceRoutes') },
   { path: '/apk', router: require('./routes/apkRoutes') },
+  { path: '/quotes', router: require('./routes/quoteRoutes') },
 
   { path: '/expenses', router: require('./routes/expenseRoutes') },
   { path: '/expense-categories', router: require('./routes/expenseCategoryRoutes') },

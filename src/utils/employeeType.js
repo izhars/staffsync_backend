@@ -14,6 +14,11 @@ const EMPLOYEE_TYPE_PREFIXES = {
 function resolveEmployeeType(userOrId) {
   if (!userOrId) return 'office';
 
+  if (typeof userOrId === 'object' && userOrId.employeeType) {
+    const t = String(userOrId.employeeType).toLowerCase().trim();
+    if (t === 'site' || t === 'office') return t;
+  }
+
   const rawId =
     typeof userOrId === 'string'
       ? userOrId
@@ -25,11 +30,6 @@ function resolveEmployeeType(userOrId) {
   }
   if (normalizedId.startsWith(EMPLOYEE_TYPE_PREFIXES.office)) {
     return 'office';
-  }
-
-  if (typeof userOrId === 'object' && userOrId.employeeType) {
-    const t = String(userOrId.employeeType).toLowerCase();
-    if (t === 'site' || t === 'office') return t;
   }
 
   return 'office';

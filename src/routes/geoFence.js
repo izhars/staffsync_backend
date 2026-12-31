@@ -19,6 +19,7 @@ const {
   checkLocation,
   getAssignableUsers,
   updateAssignees,
+  bulkAssignGroup,
 } = require('../controllers/geoFenceController');
 
 // All routes below require authentication
@@ -34,6 +35,7 @@ router.post('/check', checkLocation);
 // Assignee picker data (HR only)
 // ─────────────────────────────────────────────
 router.get('/assignable-users', hrAdminAndAbove, getAssignableUsers);
+router.post('/assign-group', hrAdminAndAbove, bulkAssignGroup);
 
 // ─────────────────────────────────────────────
 // Location collection

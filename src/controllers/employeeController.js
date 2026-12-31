@@ -482,8 +482,11 @@ exports.createEmployee = asyncHandler(async (req, res) => {
     employeeData.organization = orgId;
   }
 
-  // Enforce employeeType ('office' | 'site') from employeeId prefix
-  const resolvedType = resolveEmployeeType(employeeData.employeeId);
+  // Use explicit employeeType ('office' | 'site') if provided, else infer from employeeId prefix
+  const explicitType = ['office', 'site'].includes(String(employeeData.employeeType || '').toLowerCase())
+    ? String(employeeData.employeeType).toLowerCase()
+    : null;
+  const resolvedType = explicitType || resolveEmployeeType(employeeData.employeeId);
   employeeData.employeeType = resolvedType;
   if (resolvedType === 'site') {
     if (
@@ -527,6 +530,18 @@ exports.createEmployee = asyncHandler(async (req, res) => {
 
   // Model should hash password. If not, hash here before create.
   const employee = await User.create(employeeData);
+
+  try {
+    const { assignEmployeesToGroupHelper } = require('./geoFenceController');
+    const requestedGroup = String(req.body?.geoFenceGroup || '').toUpperCase().trim();
+    if (['IHMCL', 'NON_IHMCL', 'OFFICE'].includes(requestedGroup)) {
+      await assignEmployeesToGroupHelper(orgId, [employee._id], requestedGroup, 'add');
+    } else if (!requestedGroup && employee.employeeType === 'office') {
+      await assignEmployeesToGroupHelper(orgId, [employee._id], 'OFFICE', 'add');
+    }
+  } catch (geoErr) {
+    console.warn('Geo-fence group auto-assign failed:', geoErr.message);
+  }
 
   if (employee.department) {
     await Department.findByIdAndUpdate(employee.department, {
@@ -636,7 +651,10 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
   delete updateData.profileAuditHistory;
 
   const targetEmployeeId = updateData.employeeId || employee.employeeId;
-  const resolvedType = resolveEmployeeType(targetEmployeeId);
+  const explicitType = ['office', 'site'].includes(String(updateData.employeeType || '').toLowerCase())
+    ? String(updateData.employeeType).toLowerCase()
+    : null;
+  const resolvedType = explicitType || employee.employeeType || resolveEmployeeType(targetEmployeeId);
   updateData.employeeType = resolvedType;
   if (resolvedType === 'site') {
     if (
@@ -644,12 +662,34 @@ exports.updateEmployee = asyncHandler(async (req, res) => {
       updateData.weekendType === 'saturday_sunday'
     ) {
       throw new AppError(
-        'Site employees (SCAIPLS) cannot be assigned Sunday Off or Saturday-Sunday Off.',
+        'Site employees cannot be assigned Sunday Off or Saturday-Sunday Off.',
         400,
         { code: 'SITE_WEEKEND_OFF_NOT_ALLOWED' }
       );
     }
     updateData.weekendType = 'none';
+  } else if (
+    resolvedType === 'office' &&
+    employee.employeeType === 'site' &&
+    (!updateData.weekendType || updateData.weekendType === 'none')
+  ) {
+    updateData.weekendType = 'sunday';
+  }
+
+  const requestedGeoFenceGroup = String(updateData.geoFenceGroup || '').toUpperCase().trim();
+  delete updateData.geoFenceGroup;
+  if (['IHMCL', 'NON_IHMCL', 'OFFICE'].includes(requestedGeoFenceGroup)) {
+    try {
+      const { assignEmployeesToGroupHelper } = require('./geoFenceController');
+      await assignEmployeesToGroupHelper(
+        employee.organization || getTenantId(req),
+        [employee._id],
+        requestedGeoFenceGroup,
+        'replace'
+      );
+    } catch (geoErr) {
+      console.warn('Geo-fence group update failed:', geoErr.message);
+    }
   }
   if (updateData.role) {
     const actorRole = normalizeRoleName(req.user.role);

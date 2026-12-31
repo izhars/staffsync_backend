@@ -16,6 +16,12 @@ const geoFenceLocationSchema = new mongoose.Schema({
     enum: ['office', 'site', 'warehouse', 'client', 'highway', 'polyline', 'other'],
     default: 'office',
   },
+  clientGroup: {
+    type: String,
+    enum: ['IHMCL', 'NON_IHMCL', 'OFFICE', 'OTHER'],
+    default: 'OTHER',
+    index: true,
+  },
   shape: {
     type: String,
     enum: ['circle', 'polyline'],

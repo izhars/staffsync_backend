@@ -215,17 +215,13 @@ exports.deleteVersion = async (req, res, next) => {
     const apk = await ApkVersion.findById(req.params.id);
     if (!apk) return next(new AppError('APK version not found', 404));
 
-    if (apk.isPublished) {
-      return next(new AppError('Unpublish/replace the published version before deleting it', 400));
-    }
-
     try {
       await deleteApkFile(apk.fileName);
     } catch (e) {
       console.warn('[APK] File delete failed:', e.message);
     }
 
-    await apk.deleteOne();
+    await ApkVersion.findByIdAndDelete(apk._id);
     res.status(200).json({ success: true, message: 'APK version deleted' });
   } catch (err) {
     next(err);

@@ -10,6 +10,7 @@ const GeoFenceLocation = require('../models/GeoFenceLocation');
 const moment = require('moment-timezone');
 const RestrictedHolidayUsage = require('../models/RestrictedHolidayUsage');
 const { isWithinAnyGeoFence } = require('../utils/geoFence');
+const { isSiteEmployee } = require('../utils/employeeType');
 const { ACCESS_ROLES, NON_ADMIN_ROLES } = require('../constants/roles');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { isSystemAdmin } = require('../constants/managerPermissions');
@@ -71,8 +72,11 @@ function resolveFacePunchPolicy({ req, user, verification, hasCoords, faceFallba
     };
   }
 
+  const isSite = isSiteEmployee(user);
   const needsMobileFace =
-    verification.punchedFrom === 'mobile' && !PRIVILEGED_ROLES.includes(user.role);
+    verification.punchedFrom === 'mobile' &&
+    isSite &&
+    !PRIVILEGED_ROLES.includes(user.role);
 
   if (!needsMobileFace) {
     return { ok: true, requiresFace: false, isFallbackPunch: false, fallbackReason: null, fallbackSource: null };
@@ -130,7 +134,7 @@ exports.checkIn = async (req, res) => {
 
     // ── 0. Fetch user with shift & organization in ONE query ────────────────
     const user = await User.findById(req.user.id)
-      .select('weekendType department role organization shift faceBypassUntil faceBypassReason')
+      .select('weekendType department role organization shift employeeType employeeId faceBypassUntil faceBypassReason')
       .populate('shift')
       .lean();
     if (!user) {
@@ -630,7 +634,7 @@ exports.checkOut = async (req, res) => {
 
     // ── 0. Fetch user with department, role, organization, shift in ONE query ─
     const user = await User.findById(req.user.id)
-      .select('department role organization shift faceBypassUntil faceBypassReason')
+      .select('department role organization shift employeeType employeeId faceBypassUntil faceBypassReason')
       .populate('shift')
       .lean();
     if (!user) {

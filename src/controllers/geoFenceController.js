@@ -412,18 +412,20 @@ exports.getMyLocations = async (req, res) => {
     const deptId = user?.department;
 
     const locations = await GeoFenceLocation.find({ isActive: true, ...tenantFilter })
-      .select('name type shape address latitude longitude radiusMeters polylinePoints corridorWidthMeters')
+      .select('name type shape address latitude longitude radiusMeters polylinePoints corridorWidthMeters allowedDepartments allowedEmployees')
       .lean();
 
-    const available = locations.filter((loc) => {
-      const noDept = !loc.allowedDepartments || loc.allowedDepartments.length === 0;
-      const noEmp  = !loc.allowedEmployees  || loc.allowedEmployees.length === 0;
-      if (noDept && noEmp) return true;
-      if (loc.allowedEmployees?.some((id) => id.toString() === userId.toString())) return true;
-      if (deptId && loc.allowedDepartments?.some((id) => id.toString() === deptId.toString()))
-        return true;
-      return false;
-    });
+    const available = locations
+      .filter((loc) => {
+        const noDept = !loc.allowedDepartments || loc.allowedDepartments.length === 0;
+        const noEmp  = !loc.allowedEmployees  || loc.allowedEmployees.length === 0;
+        if (noDept && noEmp) return true;
+        if (loc.allowedEmployees?.some((id) => id.toString() === userId.toString())) return true;
+        if (deptId && loc.allowedDepartments?.some((id) => id.toString() === deptId.toString()))
+          return true;
+        return false;
+      })
+      .map(({ allowedDepartments, allowedEmployees, ...rest }) => rest);
 
     res.status(200).json({
       success: true,
@@ -575,6 +577,92 @@ exports.updateAssignees = async (req, res) => {
       success: true,
       message: 'Assignees updated successfully',
       location: populated,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Shared helper: assign employeeIds to all active locations in a clientGroup
+exports.assignEmployeesToGroupHelper = async (orgId, employeeIds, group, mode = 'add') => {
+  const validGroups = ['IHMCL', 'NON_IHMCL', 'OFFICE'];
+  if (!validGroups.includes(group) || !Array.isArray(employeeIds) || employeeIds.length === 0) {
+    return { updatedCount: 0, matchedLocations: 0 };
+  }
+
+  const tenantFilter = orgId ? { organization: orgId } : {};
+
+  if (mode === 'replace') {
+    await GeoFenceLocation.updateMany(
+      { ...tenantFilter, clientGroup: { $ne: group } },
+      { $pull: { allowedEmployees: { $in: employeeIds } } }
+    );
+  }
+
+  const targets = await GeoFenceLocation.find({
+    ...tenantFilter,
+    isActive: true,
+    clientGroup: group,
+  }).select('_id allowedEmployees');
+
+  let updatedCount = 0;
+  for (const loc of targets) {
+    const existing = new Set((loc.allowedEmployees || []).map((id) => String(id)));
+    let changed = false;
+    for (const eid of employeeIds) {
+      if (!existing.has(String(eid))) {
+        loc.allowedEmployees.push(eid);
+        existing.add(String(eid));
+        changed = true;
+      }
+    }
+    if (changed) {
+      await loc.save();
+      updatedCount += 1;
+    }
+  }
+
+  return { updatedCount, matchedLocations: targets.length };
+};
+
+// @desc    Bulk assign employees to all locations in a group (IHMCL | NON_IHMCL | OFFICE)
+// @route   POST /api/geo-fence/assign-group
+// @access  HR Admin / Super Admin
+exports.bulkAssignGroup = async (req, res) => {
+  try {
+    const tenantFilter = getTenantFilter(req);
+    const orgId = tenantFilter.organization || req.user?.organization;
+    const { employeeIds, group, mode = 'add' } = req.body;
+
+    if (!['IHMCL', 'NON_IHMCL', 'OFFICE'].includes(group)) {
+      return res.status(400).json({
+        success: false,
+        message: 'group must be one of: IHMCL, NON_IHMCL, OFFICE',
+      });
+    }
+
+    const ids = normalizeIdArray(employeeIds);
+    if (ids.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one employeeId is required',
+      });
+    }
+
+    const check = await validateIdsExist(User, ids);
+    if (!check.ok) {
+      return res.status(400).json({
+        success: false,
+        message: `Unknown employee id(s): ${check.missing.join(', ')}`,
+      });
+    }
+
+    const result = await exports.assignEmployeesToGroupHelper(orgId, ids, group, mode);
+
+    res.status(200).json({
+      success: true,
+      message: `Assigned ${ids.length} employee(s) to ${result.matchedLocations} ${group} location(s)`,
+      ...result,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

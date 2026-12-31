@@ -9,10 +9,13 @@
  *   node scripts/syncTunnelToSupabase.js --url https://xxx.trycloudflare.com
  */
 require('dotenv').config();
+const fs = require('fs');
+const http = require('http');
 const { execSync } = require('child_process');
 const { createClient } = require('@supabase/supabase-js');
 
 const CONTAINER_NAME = process.env.TUNNEL_CONTAINER || 'staffsync-tunnel';
+const DOCKER_SOCK = '/var/run/docker.sock';
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
@@ -23,11 +26,36 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-function getUrlFromDockerLogs() {
-  const logs = execSync(`docker logs ${CONTAINER_NAME} --tail 100 2>&1`, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
+function fetchLogsViaSocket(container) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath: DOCKER_SOCK,
+        path: `/containers/${encodeURIComponent(container)}/logs?stdout=1&stderr=1&tail=150`,
+        method: 'GET',
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(5000, () => req.destroy(new Error('Docker socket timeout')));
+    req.end();
   });
+}
+
+async function getUrlFromDockerLogs() {
+  let logs = '';
+  if (fs.existsSync(DOCKER_SOCK)) {
+    logs = await fetchLogsViaSocket(CONTAINER_NAME);
+  } else {
+    logs = execSync(`docker logs ${CONTAINER_NAME} --tail 100 2>&1`, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
   const matches = logs.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi);
   if (!matches || matches.length === 0) return null;
   return matches[matches.length - 1].replace(/\/+$/, '');
@@ -36,7 +64,7 @@ function getUrlFromDockerLogs() {
 let lastSynced = null;
 
 async function syncOnce(explicitUrl) {
-  const url = explicitUrl || getUrlFromDockerLogs();
+  const url = explicitUrl || (await getUrlFromDockerLogs());
   if (!url) {
     console.log(`[tunnel-sync] No trycloudflare URL found in ${CONTAINER_NAME} logs yet.`);
     return false;
