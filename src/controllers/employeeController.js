@@ -38,9 +38,40 @@ const parsePagination = (page, limit, defaultLimit = 10) => {
 
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const buildPhoneConditions = (raw) => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length < 4) return [];
+  const candidates = new Set([digits]);
+  if (digits.length > 10 && digits.startsWith('91')) {
+    candidates.add(digits.slice(2));
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    candidates.add(digits.slice(1));
+  }
+  if (digits.length === 10) {
+    candidates.add(`91${digits}`);
+  }
+  return Array.from(candidates).map((c) => ({
+    phone: { $regex: escapeRegex(c), $options: 'i' },
+  }));
+};
+
 const buildSearchFilter = (search) => {
   const trimmed = String(search || '').trim();
   if (!trimmed) return null;
+
+  const isPhoneLike = /^[\d\s+\-()]+$/.test(trimmed) && trimmed.replace(/\D/g, '').length >= 4;
+  if (isPhoneLike) {
+    const phoneConds = buildPhoneConditions(trimmed);
+    const rx = { $regex: escapeRegex(trimmed), $options: 'i' };
+    return {
+      $or: [
+        ...phoneConds,
+        { employeeId: rx },
+      ],
+    };
+  }
+
   const tokens = trimmed.split(/\s+/).filter(Boolean);
   if (tokens.length <= 1) {
     const rx = { $regex: escapeRegex(trimmed), $options: 'i' };
@@ -51,6 +82,8 @@ const buildSearchFilter = (search) => {
         { email: rx },
         { employeeId: rx },
         { designation: rx },
+        { phone: rx },
+        ...buildPhoneConditions(trimmed),
       ],
     };
   }
@@ -64,6 +97,8 @@ const buildSearchFilter = (search) => {
           { email: rx },
           { employeeId: rx },
           { designation: rx },
+          { phone: rx },
+          ...buildPhoneConditions(tok),
         ],
       };
     }),
