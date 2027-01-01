@@ -1,11 +1,15 @@
 const express = require('express');
 const router = express.Router();
+const { protect, superAdminOnly } = require('../middleware/auth');
 const { 
     debugUserConnection, 
     getConnectionStats,
     getOnlineUsers,
     isUserOnline 
 } = require('../socket/chat');
+
+router.use(protect);
+router.use(superAdminOnly);
 
 // Get all connection statistics
 router.get('/connections', async (req, res) => {

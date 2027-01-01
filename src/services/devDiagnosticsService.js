@@ -6,7 +6,7 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const Session = require('../models/Session');
-const { getSupabaseClient, SUPABASE_BUCKET } = require('../config/supabase');
+// Removed eager Supabase import; loaded lazily only if DB_PROVIDER=supabase
 
 const pkg = (() => {
   try {
@@ -209,6 +209,7 @@ const getDatabaseDiagnostics = async () => {
 
   if (provider === 'supabase') {
     try {
+      const { getSupabaseClient, SUPABASE_BUCKET } = require('../config/supabase');
       const client = getSupabaseClient();
       const { error: dbErr } = await client.from('users').select('id').limit(1);
       if (dbErr) throw new Error(dbErr.message);

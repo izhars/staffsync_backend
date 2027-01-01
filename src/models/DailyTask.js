@@ -59,9 +59,9 @@ const taskSchema = new mongoose.Schema({
 });
 
 // Calculate total time before saving
-taskSchema.pre('save', function(next) {
+taskSchema.pre('save', function() {
   this.totalTime = this.tasks.reduce((total, task) => total + task.timeSpent, 0);
-  next();
+  
 });
 
 // Compound index for user and date

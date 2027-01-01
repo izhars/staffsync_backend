@@ -7,13 +7,13 @@ const Organization = require('../models/Organization');
 const Notification = require('../models/Notification');
 const emailService = require('../services/emailService');
 const { generateOfferLetterHtml } = require('../utils/offerLetterGenerator');
-const { getSupabaseClient } = require('../config/supabase');
+const { uploadToMediaStorage } = require('../middleware/upload');
 const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { resolveEmployeeType, EMPLOYEE_TYPE_PREFIXES } = require('../utils/employeeType');
 
-const PRIVATE_BUCKET = process.env.SUPABASE_PRE_ONBOARDING_BUCKET || 'SCAIL HRMS-pre-onboarding';
+const PRIVATE_BUCKET = 'local-media-share';
 const TOKEN_TTL_DAYS = parseInt(process.env.PRE_ONBOARDING_TOKEN_DAYS || '14', 10);
 const SIGNED_URL_TTL_SEC = 3600; // 1 hour
 
@@ -70,70 +70,33 @@ const decryptToken = (payload) => {
   }
 };
 
-// ── Private Supabase Storage Helpers ────────────────────────────
-const ensurePrivateBucket = async () => {
-  const client = getSupabaseClient();
-  const { data: existing } = await client.storage.getBucket(PRIVATE_BUCKET);
-  if (existing) return client;
-  const { error } = await client.storage.createBucket(PRIVATE_BUCKET, {
-    public: false,
-    fileSizeLimit: 15728640, // 15 MB
-  });
-  if (error && !String(error.message).toLowerCase().includes('already exists')) {
-    throw new AppError(`Storage setup failed: ${error.message}`, 500);
-  }
-  return client;
-};
-
+// ── Private Media Share Storage Helpers ─────────────────────────
 const uploadPrivateDocument = async (file, orgId, candidateId, docType) => {
-  const client = await ensurePrivateBucket();
   const ext = path.extname(file.originalname || '') || '.pdf';
   const safeBase = path
     .basename(file.originalname || docType, ext)
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 40);
-  const storagePath = `org_${orgId || 'default'}/${candidateId}/${docType}_${Date.now()}_${safeBase}${ext}`;
-
-  const { error } = await client.storage
-    .from(PRIVATE_BUCKET)
-    .upload(storagePath, file.buffer, {
-      contentType: file.mimetype || 'application/octet-stream',
-      upsert: true,
-    });
-
-  if (error) {
-    throw new AppError(`Document upload failed: ${error.message}`, 500);
-  }
-  return { storageBucket: PRIVATE_BUCKET, storagePath };
+  const folder = `documents/pre_onboarding/org_${orgId || 'default'}/${candidateId}`;
+  const uploaded = await uploadToMediaStorage(file.buffer, 'onboarding', {
+    folder,
+    public_id: `${docType}_${Date.now()}_${safeBase}`,
+    originalFilename: file.originalname,
+  });
+  return { storageBucket: PRIVATE_BUCKET, storagePath: uploaded.publicId };
 };
 
 const signDocuments = async (docs = []) => {
   if (!Array.isArray(docs) || docs.length === 0) return [];
-  let client = null;
-  try {
-    client = getSupabaseClient();
-  } catch (_) {
-    client = null;
-  }
-
-  return Promise.all(
-    docs.map(async (d) => {
-      const obj = d.toObject ? d.toObject() : { ...d };
-      let signedUrl = '';
-      if (client && obj.storageBucket && obj.storagePath) {
-        try {
-          const { data } = await client.storage
-            .from(obj.storageBucket)
-            .createSignedUrl(obj.storagePath, SIGNED_URL_TTL_SEC);
-          signedUrl = data?.signedUrl || '';
-        } catch (_) {}
-      }
-      return {
-        ...obj,
-        signedUrl,
-      };
-    })
-  );
+  const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  return docs.map((d) => {
+    const obj = d.toObject ? d.toObject() : { ...d };
+    const cleanPath = String(obj.storagePath || '').replace(/^\/+/, '');
+    const signedUrl = cleanPath
+      ? (publicBase ? `${publicBase}/uploads/${cleanPath}` : `/uploads/${cleanPath}`)
+      : '';
+    return { ...obj, signedUrl };
+  });
 };
 
 // Recompute candidate status from requiredDocuments + documents

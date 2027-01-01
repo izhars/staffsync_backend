@@ -1,6 +1,7 @@
 // socket/notifications.js
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { parseCookies } = require('../utils/authCookies');
 
 let nsInstance = null;
 
@@ -23,9 +24,11 @@ function initNotificationSocket(io) {
   // JWT auth middleware for this namespace only
   nsInstance.use(async (socket, next) => {
     try {
+      const cookies = parseCookies(socket.handshake);
       const token =
         socket.handshake.auth?.token ||
-        socket.handshake.headers?.authorization?.replace('Bearer ', '');
+        socket.handshake.headers?.authorization?.replace('Bearer ', '') ||
+        cookies.staffsync_token;
 
       if (!token) {
         console.warn('[notif-socket] no token provided');

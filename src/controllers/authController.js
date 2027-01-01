@@ -18,6 +18,7 @@ const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 const { wouldCreateReportingCycle } = require('../utils/reportingHierarchy');
+const { parseCookies, setAuthCookies, clearAuthCookies } = require('../utils/authCookies');
 const { notifySecurityEvent } = require('../utils/securityNotifications');
 const {
   notifyPasswordChanged,
@@ -740,6 +741,10 @@ exports.login = asyncHandler(async (req, res) => {
     });
   }
 
+  if (platform === 'web') {
+    setAuthCookies(res, req, { accessToken: token, refreshToken });
+  }
+
   res.status(200).json({
     success: true,
     message: 'Login successful',
@@ -881,6 +886,10 @@ exports.verifyTwoFactorLogin = asyncHandler(async (req, res) => {
     user.organization?._id || user.organization
   );
   const refreshToken = generateRefreshToken(user._id, sessionId);
+
+  if (detectPlatform(req.body, req.headers['user-agent']) === 'web') {
+    setAuthCookies(res, req, { accessToken: token, refreshToken });
+  }
 
   res.status(200).json({
     success: true,
@@ -1558,6 +1567,7 @@ exports.logout = asyncHandler(async (req, res) => {
     });
   }
 
+  clearAuthCookies(res, req);
   res.status(200).json({ success: true, message: 'Logged out successfully' });
 });
 
@@ -2142,8 +2152,9 @@ exports.adminRevokeSession = asyncHandler(async (req, res) => {
 // @access  Public (requires valid refresh token)
 // ────────────────────────────────────────────────────────────────
 exports.refreshToken = asyncHandler(async (req, res) => {
+  const cookies = parseCookies(req);
   const incomingRefreshToken =
-    req.body?.refreshToken || req.headers['x-refresh-token'];
+    req.body?.refreshToken || req.headers['x-refresh-token'] || cookies.staffsync_refresh;
 
   if (!incomingRefreshToken) {
     throw new AppError('Refresh token is required', 400, {
@@ -2205,6 +2216,10 @@ exports.refreshToken = asyncHandler(async (req, res) => {
     user.organization?._id || user.organization
   );
   const newRefreshToken = generateRefreshToken(user._id, decoded.sessionId);
+
+  if (cookies.staffsync_refresh || req.body?.platform === 'web') {
+    setAuthCookies(res, req, { accessToken: newToken, refreshToken: newRefreshToken });
+  }
 
   res.status(200).json({
     success: true,
@@ -2411,5 +2426,79 @@ exports.toggleWebLoginAccess = asyncHandler(async (req, res) => {
     message: allowWebLogin
       ? 'Web / iPhone PWA access enabled for employee'
       : 'Web / iPhone PWA access disabled for employee',
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// DPDP Act Privacy Notice, Consent & Biometric Data Purge
+// ────────────────────────────────────────────────────────────────
+exports.getPrivacyNotice = asyncHandler(async (req, res) => {
+  res.status(200).json({
+    success: true,
+    version: '2027-01',
+    act: 'Digital Personal Data Protection Act (India)',
+    dataCollected: [
+      'Employee identity & employment profile (name, employee ID, email, phone, department, designation)',
+      'Attendance timestamps and GPS coordinates captured only during punch-in and punch-out',
+      'Mathematical face embedding vector (for site employees only, used solely for attendance verification)',
+      'Payroll, leave, and reimbursement documents stored on company-controlled infrastructure',
+    ],
+    storageLocation: 'Company-controlled MongoDB (scail_hrms) and local network storage (\\\\192.168.1.2\\appmedia\\hrms)',
+    thirdPartySharing: 'No biometric, location, or HR data is sold or shared with advertising/analytics third parties.',
+    retentionPolicy: 'Biometric face embeddings and active sessions are purged upon employee exit or consent withdrawal; statutory payroll/attendance records are retained per applicable Indian labour laws.',
+    rights: [
+      'Right to access and correct personal data',
+      'Right to withdraw biometric consent and purge face templates via DELETE /api/auth/biometric-data',
+      'Right to grievance redressal via HR',
+    ],
+  });
+});
+
+exports.recordDpdpConsent = asyncHandler(async (req, res) => {
+  const {
+    biometricConsent = false,
+    locationConsent = true,
+    version = '2027-01',
+  } = req.body || {};
+
+  const now = new Date();
+  const user = await User.findByIdAndUpdate(
+    req.user.id,
+    {
+      $set: {
+        'dpdpConsent.accepted': true,
+        'dpdpConsent.version': String(version).slice(0, 32),
+        'dpdpConsent.acceptedAt': now,
+        'dpdpConsent.withdrawnAt': null,
+        'dpdpConsent.ip': req.ip || null,
+        'dpdpConsent.biometricConsent': Boolean(biometricConsent),
+        'dpdpConsent.locationConsent': Boolean(locationConsent),
+      },
+    },
+    { new: true }
+  ).select('dpdpConsent');
+
+  res.status(200).json({
+    success: true,
+    message: 'DPDP consent recorded',
+    dpdpConsent: user?.dpdpConsent || null,
+  });
+});
+
+exports.withdrawBiometricConsent = asyncHandler(async (req, res) => {
+  const FaceEmbedding = require('../models/FaceEmbedding');
+  const deleted = await FaceEmbedding.deleteMany({ employee: req.user.id });
+
+  await User.findByIdAndUpdate(req.user.id, {
+    $set: {
+      'dpdpConsent.biometricConsent': false,
+      'dpdpConsent.withdrawnAt': new Date(),
+    },
+  });
+
+  res.status(200).json({
+    success: true,
+    message: 'Biometric consent withdrawn and face template(s) purged.',
+    purgedCount: deleted?.deletedCount || 0,
   });
 });

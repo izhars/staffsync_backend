@@ -195,6 +195,23 @@ exports.checkIn = async (req, res) => {
     }
     const requiresFace = facePolicy.requiresFace;
 
+    if (facePolicy.fallbackSource === 'employee_fallback') {
+      const maxFallbacks = parseInt(process.env.MAX_FACE_FALLBACK_PER_MONTH || '3', 10);
+      const monthStart = moment(todayStart).tz(TZ).startOf('month').toDate();
+      const usedFallbacks = await Attendance.countDocuments({
+        employee: req.user.id,
+        date: { $gte: monthStart, $lt: tomorrowStart },
+        'checkIn.faceFallback': true,
+      });
+      if (usedFallbacks >= maxFallbacks) {
+        return res.status(403).json({
+          success: false,
+          reason: 'FACE_FALLBACK_LIMIT_EXCEEDED',
+          message: `Monthly face-fallback limit (${maxFallbacks}) reached. Please contact HR for temporary face bypass.`,
+        });
+      }
+    }
+
     // ── 1b. Parallel pre-fetch for all independent database queries ───
     const tenantFilter = getTenantFilter(req);
     const orgId = user.organization || getTenantId(req);
@@ -687,6 +704,23 @@ exports.checkOut = async (req, res) => {
     const tomorrowStart = nowIST.clone().add(1, 'day').startOf('day').toDate();
     const yesterdayStart = nowIST.clone().subtract(1, 'day').startOf('day').toDate();
     const orgId = user.organization || getTenantId(req);
+
+    if (facePolicy.fallbackSource === 'employee_fallback') {
+      const maxFallbacks = parseInt(process.env.MAX_FACE_FALLBACK_PER_MONTH || '3', 10);
+      const monthStart = moment(todayStart).tz(TZ).startOf('month').toDate();
+      const usedFallbacks = await Attendance.countDocuments({
+        employee: req.user.id,
+        date: { $gte: monthStart, $lt: tomorrowStart },
+        $or: [{ 'checkIn.faceFallback': true }, { 'checkOut.faceFallback': true }],
+      });
+      if (usedFallbacks >= maxFallbacks) {
+        return res.status(403).json({
+          success: false,
+          reason: 'FACE_FALLBACK_LIMIT_EXCEEDED',
+          message: `Monthly face-fallback limit (${maxFallbacks}) reached. Please contact HR for temporary face bypass.`,
+        });
+      }
+    }
 
     const [faceRecord, geoLocations, todayAttendance, prevNightAttendance] = await Promise.all([
       requiresFace ? FaceEmbedding.findOne({ employee: req.user.id, isActive: true }).lean() : Promise.resolve(null),

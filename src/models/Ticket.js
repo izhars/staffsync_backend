@@ -116,13 +116,13 @@ const ticketSchema = new mongoose.Schema({
 });
 
 // Helper pre-save to auto-generate ticketId if missing
-ticketSchema.pre('validate', async function (next) {
+ticketSchema.pre('validate', async function () {
   if (!this.ticketId) {
     const timestamp = Date.now().toString().slice(-4);
     const random = Math.floor(100 + Math.random() * 900);
     this.ticketId = `TIC-${timestamp}-${random}`;
   }
-  next();
+  
 });
 
 // Indexes for common queries

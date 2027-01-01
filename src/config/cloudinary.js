@@ -1,37 +1,35 @@
-// config/cloudinary.js — Supabase Storage compatibility layer
+// config/cloudinary.js — Local / Network Share Storage Compatibility Layer (Cloudinary removed)
 const fs = require('fs');
 const path = require('path');
-const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('./supabase');
 
-const guessMime = (ext) => {
-  const map = {
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.webp': 'image/webp',
-    '.gif': 'image/gif',
-    '.svg': 'image/svg+xml',
-    '.pdf': 'application/pdf',
-    '.doc': 'application/msword',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  };
-  return map[String(ext || '').toLowerCase()] || 'application/octet-stream';
-};
+const localUploadsDir = path.join(process.cwd(), 'uploads');
+const defaultNetworkPath = '\\\\192.168.1.2\\appmedia\\hrms';
+let MEDIA_STORAGE_PATH = process.env.MEDIA_STORAGE_PATH || process.env.APK_FILES_PATH || defaultNetworkPath;
+try {
+  if (!fs.existsSync(MEDIA_STORAGE_PATH)) {
+    fs.mkdirSync(MEDIA_STORAGE_PATH, { recursive: true });
+  }
+} catch (_) {
+  MEDIA_STORAGE_PATH = localUploadsDir;
+  if (!fs.existsSync(MEDIA_STORAGE_PATH)) {
+    fs.mkdirSync(MEDIA_STORAGE_PATH, { recursive: true });
+  }
+}
 
 module.exports = {
   config: () => {},
   uploader: {
     upload: async (filePathOrDataUri, options = {}) => {
-      await ensureStorageBucket(SUPABASE_BUCKET);
-      const client = getSupabaseClient();
-      const folder = String(options.folder || 'uploads').replace(/^\/+|\/+$/g, '');
+      const folder = String(options.folder || 'uploads')
+        .replace(/\.\./g, '')
+        .replace(/^\/+|\/+$/g, '');
 
       let buffer;
-      let ext = '.bin';
+      let ext = '.jpg';
       if (String(filePathOrDataUri).startsWith('data:')) {
         const m = /^data:([^;]+);base64,(.+)$/.exec(filePathOrDataUri);
         buffer = Buffer.from(m ? m[2] : '', 'base64');
-        const mime = m ? m[1] : 'application/octet-stream';
+        const mime = m ? m[1] : 'image/jpeg';
         ext = mime.includes('png') ? '.png' : mime.includes('pdf') ? '.pdf' : '.jpg';
       } else {
         buffer = fs.readFileSync(filePathOrDataUri);
@@ -39,31 +37,31 @@ module.exports = {
       }
 
       const fileName = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}${ext}`;
+      const targetDir = path.join(MEDIA_STORAGE_PATH, folder);
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, fileName), buffer);
+
       const storagePath = `${folder}/${fileName}`;
-      const mimeType = guessMime(ext);
-
-      const { error } = await client.storage
-        .from(SUPABASE_BUCKET)
-        .upload(storagePath, buffer, { contentType: mimeType, upsert: true });
-
-      if (error) throw new Error(`Storage upload failed: ${error.message}`);
-
-      const { data: pub } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(storagePath);
+      const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+      const url = publicBase ? `${publicBase}/uploads/${storagePath}` : `/uploads/${storagePath}`;
       return {
-        secure_url: pub?.publicUrl,
-        url: pub?.publicUrl,
+        secure_url: url,
+        url,
         public_id: storagePath,
         format: ext.replace('.', ''),
         bytes: buffer.length,
-        resource_type: mimeType.startsWith('image/') ? 'image' : 'raw',
+        resource_type: ext === '.pdf' ? 'raw' : 'image',
       };
     },
     destroy: async (publicId) => {
       if (!publicId) return { result: 'skipped' };
-      const client = getSupabaseClient();
-      const { error } = await client.storage.from(SUPABASE_BUCKET).remove([String(publicId).replace(/^\/+/, '')]);
-      if (error) return { result: 'error', error: error.message };
-      return { result: 'ok' };
+      const cleanPath = String(publicId).replace(/^\/+/, '').replace(/\.\./g, '');
+      const targetPath = path.join(MEDIA_STORAGE_PATH, cleanPath);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+        return { result: 'ok' };
+      }
+      return { result: 'not_found' };
     },
   },
 };

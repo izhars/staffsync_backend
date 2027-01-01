@@ -86,17 +86,17 @@ const geoFenceLocationSchema = new mongoose.Schema({
 });
 
 // Validate: circle needs lat/lng, polyline needs points
-geoFenceLocationSchema.pre('validate', function (next) {
+geoFenceLocationSchema.pre('validate', function () {
   if (this.shape === 'circle') {
     if (this.latitude === undefined || this.longitude === undefined) {
-      return next(new Error('Latitude and longitude are required for circle geo-fence'));
+      throw new Error('Latitude and longitude are required for circle geo-fence');
     }
   } else if (this.shape === 'polyline') {
     if (!this.polylinePoints || this.polylinePoints.length < 2) {
-      return next(new Error('At least 2 polyline points are required for polyline geo-fence'));
+      throw new Error('At least 2 polyline points are required for polyline geo-fence');
     }
   }
-  next();
+  
 });
 
 geoFenceLocationSchema.index({ isActive: 1 });

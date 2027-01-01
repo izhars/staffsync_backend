@@ -8,7 +8,7 @@ const Department = require('../models/Department');
 const Organization = require('../models/Organization');
 const Expense = require('../models/Expense');
 const Session = require('../models/Session');
-const { getSupabaseClient } = require('../config/supabase');
+const { uploadToMediaStorage } = require('../middleware/upload');
 const { buildMonthMap, summarize } = require('../services/attendanceResolver');
 const { sendRoleBasedNotification } = require('../firebase/notificationService');
 const { generateExitDocumentHtml } = require('../utils/exitDocumentGenerator');
@@ -17,7 +17,7 @@ const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
-const EXIT_BUCKET = process.env.SUPABASE_EXIT_DOCS_BUCKET || 'staffsync-exit-docs';
+const EXIT_BUCKET = 'local-media-share';
 const SIGNED_URL_TTL_SEC = 3600;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -39,36 +39,18 @@ const diffDays = (from, to) => {
 
 const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
-async function ensureExitBucket() {
-  const supabase = getSupabaseClient();
-  if (!supabase) throw new AppError('Supabase storage is not configured', 500);
-  const { data: buckets, error } = await supabase.storage.listBuckets();
-  if (error) throw new AppError(`Storage error: ${error.message}`, 500);
-  if (!(buckets || []).some((b) => b.name === EXIT_BUCKET)) {
-    const { error: createErr } = await supabase.storage.createBucket(EXIT_BUCKET, {
-      public: false,
-      fileSizeLimit: 10 * 1024 * 1024,
-    });
-    if (createErr && !String(createErr.message).toLowerCase().includes('already exists')) {
-      throw new AppError(`Failed to initialize exit storage bucket: ${createErr.message}`, 500);
-    }
-  }
-  return supabase;
-}
-
 async function signSupportingDocs(docs = []) {
-  const supabase = getSupabaseClient();
-  if (!supabase || !docs.length) return docs;
-  return Promise.all(
-    docs.map(async (d) => {
-      const obj = typeof d.toObject === 'function' ? d.toObject() : { ...d };
-      if (!obj.storagePath) return obj;
-      const { data, error } = await supabase.storage
-        .from(obj.storageBucket || EXIT_BUCKET)
-        .createSignedUrl(obj.storagePath, SIGNED_URL_TTL_SEC);
-      return { ...obj, signedUrl: error ? null : data?.signedUrl || null };
-    })
-  );
+  if (!docs.length) return docs;
+  const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  return docs.map((d) => {
+    const obj = typeof d.toObject === 'function' ? d.toObject() : { ...d };
+    if (!obj.storagePath) return obj;
+    const cleanPath = String(obj.storagePath).replace(/^\/+/, '');
+    return {
+      ...obj,
+      signedUrl: publicBase ? `${publicBase}/uploads/${cleanPath}` : `/uploads/${cleanPath}`,
+    };
+  });
 }
 
 async function serializeResignation(doc) {
@@ -162,18 +144,17 @@ exports.submitResignation = asyncHandler(async (req, res, next) => {
   const uploadedDocs = [];
   const files = Array.isArray(req.files) ? req.files : req.file ? [req.file] : [];
   if (files.length > 0) {
-    const supabase = await ensureExitBucket();
     for (const file of files) {
       const ext = path.extname(file.originalname || '') || '.pdf';
-      const storagePath = `${organization}/${employee._id}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-      const { error: uploadErr } = await supabase.storage
-        .from(EXIT_BUCKET)
-        .upload(storagePath, file.buffer, { contentType: file.mimetype || 'application/octet-stream', upsert: false });
-      if (uploadErr) return next(new AppError(`Failed to upload supporting document: ${uploadErr.message}`, 500));
+      const uploaded = await uploadToMediaStorage(file.buffer, 'expense', {
+        folder: `documents/resignations/${organization}/${employee._id}`,
+        public_id: `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        originalFilename: file.originalname,
+      });
       uploadedDocs.push({
         fileName: file.originalname || `document${ext}`,
         storageBucket: EXIT_BUCKET,
-        storagePath,
+        storagePath: uploaded.publicId,
         mimeType: file.mimetype || 'application/octet-stream',
         fileSize: file.size || 0,
       });

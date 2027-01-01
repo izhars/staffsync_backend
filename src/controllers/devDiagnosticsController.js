@@ -121,6 +121,8 @@ exports.getConfigDiagnostics = asyncHandler(async (req, res) => {
   res.status(200).json({ success: true, data: configInfo });
 });
 
+const { setAuthCookies } = require('../utils/authCookies');
+
 // POST /api/dev/unlock (development-only single-password shortcut)
 exports.unlockDiagnostics = asyncHandler(async (req, res) => {
   const { password, deviceId } = req.body || {};
@@ -131,6 +133,9 @@ exports.unlockDiagnostics = asyncHandler(async (req, res) => {
       ip: req.ip,
       userAgent: req.headers['user-agent'],
     });
+    if (result?.token) {
+      setAuthCookies(res, req, { accessToken: result.token });
+    }
     res.status(200).json({ success: true, data: result });
   } catch (err) {
     throw new AppError(err.message || 'Developer unlock failed', err.statusCode || 401, {

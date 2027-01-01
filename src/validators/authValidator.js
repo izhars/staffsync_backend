@@ -116,10 +116,10 @@ exports.validateUpdateProfile = [
 ];
 
 exports.loginValidator = [
-  body('identifier').optional().trim().notEmpty().withMessage('identifier cannot be empty'),
-  body('email').optional().trim().isEmail().withMessage('Please provide a valid email'),
-  body('employeeId').optional().trim().notEmpty().withMessage('employeeId cannot be empty'),
-  body('password').notEmpty().withMessage('Password is required'),
+  body('identifier').optional().isString().withMessage('identifier must be a string').trim().notEmpty().withMessage('identifier cannot be empty'),
+  body('email').optional().isString().withMessage('email must be a string').trim().isEmail().withMessage('Please provide a valid email'),
+  body('employeeId').optional().isString().withMessage('employeeId must be a string').trim().notEmpty().withMessage('employeeId cannot be empty'),
+  body('password').isString().withMessage('Password must be text').notEmpty().withMessage('Password is required'),
 
   (req, res, next) => {
     const errors = validationResult(req);

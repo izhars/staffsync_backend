@@ -53,13 +53,13 @@ const AwardSchema = new mongoose.Schema({
 });
 
 // Populate user details + badge details
-AwardSchema.pre(/^find/, function(next) {
+AwardSchema.pre(/^find/, function() {
   this.populate([
     { path: 'awardedTo', select: 'firstName lastName email photo' },
     { path: 'awardedBy', select: 'firstName lastName email' },
     { path: 'badge', select: 'name description imageUrl cloudinaryId' } // 👈 populate badge
   ]);
-  next();
+  
 });
 
 module.exports = mongoose.model('Award', AwardSchema);

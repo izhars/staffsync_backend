@@ -22,6 +22,10 @@ for (const key of REQUIRED_ENV) {
 async function start() {
   const app = createApp();
   const server = http.createServer(app);
+  // Slowloris / hanging-connection protection
+  server.headersTimeout = 15000;
+  server.requestTimeout = 30000;
+  server.keepAliveTimeout = 65000;
 
   try {
     await initializeServices(app, server);

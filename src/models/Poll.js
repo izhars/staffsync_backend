@@ -103,11 +103,11 @@ pollSchema.methods.getTotalVotes = function() {
 };
 
 // Pre-save hook to validate expiry date
-pollSchema.pre('save', function(next) {
+pollSchema.pre('save', function() {
   if (this.isNew && new Date(this.expiresAt) < new Date()) {
-    next(new Error('Expiry date must be in the future'));
+    throw new Error('Expiry date must be in the future');
   } else {
-    next();
+    
   }
 });
 

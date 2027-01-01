@@ -56,12 +56,12 @@ const performanceSchema = new mongoose.Schema({
 });
 
 // Calculate overall rating before saving
-performanceSchema.pre('save', function(next) {
+performanceSchema.pre('save', function() {
   if (this.ratings && this.ratings.length > 0) {
     const totalScore = this.ratings.reduce((sum, rating) => sum + rating.score, 0);
     this.overallRating = Math.round((totalScore / this.ratings.length) * 10) / 10;
   }
-  next();
+  
 });
 
 module.exports = mongoose.model('Performance', performanceSchema);

@@ -8,6 +8,7 @@ const {
   requireManagerPermission,
   hrAdminAndAbove,
 } = require('../middleware/auth');
+const { exportLimiter } = require('../middleware/rateLimit');
 
 const {
   checkIn,
@@ -71,9 +72,9 @@ router.get(
 );
 router.post('/mark-status', hrAdminAndAbove, markStatus);
 router.post('/bulk-upload', hrAdminAndAbove, bulkUploadAttendance);
-router.get('/export', managerAndAbove, exportAttendance);
-router.get('/export-monthly', managerAndAbove, exportMonthlyAttendanceExcel);
-router.get('/export-employee/:employeeId', managerAndAbove, exportEmployeeAttendanceExcel);
+router.get('/export', managerAndAbove, exportLimiter, exportAttendance);
+router.get('/export-monthly', managerAndAbove, exportLimiter, exportMonthlyAttendanceExcel);
+router.get('/export-employee/:employeeId', managerAndAbove, exportLimiter, exportEmployeeAttendanceExcel);
 
 // Parameterized routes — keep LAST so they don't shadow static paths
 router.put('/:attendanceId', hrAdminAndAbove, updateAttendance);

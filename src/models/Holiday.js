@@ -133,7 +133,7 @@ HolidaySchema.index({ category: 1, date: 1 });
 HolidaySchema.index({ 'image.publicId': 1 }); // ✅ NEW: Index for image queries
 
 // Pre-save hook to set weekday and enforce restricted holiday defaults
-HolidaySchema.pre('save', function(next) {
+HolidaySchema.pre('save', function() {
   const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
   if (this.date) {
     this.date.setHours(0, 0, 0, 0);
@@ -146,7 +146,7 @@ HolidaySchema.pre('save', function(next) {
   } else {
     this.maxAllowed = null;
   }
-  next();
+  
 });
 
 // ✅ NEW: Virtual to check if holiday has an image

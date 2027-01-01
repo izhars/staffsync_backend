@@ -140,7 +140,7 @@ shiftSchema.virtual('displayTiming').get(function () {
 });
 
 // ── Pre-save: ensure only one default ──────────────────────────
-shiftSchema.pre('save', async function (next) {
+shiftSchema.pre('save', async function () {
   if (this.isDefault && this.isModified('isDefault')) {
     const orgFilter = this.organization ? { organization: this.organization } : {};
     await this.constructor.updateMany(
@@ -148,7 +148,7 @@ shiftSchema.pre('save', async function (next) {
       { $set: { isDefault: false } }
     );
   }
-  next();
+  
 });
 
 shiftSchema.index({ organization: 1, name: 1 }, { unique: true });

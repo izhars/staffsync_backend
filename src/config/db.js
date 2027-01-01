@@ -1,12 +1,12 @@
 // config/db.js
 const mongoose = require('mongoose');
-const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('./supabase');
-const { patchMongooseForSupabase } = require('../lib/supabaseDb');
 
 const connectDB = async () => {
   const provider = (process.env.DB_PROVIDER || 'mongodb').toLowerCase();
 
   if (provider === 'supabase') {
+    const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('./supabase');
+    const { patchMongooseForSupabase } = require('../lib/supabaseDb');
     patchMongooseForSupabase();
     try {
       const client = getSupabaseClient();

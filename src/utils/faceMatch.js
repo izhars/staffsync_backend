@@ -1,4 +1,33 @@
+const crypto = require('crypto');
 const DEFAULT_FACE_THRESHOLD = parseFloat(process.env.FACE_MATCH_THRESHOLD || '0.68');
+const recentEmbeddingCache = new Map(); // employeeId -> [{ hash, ts }]
+const EMBEDDING_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+
+function computeEmbeddingHash(vec) {
+  const canonical = vec.map((n) => Number(n).toFixed(6)).join(',');
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function isReplayedEmbedding(employeeId, hash) {
+  const key = String(employeeId);
+  const now = Date.now();
+  const list = (recentEmbeddingCache.get(key) || []).filter(
+    (item) => now - item.ts < EMBEDDING_REPLAY_TTL_MS
+  );
+  const seen = list.some((item) => item.hash === hash);
+  recentEmbeddingCache.set(key, list);
+  return seen;
+}
+
+function rememberEmbeddingHash(employeeId, hash) {
+  const key = String(employeeId);
+  const now = Date.now();
+  const list = (recentEmbeddingCache.get(key) || []).filter(
+    (item) => now - item.ts < EMBEDDING_REPLAY_TTL_MS
+  );
+  list.push({ hash, ts: now });
+  recentEmbeddingCache.set(key, list.slice(-10));
+}
 
 function cosineSimilarity(a, b) {
   if (!a || !b || a.length !== b.length) {
@@ -79,6 +108,16 @@ async function verifyEmployeeFace(
     return { ok: false, status: 400, reason: 'INVALID_EMBEDDING', message: 'Invalid face data.' };
   }
 
+  const embeddingHash = computeEmbeddingHash(liveEmbedding);
+  if (isReplayedEmbedding(employeeId, embeddingHash)) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'FACE_REPLAY_DETECTED',
+      message: 'Duplicate face capture detected. Please capture a fresh live photo.',
+    };
+  }
+
   const record = preloadedRecord !== null
     ? preloadedRecord
     : await FaceEmbedding.findOne({
@@ -130,6 +169,17 @@ async function verifyEmployeeFace(
   const lowConfidenceWarning = similarity < threshold + 0.05;
   const matched = similarity >= threshold;
 
+  if (bestSimilarity >= 0.9999) {
+    return {
+      ok: false,
+      status: 401,
+      reason: 'FACE_REPLAY_DETECTED',
+      message: 'Invalid static face template detected. Please capture a live photo.',
+      similarity,
+      threshold,
+    };
+  }
+
   if (!matched) {
     return {
       ok: false,
@@ -142,6 +192,8 @@ async function verifyEmployeeFace(
       margin,
     };
   }
+
+  rememberEmbeddingHash(employeeId, embeddingHash);
 
   return {
     ok: true,

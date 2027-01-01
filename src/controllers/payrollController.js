@@ -68,6 +68,14 @@ exports.generatePayroll = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid year' });
     }
 
+    const numericInputs = { bonus, overtime, otherEarnings, insurance, advance, otherDeductions, pt, taxRate, lateDeductionPerMinute };
+    for (const [field, val] of Object.entries(numericInputs)) {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) {
+        return res.status(400).json({ success: false, message: `${field} must be a non-negative number` });
+      }
+    }
+
     const now = new Date();
     if (
       y > now.getFullYear() ||
@@ -615,7 +623,18 @@ exports.updatePayroll = async (req, res) => {
       const allowed = ['earnings', 'deductions', 'attendance'];
       for (const key of allowed) {
         if (req.body[key] !== undefined) {
-          payroll[key] = { ...payroll[key].toObject(), ...req.body[key] };
+          if (!req.body[key] || typeof req.body[key] !== 'object' || Array.isArray(req.body[key])) {
+            return res.status(400).json({ success: false, message: `${key} must be an object` });
+          }
+          const sanitized = {};
+          for (const [subKey, subVal] of Object.entries(req.body[key])) {
+            if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
+            if (typeof subVal === 'number' && (!Number.isFinite(subVal) || subVal < 0)) {
+              return res.status(400).json({ success: false, message: `${key}.${subKey} must be a non-negative number` });
+            }
+            sanitized[subKey] = subVal;
+          }
+          payroll[key] = { ...payroll[key].toObject(), ...sanitized };
           changedSections.push(key);
         }
       }

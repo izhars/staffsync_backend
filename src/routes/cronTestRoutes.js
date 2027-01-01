@@ -2,6 +2,10 @@
 const express = require('express');
 const router = express.Router();
 const cronTestController = require('../controllers/cronTestController');
+const { protect, superAdminOnly } = require('../middleware/auth');
+
+router.use(protect);
+router.use(superAdminOnly);
 
 // Manual test routes
 router.post('/test/auto-checkout', cronTestController.testAutoCheckout);

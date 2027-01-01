@@ -109,11 +109,11 @@ messageSchema.virtual('isGroup').get(function() {
 });
 
 // Pre-save hook to populate from/to for backward compatibility
-messageSchema.pre('save', function(next) {
+messageSchema.pre('save', function() {
   if (this.isDirect && !this.from) {
     this.from = this.sender;
   }
-  next();
+  
 });
 
 module.exports = mongoose.model('Message', messageSchema);

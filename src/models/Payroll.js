@@ -148,12 +148,12 @@ payrollSchema.methods.recalculate = function () {
   return this;
 };
 
-payrollSchema.pre('save', function (next) {
+payrollSchema.pre('save', function () {
   recalc(this);
-  next();
+  
 });
 
-payrollSchema.pre('findOneAndUpdate', function (next) {
+payrollSchema.pre('findOneAndUpdate', function () {
   const update = this.getUpdate() || {};
   if (
     update.earnings || update.deductions ||
@@ -161,7 +161,7 @@ payrollSchema.pre('findOneAndUpdate', function (next) {
   ) {
     this._recalcAfterUpdate = true;
   }
-  next();
+  
 });
 
 payrollSchema.post('findOneAndUpdate', async function (doc) {

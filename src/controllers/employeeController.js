@@ -222,6 +222,13 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
   const sort = {};
   sort[sortBy] = order === 'asc' ? 1 : -1;
 
+  const directorySafeProjection =
+    'firstName lastName email employeeId designation department reportingManager profilePicture isActive status lastSeen';
+  const selectFields =
+    normalizeRoleName(req.user.role) === ACCESS_ROLES.EMPLOYEE && !req.user?.managerAccess?.enabled
+      ? directorySafeProjection
+      : '-password';
+
   const [employees, count, totalAll, activeCount, pendingCount, inactiveCount, verifiedCount] = await Promise.all([
     User.find(query)
       .populate('department', 'name code')
@@ -232,7 +239,7 @@ exports.getAllEmployees = asyncHandler(async (req, res) => {
       .sort(sort)
       .limit(limitNum)
       .skip(skip)
-      .select('-password')
+      .select(selectFields)
       .lean(),
 
     User.countDocuments(query),
@@ -273,6 +280,13 @@ exports.getEmployeeList = asyncHandler(async (req, res) => {
   const tenantFilter = getTenantFilter(req);
   const filter = { ...tenantFilter, role: { $ne: ACCESS_ROLES.SUPER_ADMIN } };
 
+  const directorySafeProjection =
+    'firstName lastName email employeeId designation department reportingManager profilePicture isActive status lastSeen';
+  const listSelectFields =
+    normalizeRoleName(req.user.role) === ACCESS_ROLES.EMPLOYEE && !req.user?.managerAccess?.enabled
+      ? directorySafeProjection
+      : '-password';
+
   const [totalEmployees, employees] = await Promise.all([
     User.countDocuments(filter),
     User.find(filter)
@@ -281,7 +295,7 @@ exports.getEmployeeList = asyncHandler(async (req, res) => {
         'reportingManager',
         'firstName lastName email employeeId profilePicture designation'
       )
-      .select('-password')
+      .select(listSelectFields)
       .sort({ firstName: 1 })
       .skip(skip)
       .limit(limitNum)
@@ -1004,6 +1018,17 @@ exports.deleteEmployee = asyncHandler(async (req, res) => {
   employee.isActive = false;
   employee.dateOfLeaving = new Date();
   await employee.save();
+
+  // DPDP offboarding purge: remove biometric face templates and revoke active sessions
+  const FaceEmbedding = require('../models/FaceEmbedding');
+  const Session = require('../models/Session');
+  await Promise.all([
+    FaceEmbedding.deleteMany({ employee: employee._id }),
+    Session.updateMany(
+      { user: employee._id, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: 'employee_deactivated' } }
+    ),
+  ]);
 
   if (employee.department) {
     await Department.findByIdAndUpdate(employee.department, {

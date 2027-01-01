@@ -33,16 +33,20 @@ const {
   verifyTwoFactorLogin,
   resendTwoFactorCode,
   refreshToken,
+  getPrivacyNotice,
+  recordDpdpConsent,
+  withdrawBiometricConsent,
 } = require('../controllers/authController');
 
 const { protect, hrAndAbove } = require('../middleware/auth');
 const { registerValidator, loginValidator } = require('../validators/authValidator');
-const { loginLimiter, registerLimiter } = require('../middleware/rateLimit');
+const { loginLimiter, loginAccountLimiter, forgotPasswordLimiter, registerLimiter } = require('../middleware/rateLimit');
 
 // ── Public ──────────────────────────────────────────────────────
-router.post('/login', loginValidator, loginLimiter, login);
+router.post('/login', loginValidator, loginLimiter, loginAccountLimiter, login);
+router.get('/privacy-notice', getPrivacyNotice);
 router.post('/refresh-token', refreshToken);
-router.post('/forgot-password', forgotPassword);
+router.post('/forgot-password', forgotPasswordLimiter, forgotPassword);
 router.post('/2fa/verify-login', loginLimiter, verifyTwoFactorLogin);   // ← NEW
 router.post('/2fa/resend', loginLimiter, resendTwoFactorCode);           // ← NEW
 
@@ -69,6 +73,8 @@ router.delete('/users/:userId/sessions/:sessionId', protect, hrAndAbove, adminRe
 router.use(protect);
 
 router.post('/logout', logout);
+router.post('/dpdp-consent', recordDpdpConsent);
+router.delete('/biometric-data', withdrawBiometricConsent);
 router.get('/me', getMe);
 router.put('/update-profile', updateProfile);
 router.get('/profile-requests/my', getMyProfileRequests);

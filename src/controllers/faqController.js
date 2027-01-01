@@ -38,29 +38,34 @@ exports.getAllCategories = async (req, res, next) => {
   try {
     const { includeInactive } = req.query;
     const tenantFilter = getTenantFilter(req);
-    const categories = await FAQCategory.find(tenantFilter).sort({ order: 1 });
+    const faqFilter = { ...tenantFilter };
+    if (includeInactive !== 'true') {
+      faqFilter.isActive = true;
+    }
 
-    const populated = await Promise.all(
-      categories.map(async (cat) => {
-        const faqFilter = { category: cat._id, ...tenantFilter };
-        if (includeInactive !== 'true') {
-          faqFilter.isActive = true;
-        }
+    const [categories, allFaqs] = await Promise.all([
+      FAQCategory.find(tenantFilter).sort({ order: 1 }).lean(),
+      FAQ.find(faqFilter)
+        .sort({ order: 1 })
+        .select('question answer tags order language isActive category _id')
+        .lean(),
+    ]);
 
-        const faqs = await FAQ.find(faqFilter)
-          .sort({ order: 1 })
-          .select('question answer tags order language isActive _id');
+    const faqsByCat = new Map();
+    for (const faq of allFaqs) {
+      const key = String(faq.category);
+      if (!faqsByCat.has(key)) faqsByCat.set(key, []);
+      faqsByCat.get(key).push(faq);
+    }
 
-        return {
-          _id: cat._id,
-          name: cat.name,
-          description: cat.description,
-          order: cat.order,
-          faqs,
-          createdAt: cat.createdAt,
-        };
-      })
-    );
+    const populated = categories.map((cat) => ({
+      _id: cat._id,
+      name: cat.name,
+      description: cat.description,
+      order: cat.order,
+      faqs: faqsByCat.get(String(cat._id)) || [],
+      createdAt: cat.createdAt,
+    }));
 
     const result = includeInactive === 'true'
       ? populated

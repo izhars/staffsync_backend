@@ -960,12 +960,32 @@ exports.bulkImportHolidays = async (req, res) => {
     } else if (isExcel) {
       console.log('🔄 Processing Excel file');
       try {
-        const XLSX = require('xlsx');
-        const workbook = XLSX.read(fileBuffer, { type: 'buffer', cellDates: true });
-        const sheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[sheetName];
-        const excelRows = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
-        excelRows.forEach(r => rawRows.push(r));
+        const ExcelJS = require('exceljs');
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(fileBuffer);
+        const worksheet = workbook.worksheets[0];
+        if (worksheet) {
+          const headers = [];
+          worksheet.eachRow((row, rowNumber) => {
+            if (rowNumber === 1) {
+              row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+                headers[colNumber] = String(cell.value ?? '').trim();
+              });
+            } else {
+              const obj = {};
+              let hasValue = false;
+              for (let c = 1; c < headers.length; c++) {
+                const h = headers[c];
+                if (!h) continue;
+                const val = row.getCell(c).value;
+                const normalized = val && typeof val === 'object' && val.text !== undefined ? val.text : (val ?? '');
+                if (normalized !== '') hasValue = true;
+                obj[h] = normalized;
+              }
+              if (hasValue) rawRows.push(obj);
+            }
+          });
+        }
         console.log('✅ Excel parsing completed, total rows read:', rawRows.length);
       } catch (err) {
         console.error('❌ Excel parsing error:', err);

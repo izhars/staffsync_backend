@@ -116,7 +116,7 @@ conversationSchema.virtual('admins').get(function () {
 });
 
 // Pre-save hook for direct conversations
-conversationSchema.pre('save', function (next) {
+conversationSchema.pre('save', function () {
   if (this.type === 'direct' && this.participants.length === 2) {
     this.isDirect = true;
     this.directParticipants = this.participants.map(p => p.user);
@@ -129,7 +129,7 @@ conversationSchema.pre('save', function (next) {
 
   // Auto-update timestamps
   this.updatedAt = new Date();
-  next();
+  
 });
 
 // Method to add participant

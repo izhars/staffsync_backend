@@ -34,6 +34,9 @@ exports.protect = async (req, res, next) => {
 
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
     token = req.headers.authorization.split(' ')[1];
+  } else if (req.headers.cookie) {
+    const match = /(?:^|;\s*)staffsync_token=([^;]+)/.exec(req.headers.cookie);
+    if (match) token = decodeURIComponent(match[1]);
   }
 
   if (!token) {
@@ -146,6 +149,20 @@ exports.protect = async (req, res, next) => {
           ACCESS_ROLES.PLATFORM_SUPERADMIN,
           ACCESS_ROLES.PLATFORM_ADMIN,
         ].includes(user.role);
+
+        if (
+          !canCoexistWebMobile &&
+          session.deviceId &&
+          session.deviceId !== 'unknown' &&
+          (session.platform === 'android' || session.platform === 'ios') &&
+          !incomingDeviceId
+        ) {
+          return res.status(401).json({
+            success: false,
+            code: 'DEVICE_MISMATCH',
+            message: 'Device identifier header is required for this session.',
+          });
+        }
 
         if (
           !canCoexistWebMobile &&

@@ -91,9 +91,9 @@ const leaveSchema = new mongoose.Schema({
 });
 
 // ✅ Validate end date is after start date
-leaveSchema.pre('validate', function (next) {
+leaveSchema.pre('validate', function () {
   if (this.endDate < this.startDate) {
-    return next(new Error('End date must be after start date'));
+    throw new Error('End date must be after start date');
   }
 
   // ✅ Half-day validation
@@ -104,7 +104,7 @@ leaveSchema.pre('validate', function (next) {
     this.totalDays = 0.5;
   }
 
-  next();
+  
 });
 
 // Compound multi-tenant indexes

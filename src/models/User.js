@@ -466,6 +466,15 @@ const userSchema = new mongoose.Schema(
         ],
       },
     ],
+    dpdpConsent: {
+      accepted: { type: Boolean, default: false },
+      version: { type: String, default: '2027-01' },
+      acceptedAt: { type: Date, default: null },
+      withdrawnAt: { type: Date, default: null },
+      ip: { type: String, default: null },
+      biometricConsent: { type: Boolean, default: false },
+      locationConsent: { type: Boolean, default: false },
+    },
   },
   {
     timestamps: true,
@@ -555,7 +564,7 @@ userSchema.virtual('currentShiftTiming').get(function () {
 // 0. Normalise FCM tokens into a clean, de-duplicated array.
 //    Legacy single-string values were auto-cast into a 1-element array by
 //    mongoose, so this hook mostly guards against duplicates and junk.
-userSchema.pre('save', function (next) {
+userSchema.pre('save', function () {
   if (this.isModified('fcmToken')) {
     const raw = Array.isArray(this.fcmToken) ? this.fcmToken : [this.fcmToken];
     const seen = new Set();
@@ -565,29 +574,23 @@ userSchema.pre('save', function (next) {
       .filter((t) => (seen.has(t) ? false : seen.add(t)))
       .slice(-MAX_FCM_TOKENS); // keep the most recent devices
   }
-  next();
 });
 
 // 1. Hash password
-userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
+userSchema.pre('save', async function () {
+  if (!this.isModified('password')) return;
   if (
     this.password.startsWith('$2a$') ||
     this.password.startsWith('$2b$') ||
     this.password.startsWith('$2y$')
-  ) return next();
+  ) return;
 
-  try {
-    const salt = await bcrypt.genSalt(12);
-    this.password = await bcrypt.hash(this.password, salt);
-    next();
-  } catch (err) {
-    next(err);
-  }
+  const salt = await bcrypt.genSalt(12);
+  this.password = await bcrypt.hash(this.password, salt);
 });
 
 // 2. Clear employee-specific fields for admin access roles
-userSchema.pre('save', function (next) {
+userSchema.pre('save', function () {
   if (ADMIN_ROLES.includes(this.role)) {
     this.phone = undefined;
     this.dateOfBirth = undefined;
@@ -618,7 +621,7 @@ userSchema.pre('save', function (next) {
     this.probationStartDate = undefined;
     this.probationEndDate = undefined;
     this.isProbationCompleted = true;
-    return next();
+    return;
   }
 
   // Auto-detect Office ('SCAIPLH') vs Site ('SCAIPLS') from employeeId prefix only if not explicitly set
@@ -637,13 +640,12 @@ userSchema.pre('save', function (next) {
   if (this.isProbationCompleted && this.probationStatus !== 'Confirmed') {
     this.probationStatus = 'Confirmed';
   }
-  next();
 });
 
 // 3. Auto-set probation period (only on first save)
 //    + Auto-complete if end date passed
 //    + Start monthly credit clock from probation end
-userSchema.pre('save', function (next) {
+userSchema.pre('save', function () {
   if (this.isNew && !ADMIN_ROLES.includes(this.role)) {
     if (!this.lastCasualResetYear) {
       this.lastCasualResetYear = new Date().getFullYear();
@@ -681,23 +683,20 @@ userSchema.pre('save', function (next) {
       this.leaveCreditedAt = this.probationEndDate;
     }
   }
-
-  next();
 });
 
 // 4. Marriage anniversary & spouse validation
-userSchema.pre('save', function (next) {
+userSchema.pre('save', function () {
   if ((this.isNew || this.isSelected('maritalStatus')) && !ADMIN_ROLES.includes(this.role)) {
     if (this.maritalStatus === 'married') {
       if (!this.marriageAnniversary) {
-        return next(new Error('Marriage anniversary date is required for married employees'));
+        throw new Error('Marriage anniversary date is required for married employees');
       }
     } else if (this.maritalStatus) {
       this.marriageAnniversary = undefined;
       this.spouseDetails = {};
     }
   }
-  next();
 });
 
 // 5. Probation-aware leave balance enforcement
@@ -706,8 +705,8 @@ userSchema.pre('save', function (next) {
 //      `creditProbationCompletionLeave` handles monthly credits
 //      starting 1 month after probation completion.
 //    - Combo Off is handled separately in comboOffController.
-userSchema.pre('save', function (next) {
-  if (ADMIN_ROLES.includes(this.role)) return next();
+userSchema.pre('save', function () {
+  if (ADMIN_ROLES.includes(this.role)) return;
 
   // Only enforce zero leave balance when isProbationCompleted is actually
   // loaded/new and explicitly false (never clobber on partial .select() saves).
@@ -715,13 +714,11 @@ userSchema.pre('save', function (next) {
     this.leaveBalance = { ...ZERO_LEAVE_QUOTA };
     this.leaveCreditType = 'none';
     this.leaveCreditedAt = null;
-    return next();
+    return;
   }
 
   // ✅ Post-probation: do NOT auto-credit here.
   // Monthly credits are handled by the cron job.
-
-  next();
 });
 
 // ────────────────────────────────────────────────────────────────

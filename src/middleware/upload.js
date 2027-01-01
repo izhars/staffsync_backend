@@ -3,7 +3,22 @@ const multer = require('multer');
 const path = require('path');
 const AppError = require('../utils/appError');
 const fs = require('fs');
-const { getSupabaseClient, ensureStorageBucket, SUPABASE_BUCKET } = require('../config/supabase');
+
+// Unified media & APK root (network share \\192.168.1.2\appmedia\hrms with local fallback)
+const localUploadsDir = path.join(process.cwd(), 'uploads');
+const defaultNetworkPath = '\\\\192.168.1.2\\appmedia\\hrms';
+let MEDIA_STORAGE_PATH = process.env.MEDIA_STORAGE_PATH || process.env.APK_FILES_PATH || defaultNetworkPath;
+try {
+  if (!fs.existsSync(MEDIA_STORAGE_PATH)) {
+    fs.mkdirSync(MEDIA_STORAGE_PATH, { recursive: true });
+  }
+} catch (err) {
+  console.warn(`[MEDIA] Primary path (${MEDIA_STORAGE_PATH}) not accessible, falling back to local: ${localUploadsDir}`);
+  MEDIA_STORAGE_PATH = localUploadsDir;
+  if (!fs.existsSync(MEDIA_STORAGE_PATH)) {
+    fs.mkdirSync(MEDIA_STORAGE_PATH, { recursive: true });
+  }
+}
 
 const detectMimeAndExt = (buffer, options = {}, fallbackResourceType = 'auto') => {
   if (options.mimeType && options.ext) {
@@ -74,7 +89,6 @@ const detectMimeAndExt = (buffer, options = {}, fallbackResourceType = 'auto') =
 // APK Storage Path
 // --------------------
 const localApkDir = path.join(process.cwd(), 'uploads', 'apk');
-const defaultNetworkPath = '\\\\192.168.1.2\\appmedia\\hrms';
 
 let APK_FILES_PATH = process.env.APK_FILES_PATH || defaultNetworkPath;
 
@@ -108,8 +122,8 @@ const uploadConfigs = {
   },
 
   badge: {
-    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'],
-    mimeTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'],
+    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp'],
+    mimeTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'],
     maxSize: 2 * 1024 * 1024, // 2MB
     folder: 'badges',
     resourceType: 'image'
@@ -160,9 +174,9 @@ const uploadConfigs = {
   },
 
   holiday: {
-    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'],
+    extensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp'],
     mimeTypes: [
-      'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'
+      'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'
     ],
     maxSize: 10 * 1024 * 1024, // 10MB
     folder: 'holiday_images',
@@ -329,9 +343,8 @@ const upload = multer({
 // Specialized Upload Functions
 // --------------------
 
-// 1. General upload function using Supabase Storage
-const uploadToSupabase = async (buffer, uploadType = 'expense', options = {}) => {
-  console.log(`[SUPABASE STORAGE] Uploading file, type: ${uploadType}`);
+// 1. General upload function using network share (\\192.168.1.2\appmedia\hrms) or local fallback
+const uploadToMediaStorage = async (buffer, uploadType = 'expense', options = {}) => {
   const config = uploadConfigs[uploadType];
 
   if (!config) {
@@ -342,10 +355,9 @@ const uploadToSupabase = async (buffer, uploadType = 'expense', options = {}) =>
     throw new Error('Invalid file buffer');
   }
 
-  await ensureStorageBucket(SUPABASE_BUCKET);
-  const client = getSupabaseClient();
-
-  const folder = String(options.folder || config.folder || 'uploads').replace(/^\/+|\/+$/g, '');
+  const folder = String(options.folder || config.folder || 'uploads')
+    .replace(/\.\./g, '')
+    .replace(/^\/+|\/+$/g, '');
   const { mimeType, ext } = detectMimeAndExt(buffer, options, options.resource_type || config.resourceType);
 
   const rawId = options.public_id
@@ -353,24 +365,17 @@ const uploadToSupabase = async (buffer, uploadType = 'expense', options = {}) =>
     : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
   const fileName = rawId.endsWith(ext) || !ext ? rawId : `${rawId}${ext}`;
+  const targetDir = path.join(MEDIA_STORAGE_PATH, folder);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const fullPath = path.join(targetDir, fileName);
+  fs.writeFileSync(fullPath, buffer);
+
   const storagePath = `${folder}/${fileName}`;
+  const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  const publicUrl = publicBase ? `${publicBase}/uploads/${storagePath}` : `/uploads/${storagePath}`;
 
-  const { error } = await client.storage
-    .from(SUPABASE_BUCKET)
-    .upload(storagePath, buffer, {
-      contentType: mimeType,
-      upsert: true,
-    });
-
-  if (error) {
-    console.error('[SUPABASE STORAGE] Upload error:', error.message);
-    throw new Error(`Storage upload failed: ${error.message}`);
-  }
-
-  const { data: pub } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(storagePath);
-  const publicUrl = pub?.publicUrl;
-
-  console.log('[SUPABASE STORAGE] Upload successful:', publicUrl);
+  console.log(`[MEDIA STORAGE] Saved ${uploadType} -> ${fullPath}`);
 
   return {
     url: publicUrl,
@@ -385,7 +390,7 @@ const uploadToSupabase = async (buffer, uploadType = 'expense', options = {}) =>
 };
 
 // Backward-compatible alias used by controllers
-const uploadToCloudinary = uploadToSupabase;
+const uploadToCloudinary = uploadToMediaStorage;
 
 // 2. Specialized Expense Upload
 const uploadExpenseFile = async (buffer, options = {}) => {
@@ -654,48 +659,41 @@ const deleteApkFile = async (filename) => {
 // Helper Functions
 // --------------------
 
-// Delete file from Supabase Storage
-const deleteFromSupabase = async (publicId) => {
+// Delete file from local/network media storage
+const deleteFromMediaStorage = async (publicId) => {
   if (!publicId) return { result: 'skipped' };
-  const client = getSupabaseClient();
-  const cleanPath = String(publicId).replace(/^\/+/, '');
-  const { data, error } = await client.storage.from(SUPABASE_BUCKET).remove([cleanPath]);
-  if (error) {
-    console.warn('[SUPABASE STORAGE] Delete error:', error.message);
-    return { result: 'error', error: error.message };
+  const cleanPath = String(publicId).replace(/^\/+/, '').replace(/\.\./g, '');
+  const targetPath = path.join(MEDIA_STORAGE_PATH, cleanPath);
+  if (fs.existsSync(targetPath)) {
+    fs.unlinkSync(targetPath);
+    return { result: 'ok' };
   }
-  return { result: 'ok', data };
+  return { result: 'not_found' };
 };
 
-const deleteFromCloudinary = deleteFromSupabase;
+const deleteFromCloudinary = deleteFromMediaStorage;
 
 // Delete multiple files
 const deleteMultipleFromCloudinary = async (publicIds) => {
   if (!Array.isArray(publicIds) || !publicIds.length) return { result: 'skipped' };
-  const client = getSupabaseClient();
-  const paths = publicIds.map((p) => String(p).replace(/^\/+/, ''));
-  const { data, error } = await client.storage.from(SUPABASE_BUCKET).remove(paths);
-  if (error) {
-    console.warn('[SUPABASE STORAGE] Multiple delete error:', error.message);
-    throw error;
-  }
-  return data;
+  return Promise.all(publicIds.map((p) => deleteFromMediaStorage(p)));
 };
 
 // Get file metadata / public URL
 const getCloudinaryResourceInfo = async (publicId) => {
-  const client = getSupabaseClient();
-  const cleanPath = String(publicId).replace(/^\/+/, '');
-  const { data } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(cleanPath);
-  return { publicId: cleanPath, url: data?.publicUrl || '' };
+  const cleanPath = String(publicId || '').replace(/^\/+/, '').replace(/\.\./g, '');
+  const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  return {
+    publicId: cleanPath,
+    url: publicBase ? `${publicBase}/uploads/${cleanPath}` : `/uploads/${cleanPath}`,
+  };
 };
 
 // Generate public URL
 const generateImageUrl = (publicId) => {
-  const client = getSupabaseClient();
-  const cleanPath = String(publicId).replace(/^\/+/, '');
-  const { data } = client.storage.from(SUPABASE_BUCKET).getPublicUrl(cleanPath);
-  return data?.publicUrl || '';
+  const cleanPath = String(publicId || '').replace(/^\/+/, '').replace(/\.\./g, '');
+  const publicBase = (process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  return publicBase ? `${publicBase}/uploads/${cleanPath}` : `/uploads/${cleanPath}`;
 };
 
 // --------------------
@@ -838,8 +836,11 @@ module.exports = {
   messageAttachmentUpload,
   singleUpload,
   multipleUpload,
+  MEDIA_STORAGE_PATH,
+  uploadToMediaStorage,
+  deleteFromMediaStorage,
   uploadToCloudinary,
-  uploadToSupabase,
+  uploadToSupabase: uploadToMediaStorage,
   uploadExpenseFile,
   uploadChatAttachment,
   uploadBase64ToCloudinary,
@@ -851,7 +852,7 @@ module.exports = {
   uploadMessageAttachment,
   uploadMultipleFiles,
   deleteFromCloudinary,
-  deleteFromSupabase,
+  deleteFromSupabase: deleteFromMediaStorage,
   deleteMultipleFromCloudinary,
   getCloudinaryResourceInfo,
   generateImageUrl,

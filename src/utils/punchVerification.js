@@ -128,10 +128,26 @@ function evaluatePunchVerification({ req, user, hasCoords, isDesktop }) {
   const isPrivileged = PRIVILEGED_ROLES.includes(role);
   const { isOffice, ip, configured, matchedBy } = isOfficeNetwork(req);
 
+  const sessionPlatform = String(req.session?.platform || '').toLowerCase();
+
   // Prefer an explicit hint from the client; fall back to GPS presence.
   // Client should send `punchedFrom` (or we detect via user-agent).
   const punchedFrom =
-    isDesktop ?? (hasCoords ? 'mobile' : 'desktop');
+    isDesktop ?? (sessionPlatform === 'web' ? 'web' : hasCoords ? 'mobile' : 'desktop');
+
+  // ── 0. Web / PWA punches must originate from the office network when configured
+  // Browsers do not expose mock-location flags, so office IP/subnet is enforced.
+  if (sessionPlatform === 'web' && configured && !isOffice) {
+    return {
+      allowed: false,
+      method: 'OFFICE_NETWORK',
+      bypass: false,
+      reason: 'NOT_ON_OFFICE_NETWORK',
+      clientIp: ip,
+      punchedFrom: 'web',
+      networkMatch: matchedBy,
+    };
+  }
 
   // ── 1. Mobile / GPS present → normal path (geo-fence still runs)
   if (hasCoords) {

@@ -3,6 +3,10 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const { createNotificationDirect } = require('../firebase/notificationService');
+const { protect, superAdminOnly } = require('../middleware/auth');
+
+router.use(protect);
+router.use(superAdminOnly);
 
 router.post('/test', async (req, res) => {
   const t0 = Date.now();

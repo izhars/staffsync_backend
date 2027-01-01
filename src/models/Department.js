@@ -62,12 +62,12 @@ departmentSchema.index({ organization: 1, name: 1 }, { unique: true });
 departmentSchema.index({ organization: 1, code: 1 }, { unique: true });
 departmentSchema.index({ isActive: 1 });
 
-departmentSchema.pre('save', async function (next) {
-  if (!this.isModified('employeeCount')) return next();
+departmentSchema.pre('save', async function () {
+  if (!this.isModified('employeeCount')) return;
   if (this.employeeCount < 0) {
-    return next(new Error('Employee count cannot be negative'));
+    throw new Error('Employee count cannot be negative');
   }
-  next();
+  
 });
 
 module.exports = mongoose.model('Department', departmentSchema);

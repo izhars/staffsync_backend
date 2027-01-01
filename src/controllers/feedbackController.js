@@ -1,6 +1,6 @@
 const Feedback = require('../models/Feedback');
 const { Parser } = require('json2csv');
-const XLSX = require('xlsx');
+const ExcelJS = require('exceljs');
 const mongoose = require('mongoose');
 const { getTenantFilter, getTenantId } = require('../utils/tenantFilter');
 
@@ -196,10 +196,17 @@ exports.exportFeedbacks = async (req, res) => {
     );
 
     if (format === 'xlsx') {
-      const ws = XLSX.utils.json_to_sheet(rows);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Feedback');
-      const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Feedback');
+      const headers = rows.length > 0 ? Object.keys(rows[0]) : [
+        'ID', 'Date', 'Category', 'Sentiment', 'Anonymous',
+        'User', 'Email', 'Message', 'Response', 'RespondedBy',
+      ];
+      ws.addRow(headers);
+      for (const r of rows) {
+        ws.addRow(headers.map((h) => r[h] ?? ''));
+      }
+      const buf = Buffer.from(await wb.xlsx.writeBuffer());
 
       res
         .set({

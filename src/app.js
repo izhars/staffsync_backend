@@ -16,6 +16,10 @@ const errorHandler = require('./middleware/errorHandler');
 const { registerRoutes } = require('./index');
 const AppError = require('./utils/appError');
 const { isRedisAvailable } = require('./config/redis');
+const { protect, superAdminOnly } = require('./middleware/auth');
+const csrfProtection = require('./middleware/csrf');
+const { apiLimiter } = require('./middleware/rateLimit');
+const { MEDIA_STORAGE_PATH } = require('./middleware/upload');
 const swaggerDoc = require('./docs/swaggerDoc');
 
 function createApp() {
@@ -32,7 +36,7 @@ function createApp() {
           ...helmet.contentSecurityPolicy.getDefaultDirectives(),
           'form-action': ["'self'"],
           'img-src': ["'self'", 'data:', 'https:'],
-          'script-src': ["'self'", "'unsafe-inline'"],
+          'script-src': ["'self'"],
           'style-src': ["'self'", "'unsafe-inline'"],
         },
       },
@@ -52,8 +56,19 @@ function createApp() {
 
   // ── Static files (before logger so assets aren't logged) ──
   app.use(express.static(path.join(__dirname, 'public')));
-  // Consider gating /uploads behind auth
-  app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+  // Gate sensitive upload directories behind authentication
+  const sensitiveUploadDirs = ['/uploads/documents', '/uploads/expenses', '/uploads/reimbursements', '/uploads/bulk_imports', '/uploads/resumes', '/uploads/chat', '/uploads/profile'];
+  app.use(sensitiveUploadDirs, protect);
+  app.use(
+    '/uploads',
+    express.static(MEDIA_STORAGE_PATH, {
+      dotfiles: 'ignore',
+      index: false,
+      setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+    })
+  );
 
   // Explicit page routes before generic static (already OK, but keep here)
   app.get('/reset-password/:token', (req, res) => {
@@ -117,9 +132,13 @@ function createApp() {
   });
 
   // ── Interactive API Documentation (OpenAPI / Swagger) ──
-  app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDoc));
+  if (process.env.NODE_ENV !== 'production') {
+    app.use('/api/docs', protect, superAdminOnly, swaggerUi.serve, swaggerUi.setup(swaggerDoc));
+  }
 
   // ── API routes ────────────────────────────────
+  app.use('/api', apiLimiter);
+  app.use('/api', csrfProtection);
   registerRoutes(app);
 
   // ── 404 (forward to errorHandler) ─────────────

@@ -48,12 +48,12 @@ const callSchema = new mongoose.Schema({
 });
 
 // Pre-save middleware to calculate duration
-callSchema.pre('save', function(next) {
+callSchema.pre('save', function() {
   if (this.status === 'ended' && !this.endedAt) {
     this.endedAt = new Date();
     this.duration = Math.floor((this.endedAt - this.createdAt) / 1000);
   }
-  next();
+  
 });
 
 // Index for faster queries
